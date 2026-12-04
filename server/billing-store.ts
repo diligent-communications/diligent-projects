@@ -40,6 +40,7 @@ type LegacySettings = Omit<StoredSettings, 'business' | 'logo'> & {
 export type BillingJournalEntry = { operation: string; payloadHash: string; subject: string; revision: number; data: unknown };
 
 export type StoredInvoice = Invoice & {
+  progressWaiver?: import('../src/documents/progress-waiver-paper.ts').KeptProgressWaiver;
   issue: (NonNullable<Invoice['issue']> & { paper?: KeptDrawPaper; paperStaged?: true; invoiceLayout?: InvoiceLayoutVersion }) | null;
   void: (NonNullable<Invoice['void']> & { paper?: KeptDrawPaper; paperStaged?: true }) | null;
 };

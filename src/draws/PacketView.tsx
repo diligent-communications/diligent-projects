@@ -8,6 +8,7 @@ import { invoiceHref } from '../billing/BillingChrome.tsx';
 import { readBilling, readDocuments, type LogoRead, type ReadOutcome, type Reprint, type SettingsView } from '../billing/http-transport.ts';
 import { drawPaper, drawPaperFileName, drawPaperIdentity } from '../documents/draw-paper.ts';
 import { PaperPreview } from '../documents/PaperPreview.tsx';
+import { ProgressWaiverAction } from '../documents/ProgressWaiverDialog.tsx';
 import { downloadDrawPaper, KeptInvoicePaper, readKeptDrawPaper } from '../documents/kept-draw-packet.tsx';
 import type { DrawPaperFile, PaperLogo } from '../documents/paper.ts';
 import type { PaperEntry } from '../documents/wording.ts';
@@ -26,6 +27,7 @@ export type InvoiceTabProps = {
   keptComposite?: boolean;
   expectedCompositeSha256?: string;
   packetPaperSha256?: string;
+  allowProgressWaiver?: boolean;
   readInvoice: DrawsBillingReads['readInvoice'];
   readPaper?: (invoiceId: string) => Promise<ReadOutcome<DrawPaperFile>>;
   logoUrlFor?: (logo: PaperLogo) => Promise<string>;
@@ -46,6 +48,7 @@ export function InvoiceTab({
   keptComposite = false,
   expectedCompositeSha256,
   packetPaperSha256,
+  allowProgressWaiver,
   readInvoice,
   readPaper,
   logoUrlFor,
@@ -66,6 +69,7 @@ export function InvoiceTab({
         status={status}
         expectedCompositeSha256={expectedCompositeSha256}
         packetPaperSha256={packetPaperSha256}
+        allowProgressWaiver={allowProgressWaiver}
         mode={mode}
         onMode={setMode}
         readPaper={readPaper}
@@ -85,6 +89,7 @@ function KeptCompositeInvoiceTab({
   status,
   expectedCompositeSha256,
   packetPaperSha256,
+  allowProgressWaiver,
   mode,
   onMode,
   readPaper,
@@ -98,6 +103,7 @@ function KeptCompositeInvoiceTab({
   status: DrawInvoiceFact['status'] | null;
   expectedCompositeSha256?: string;
   packetPaperSha256?: string;
+  allowProgressWaiver?: boolean;
   mode: 'invoice' | 'packet';
   onMode: (next: 'invoice' | 'packet') => void;
   readPaper?: (invoiceId: string) => Promise<ReadOutcome<DrawPaperFile>>;
@@ -148,6 +154,8 @@ function KeptCompositeInvoiceTab({
           {canViewPacket ? (
             <button type="button" className="button button-plain" onClick={() => onMode('packet')}>View Draw packet</button>
           ) : null}
+          {allowProgressWaiver && status === 'issued' && jobId && drawId ?
+            <ProgressWaiverAction invoiceId={invoiceId} jobId={jobId} drawId={drawId} /> : null}
         </span>
       }
     />

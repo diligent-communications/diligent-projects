@@ -97,7 +97,7 @@ test('the catalog lists every operation once, with its CLI command, MCP tool, HT
     'contract.attach_signed_copy', 'contract.keep_paper', 'contract.read', 'contract.read_signed_copy', 'contract.record_signed', 'contract.void_signing',
   ]);
   assert.deepEqual(names.filter((name) => name.startsWith('paper.')).sort(), [
-    'paper.contract', 'paper.draw', 'paper.estimate', 'paper.invoice', 'paper.letterhead',
+    'paper.contract', 'paper.draw', 'paper.estimate', 'paper.invoice', 'paper.keep_progress_waiver', 'paper.letterhead', 'paper.progress_waiver',
   ]);
   assert.equal(new Set(names).size, names.length);
   assert.equal(new Set(tools).size, tools.length);
