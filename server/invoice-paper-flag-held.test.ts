@@ -279,7 +279,8 @@ test('non-sharing ledger errors, stage-creation saves, damaged papers and other 
       held.release();
     }
   }
-  // A stage-creation save (attaching a newly kept reference to an older issued invoice) is not this refusal.
+  // A held stage-creation save (attaching a newly kept reference to an older issued invoice) is its own refusal, with
+  // the "could not be attached" wording rather than this one (see invoice-paper-attach-held.test.ts).
   {
     const env = issuedWithStagedPaper(t, 'flag-attach');
     env.billing.write({ requestId: 'seed-older', contentHash: 'seed-older', meta: { actor, at: '2041-04-07T12:00:00.000Z', operation: 'seed' } }, (database) => {
@@ -291,10 +292,14 @@ test('non-sharing ledger errors, stage-creation saves, damaged papers and other 
     const held = holdLedger(t, env.ledger, 'EPERM');
     try {
       assert.throws(() => finishInvoicePaper(env.billing, env.invoice()), (error: unknown) => {
-        assert.equal(error, held.error);
-        assert.equal((error as { billingSaveHeld?: unknown }).billingSaveHeld, undefined);
+        assert.ok(error instanceof OperationFailure);
+        assert.equal(error.code, 'paper_not_saved');
+        assert.equal((error as Error & { cause?: unknown }).cause, held.error);
+        assert.match(error.message, /could not be attached/);
+        assert.doesNotMatch(error.message, /kept PDF is saved/);
         return true;
       });
+      assert.equal(held.attempts, 5);
     } finally {
       held.release();
     }

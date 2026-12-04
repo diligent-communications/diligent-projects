@@ -206,6 +206,25 @@ export function finishInvoicePaper(billing: BillingStore, invoice: StoredInvoice
     if (!invoice.packetPaper) throw new OperationFailure('paper_file_damaged', 'The kept Draw packet PDF is missing.', { invoiceId });
     return bindDrawInvoicePacket(face, files.readPreview(invoice.packetPaper), false, issue.invoiceLayout ?? 1);
   }
+  /** A path-free retryable refusal for a file another program still holds, keeping the rename error as its cause. */
+  const held = (error: unknown, message: string) => {
+    const reason = (error as NodeJS.ErrnoException).code;
+    return Object.assign(new OperationFailure('paper_not_saved', message, { invoiceId, ...(reason ? { reason } : {}) }), { cause: error });
+  };
+  /**
+   * Attach a restaged issue PDF's reference to an issued record that promises a kept layout but has none. When Windows
+   * still holds billing.json through the Billing store's bounded retry (the store marks that error `billingSaveHeld`),
+   * nothing is recorded, the verified stage stays under the app's custody for the next read or listener start, and the
+   * answer is the same retryable refusal. Any other error is thrown as it is.
+   */
+  function attach(staged: KeptDrawPaper) {
+    try {
+      return billing.attachInvoicePaper(invoiceId, staged);
+    } catch (error) {
+      if ((error as { billingSaveHeld?: unknown } | null)?.billingSaveHeld !== true) throw error;
+      throw held(error, 'The invoice is recorded. Its kept PDF could not be attached because another program is still using the Billing file. Try reading the invoice again shortly.');
+    }
+  }
   /**
    * Publish a committed record's verified stage, then record it as finished. When Windows still holds the stage after
    * the paper store's bounded retry, or holds billing.json through the Billing store's bounded retry while recording it
@@ -214,10 +233,6 @@ export function finishInvoicePaper(billing: BillingStore, invoice: StoredInvoice
    * its cause. A PDF already published stays published. Any other error is thrown as it is.
    */
   function publish(record: 'issue' | 'void', reference: KeptDrawPaper) {
-    const held = (error: unknown, message: string) => {
-      const reason = (error as NodeJS.ErrnoException).code;
-      return Object.assign(new OperationFailure('paper_not_saved', message, { invoiceId, ...(reason ? { reason } : {}) }), { cause: error });
-    };
     try {
       files.publishInvoice(reference);
     } catch (error) {
@@ -238,7 +253,7 @@ export function finishInvoicePaper(billing: BillingStore, invoice: StoredInvoice
   if ((!reference && issue.invoiceLayout) || issue.paperStaged) {
     if (!reference || !files.hasInvoicePaper(reference)) {
       const staged = stage(restoreIssuePaper, issuedAt, reference);
-      reference ??= billing.attachInvoicePaper(invoiceId, staged);
+      reference ??= attach(staged);
     }
     publish('issue', reference);
   }
