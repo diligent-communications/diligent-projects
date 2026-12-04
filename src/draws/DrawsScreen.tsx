@@ -927,6 +927,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
               keptComposite={Boolean(draw.issue.preparedInvoice?.invoicePaper || draw.issue.preparedInvoice?.invoiceLayout)}
               expectedCompositeSha256={draw.issue.preparedInvoice?.invoicePaper?.sha256}
               packetPaperSha256={draw.issue.paper?.sha256}
+              allowProgressWaiver={owner && serverMode && Boolean(draw.issue.paper) && !draw.issue.snapshot.final && draw.issue.snapshot.totals.customerChargeCents > 0}
               readInvoice={billing.readInvoice}
             />
           ) : (
