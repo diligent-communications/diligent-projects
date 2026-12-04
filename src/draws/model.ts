@@ -208,6 +208,19 @@ export type VendorBill = {
 
 export type ContingencyPool = { label: string; fundedCents: number | null; hadFunding?: true };
 
+export type CustomerDrawAudit = { actor: Actor; at: string; requestId: string };
+
+export type CustomerDraw = CustomerDrawAudit & {
+  customerDrawId: string;
+  /** Null identifies the approved Contingency pool. */
+  sourceLineId: string | null;
+  sourceLabel: string;
+  amountCents: number;
+  description: string;
+  date: string;
+  reversal?: CustomerDrawAudit;
+};
+
 export type LineFinishMovement = {
   lineId: string;
   drawId: string;
@@ -258,6 +271,8 @@ export type AcceptedEstimatePacket = {
 };
 
 export type DrawBook = {
+  /** Owner purchases reserve working availability without becoming contractor billing. */
+  customerDraws?: CustomerDraw[];
   /** Append-only transfers between the original bid allocations and Contingency. */
   lineFinishMovements?: LineFinishMovement[];
   jobId: string;
@@ -603,6 +618,15 @@ export function parseDrawAmount(text: string): DrawAmountInput {
 
 const messages: Record<string, string> = {
   line_ceiling_exceeded: 'This amount would bill past the line’s billing limit.',
+  line_customer_draw_limit: 'Available amount exceeded. A customer draw uses part of this line’s allowance. The amount exceeds the balance available after saved Draws and customer draws.',
+  line_finish_customer_draw_active: 'Reverse the active customer draws on this line before finishing it.',
+  forbidden: 'Only the account owner can record or reverse a customer draw.',
+  customer_draw_invalid: 'Check Draw budget. Enter a positive amount, a description up to 160 characters, and a valid date.',
+  customer_draw_source_ineligible: 'Customer draws require an active fixed-price Draw schedule with a verified balance.',
+  customer_draw_limit: 'Check Draw budget. The amount exceeds the balance available after saved Draws and customer draws.',
+  customer_draw_confirmation_stale: 'Draws changed since this customer draw was reviewed. Review the saved balance and confirm again.',
+  customer_draw_not_active: 'This customer draw is already reversed or could not be found.',
+  customer_draw_exists: 'A customer draw with this ID is already saved.',
   cost_plus_cost_missing: 'Record a cost on this Cost-Plus line before billing it.',
   cost_plus_markup_missing: 'This Cost-Plus line has no accepted markup and cannot be billed.',
   cost_plus_markup_fixed: 'The markup on this Cost-Plus line was fixed at acceptance.',

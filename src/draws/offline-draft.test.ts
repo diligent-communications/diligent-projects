@@ -57,8 +57,8 @@ test('derive the shown book from its saved revision and reload without storing a
 
 test('only the named kinds can queue and a separate online operation waits until the queue is empty', () => {
   assert.deepEqual(drawCommandTypes.filter((type) => worksOffline({ type } as DrawCommand)).sort(), [
-    'add_contingency_row', 'apply_percent_complete', 'apply_suggestion', 'bill_remainder', 'create_draft', 'finish_line', 'mark_draw_final', 'mark_line_done', 'remove_contingency_row',
-    'remove_draft', 'reopen_line', 'set_cost_override', 'set_line_amount', 'set_line_note', 'set_manual_cost', 'set_markup', 'set_tax_rate',
+    'add_contingency_row', 'apply_percent_complete', 'apply_suggestion', 'bill_remainder', 'create_draft', 'finish_line', 'mark_draw_final', 'mark_line_done',
+    'record_customer_draw', 'remove_contingency_row', 'remove_draft', 'reopen_line', 'reverse_customer_draw', 'set_cost_override', 'set_line_amount', 'set_line_note', 'set_manual_cost', 'set_markup', 'set_tax_rate',
   ]);
   const clean = record();
   assert.equal(canRunOnline(clean), true);

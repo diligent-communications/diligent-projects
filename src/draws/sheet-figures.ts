@@ -1,4 +1,4 @@
-import { contingencyCents, contingencyLedger, drawTotals, issuedDraws, issuedTaxCredits, lineCeilingCents, lineContractCents, priorBilledCents, recordedCostCents, type DrawHelperRow } from './engine.ts';
+import { contingencyCents, contingencyLedger, customerDrawUsage, drawTotals, issuedDraws, issuedTaxCredits, lineCeilingCents, lineContractCents, priorBilledCents, recordedCostCents, type DrawHelperRow } from './engine.ts';
 import { legacyTaxCredits } from './line-tax.ts';
 import { checkedSum, type Draw, type DrawBook } from './model.ts';
 
@@ -11,7 +11,7 @@ export function drawJobSummary(book: DrawBook) {
     ...book.lines.map((line) => priorBilledCents(book, line.lineId)),
     ...issuedDraws(book).map((draw) => contingencyCents(book, draw)),
   ]);
-  return { contractCents, billedCents, leftCents: contractCents == null ? null : Math.max(0, contractCents - billedCents) };
+  return { contractCents, billedCents, leftCents: contractCents == null ? null : Math.max(0, contractCents - billedCents - customerDrawUsage(book)) };
 }
 
 export function lineFinish({ approvedCents, toDateCents }: DrawHelperRow) {
@@ -54,12 +54,13 @@ export function sheetContingencyCharges(draws: readonly Draw[]) {
 }
 
 export function wholeJobFigures(book: DrawBook, lines: readonly DrawHelperRow[]) {
-  const funded = contingencyLedger(book).allocatedCents ?? 0;
+  const ledger = contingencyLedger(book);
+  const funded = ledger.allocatedCents ?? 0;
   const approvedCents = sumKnown([funded, ...lines.map((line) => line.approvedCents)]);
   const limits = lines.map((line) => lineLimitCell(line, book.pricing === 'cost_plus'));
   const contingencyTotal = checkedSum(book.draws.map((draw) => contingencyCents(book, draw)));
   const finalCents = sumKnown([Math.max(funded, contingencyTotal), ...lines.map((line) => lineFinish(line).finalCents)]);
-  const leftCents = sumKnown([funded - contingencyTotal, ...limits]);
+  const leftCents = sumKnown([funded - contingencyTotal - ledger.customerUsedCents, ...limits]);
   return { approvedCents, finalCents, differenceCents: finalCents == null || approvedCents == null ? null : finalCents - approvedCents, leftCents };
 }
 

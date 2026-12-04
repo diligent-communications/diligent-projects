@@ -66,6 +66,24 @@
 
 /* ----------------------------------------------------------------- sheet */
 
+.draws-screen .customer-draws {
+  min-width: 0;
+  padding: 0 var(--base-size-8);
+}
+
+.draws-screen .customer-draws-toolbar,
+.draws-screen .customer-draws-entries li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--base-size-4) var(--base-size-12);
+}
+
+.draws-screen .customer-draws-toolbar h2 { margin: 0; }
+.draws-screen .customer-draws-toolbar select { max-width: 100%; }
+.draws-screen .customer-draws-entries { list-style: none; margin: 0; padding: 0; }
+.draws-screen .customer-draws-entries li { margin-top: var(--base-size-4); }
+
 .draws-screen .draw-amount-editor {
   display: flex;
   align-items: center;

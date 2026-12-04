@@ -18,9 +18,10 @@ import { createJobStore } from '../server/job-store.ts';
 import { createDrawBook, drawsStoreFor } from '../server/draws-operations.ts';
 import { syntheticMixedTaxBook } from '../src/draws/fixtures.ts';
 import { handleApi } from '../server/local-api.ts';
-import { drawsOperations, type OperationAnswer } from '../server/operations.ts';
+import { drawsOperations, templates, type OperationAnswer } from '../server/operations.ts';
 import { readDrawsStanding, drawsScreenHooks, callDrawsOperation } from '../src/draws/http-transport.ts';
 import { runScreenCommand } from '../src/draws/client.ts';
+import { deriveDraft } from '../src/estimate/model.ts';
 import type { DrawBook, DrawPacketSnapshot } from '../src/draws/model.ts';
 import type { InvoiceFace } from '../src/billing/model.ts';
 
@@ -127,6 +128,65 @@ test('CLI, MCP and the app share the gross Draw and the split of its taxable inv
       ['release', 1_277, 'agent'], ['return', 1_277, 'person'],
     ]);
     assert.deepEqual((await cli('draws.reprint_packet', { drawId })).data, invoice);
+  } finally {
+    await client.close();
+    await api.close();
+  }
+});
+
+test('CLI, MCP and Draws HTTP share customer draw identity, confirmed cents and reversal', async () => {
+  const api = await startApi();
+  const client = new Client({ name: 'synthetic-customer-draws', version: '1' });
+  const jobId = 'SYN-CUSTOMER-DRAWS';
+  try {
+    const template = templates[0]!;
+    const draft = deriveDraft(template, jobId);
+    const line = draft.lines[0]!;
+    api.store.createJob(jobId, { jobId, customerName: 'Synthetic Customer', customerPhone: '', siteLabel: '1 Synthetic Way', templateId: template.id, documents: [],
+      draft: { ...draft, taxRateBps: 0, items: draft.items.filter(({ itemId }) => itemId === line.itemId),
+        lines: [{ ...line, name: 'Framing', quantityThousandths: 1000, unitCostCents: 1_250_000, markupBps: 0 }] } });
+    await client.connect(new StdioClientTransport({ command: process.execPath,
+      args: ['--experimental-strip-types', 'agent/mcp-server.ts', '--api', api.api], cwd: root, stderr: 'pipe' }));
+    const cli = async (operation: string, input: Record<string, unknown>) => {
+      const answer = await runProjects([operation, '--input', JSON.stringify({ jobId, ...input })], { PROJECTS_API: api.api });
+      assert.equal(answer.code, 0, answer.stderr);
+      return ok(JSON.parse(answer.stdout));
+    };
+    const mcp = async (operation: string, input: Record<string, unknown>) => {
+      const answer = await client.callTool({ name: operation.replace('.', '_'), arguments: { jobId, ...input } });
+      assert.equal(answer.isError === true, false, JSON.stringify(answer.content));
+      return ok(answer.structuredContent as OperationAnswer);
+    };
+    const accepted = await cli('estimate.accept', { requestId: 'accept', contingencyCents: 800_000 });
+    const before = await cli('draws.get_book', {});
+    assert.deepEqual(before.data, (await mcp('draws.get_book', {})).data);
+    assert.deepEqual((before.data as { customerDrawSources: unknown[] }).customerDrawSources, [
+      { sourceLineId: line.lineId, label: 'Framing', availableCents: 1_250_000 },
+      { sourceLineId: null, label: 'Contingency', availableCents: 800_000 },
+    ]);
+    const exact = { requestId: 'record', baseRevision: accepted.revision, confirmedRevision: accepted.revision,
+      confirmedAvailableCents: 800_000, amountCents: 237_550, customerDrawId: 'pool-use', sourceLineId: null,
+      date: '2026-11-19', description: 'Owner purchased exterior fixtures' };
+    const recorded = await mcp('draws.record_customer_draw', exact);
+    const replay = await mcp('draws.record_customer_draw', exact);
+    assert.equal(replay.replayed, true);
+    assert.deepEqual(replay.book, recorded.book);
+    const hooks = drawsScreenHooks(jobId, api.appFetch);
+    const screen = await hooks.onReload();
+    assert.ok(screen);
+    assert.deepEqual(screen.book, recorded.book);
+    const reversed = await runScreenCommand(screen, { type: 'reverse_customer_draw', customerDrawId: 'pool-use',
+      confirmedCents: 237_550, confirmedRevision: screen.revision! },
+    { actor: { kind: 'person' }, onCommand: hooks.onCommand, requestId: 'reverse' });
+    assert.ok(reversed.ok, reversed.error ?? '');
+    assert.equal(reversed.state.revision, screen.revision! + 1);
+    assert.deepEqual((await mcp('draws.get_book', {})).data, (await cli('draws.get_book', {})).data);
+    const entry = reversed.state.book.customerDraws?.[0];
+    assert.deepEqual([entry?.amountCents, entry?.actor.kind, entry?.reversal?.actor.kind], [237_550, 'agent', 'person']);
+    const cliSaved = await cli('draws.record_customer_draw', { ...exact, requestId: 'cli-purchase', customerDrawId: 'line-use',
+      sourceLineId: line.lineId, confirmedAvailableCents: 1_250_000, amountCents: 245_025,
+      baseRevision: reversed.state.revision, confirmedRevision: reversed.state.revision });
+    assert.deepEqual((await hooks.onReload())?.book, cliSaved.book);
   } finally {
     await client.close();
     await api.close();

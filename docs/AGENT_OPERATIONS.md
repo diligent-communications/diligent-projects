@@ -220,6 +220,8 @@ A job whose Draws have been opened can reopen from its device copy while the loc
 | `draws.apply_percent_complete` | write | Draws sheet: % | `POST /api/operations/draws.apply_percent_complete` (the app) | `projects draws.apply_percent_complete` | `draws_apply_percent_complete` |
 | `draws.mark_line_done` | write | Draws sheet: Done | `POST /api/operations/draws.mark_line_done` (the app) | `projects draws.mark_line_done` | `draws_mark_line_done` |
 | `draws.line_finish_quote` | read | Draws sheet: amount shown for Finish line or Reopen line on a saved draft | `POST /api/operations/draws.line_finish_quote` | `projects draws.line_finish_quote` | `draws_line_finish_quote` |
+| `draws.record_customer_draw` | write | Draws: Customer draws, Add customer draw from | `POST /api/operations/draws.record_customer_draw` | `projects draws.record_customer_draw` | `draws_record_customer_draw` |
+| `draws.reverse_customer_draw` | write | Draws: Customer draws, Reverse | `POST /api/operations/draws.reverse_customer_draw` | `projects draws.reverse_customer_draw` | `draws_reverse_customer_draw` |
 | `draws.finish_line` | write | Draws sheet: Finish line transfers the confirmed unused cents to Contingency | `POST /api/operations/draws.finish_line` | `projects draws.finish_line` | `draws_finish_line` |
 | `draws.reopen_line` | write | Draws sheet: Reopen line returns the confirmed release from available Contingency | `POST /api/operations/draws.reopen_line` | `projects draws.reopen_line` | `draws_reopen_line` |
 | `draws.set_manual_cost` | write | Draw Helper pane: Cost entered by hand | `POST /api/operations/draws.set_manual_cost` (the app) | `projects draws.set_manual_cost` | `draws_set_manual_cost` |
@@ -260,6 +262,8 @@ A job whose Draws have been opened can reopen from its device copy while the loc
 | `draws.history` | read | Agents only for now | `POST /api/operations/draws.history` | `projects draws.history` | `draws_history` |
 
 **Finish and reopen a fixed-price bid line.** Read `draws.line_finish_quote` with the saved `drawId` and `lineId`. Show the owner the quoted `confirmedCents` and action. For the confirmed action, send the same IDs, `confirmedCents`, `confirmedRevision` as both the confirmation revision and `baseRevision`, and a `requestId`. Keep the entire request unchanged for an uncertain save. If the saved revision or amount has changed, read a new quote and get confirmation again.
+
+**Record or reverse a customer draw.** Read `draws.get_book` for `customerDrawSources`, `book.customerDraws` and the saved revision. Show the owner the exact source, purchase amount, description, date and `confirmedAvailableCents` to record. Use the `sourceLineId` from the selected source, with `null` for Contingency. For a reversal show the original receipt and send its `customerDrawId` and exact `confirmedCents`. Use the saved revision for both `baseRevision` and `confirmedRevision`. Keep the customer draw ID and the entire request unchanged when retrying an uncertain save. A changed saved revision requires a new confirmation.
 
 Finishing moves the original bid less issued billing and every saved draft amount into Contingency. The locked billing can still issue. Reopening returns the recorded release. A shortfall reports `contingency_return_shortfall` with `shortfallCents` and leaves the line closed. `draws.get_book` includes `lineFinishMovements` on the book and shows owner funding, line releases, allocated cents and remaining cents in the Contingency ledger.
 

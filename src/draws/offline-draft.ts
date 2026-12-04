@@ -1,5 +1,5 @@
 import type { DrawInvoiceFact } from './client.ts';
-import { applyDrawCommand, isLineFinishCommand, type DrawCommand } from './commands.ts';
+import { applyDrawCommand, needsSavedConfirmation, type DrawCommand } from './commands.ts';
 import { DrawsError, errorMessage, formatMoney, formatRate, taxChoiceText, type DrawBook } from './model.ts';
 
 const offlineKinds = [
@@ -8,6 +8,7 @@ const offlineKinds = [
   'set_manual_cost', 'set_cost_override', 'set_markup',
   'bill_remainder', 'set_line_note',
   'finish_line', 'reopen_line',
+  'record_customer_draw', 'reverse_customer_draw',
 ] as const;
 
 export type OfflineDrawCommand = Extract<DrawCommand, { type: typeof offlineKinds[number] }>;
@@ -48,7 +49,7 @@ export function shownBook(record: LocalDraws): DrawBook {
   let book = record.base.book;
   for (const { command } of record.queue) {
     // A confirmed transfer changes displayed allocations only after the saved receipt arrives.
-    if (isLineFinishCommand(command)) continue;
+    if (needsSavedConfirmation(command)) continue;
     try {
       book = applyDrawCommand(book, command, previewContext);
     } catch (error) {
@@ -87,7 +88,7 @@ export function enqueue(record: LocalDraws, command: DrawCommand, newId: NewId =
   if (!worksOffline(command)) {
     return { ok: false, record, code: 'online_only', message: 'This action needs a connection and no unsent Draws edits.' };
   }
-  if (isLineFinishCommand(command) && !canRunOnline(record)) {
+  if (needsSavedConfirmation(command) && !canRunOnline(record)) {
     return { ok: false, record, code: 'draws_edits_unsent', message: 'Send or resolve the Draws edits on this device first.' };
   }
   const last = record.queue.at(-1);
@@ -175,6 +176,12 @@ function conflictBase(record: LocalDraws): DrawsBase | null {
 export function keepDeviceEdits(record: LocalDraws, newId: NewId = newRequestId): LocalDraws {
   const base = conflictBase(record);
   if (record.saveState !== 'conflict' || !base) return record;
+  const first = record.queue[0];
+  if (first?.command.type === 'record_customer_draw' || first?.command.type === 'reverse_customer_draw') {
+    const code = 'customer_draw_confirmation_stale';
+    return { ...localFromServer(record.jobId, base), queue: record.queue, saveState: 'refused',
+      refusal: { requestId: first.requestId, code, message: errorMessage(new DrawsError(code)) } };
+  }
   const queue = record.queue.map(({ command }) => ({ command, requestId: newId(), sentBaseRevision: null }));
   return { ...localFromServer(record.jobId, base), queue, saveState: 'local' };
 }
@@ -224,6 +231,9 @@ export function drawsDifferences(device: DrawBook, saved: DrawBook): string[] {
     else if (JSON.stringify(onDevice) !== JSON.stringify(onServer)) differences.push(`${label}: differs from the saved copy`);
   }
   compare('Contingency funding:', formatMoney(device.contingency.fundedCents), formatMoney(saved.contingency.fundedCents));
+  for (const [local, server] of paired(device.customerDraws ?? [], saved.customerDraws ?? [], (entry) => entry.customerDrawId)) {
+    comparePresence(`Customer draw · ${(server ?? local)!.description}`, local, server);
+  }
   for (const [left, right] of paired(device.lines, saved.lines, (line) => line.lineId)) {
     const label = right?.label ?? left!.label;
     if (!left || !right) {
