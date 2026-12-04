@@ -242,6 +242,15 @@
   }
 }
 
+/* The % column stays 48 px wide. Its box gives the figure the room the cell's and the box's padding took, so 100 and
+   99.99 read whole; the right-aligned figure ends within a pixel of the % heading and a read-only percent. */
+.draws-screen .sheet-grid [data-grid-host] .tabulator-row .tabulator-cell[tabulator-field="_b_percent"]:has(.cell-edit) {
+  padding-inline: var(--base-size-2);
+}
+.draws-screen .sheet-grid [data-grid-host] .tabulator-cell[tabulator-field="_b_percent"] .cell-edit input {
+  padding: 0 var(--base-size-4) 0 0;
+}
+
 .draws-screen .sheet-grid .draws-cell-button {
   min-width: 0;
   min-height: var(--control-small-size);
