@@ -33,7 +33,7 @@ import { messageForCode, type AcceptedEstimatePacket } from '../src/draws/model.
 import { buildDraftPacketPreview } from '../src/draws/packet.ts';
 import { estimatePacketDigest } from '../src/jobs/packet.ts';
 import { readBusinessLogo } from './billing-logo.ts';
-import { billingStoreFor, type BillingStore, type StoredInvoice } from './billing-store.ts';
+import { billingStoreFor, type BillingHistoryEntry, type BillingStore, type StoredInvoice } from './billing-store.ts';
 import { idPattern, jobIdField, OperationFailure, readJobOrThrow, type Workflow } from './catalog.ts';
 import { readAcceptedEstimatePacket } from './draws-operations.ts';
 import { drawsStoreFor, ownValue, type DrawsStore } from './draws-store.ts';
@@ -676,6 +676,36 @@ export function keepContractPaper(
 }
 
 /**
+ * Where an exported paper comes from: its source record, the saved revision it was rendered or frozen from, and
+ * whether it is working, frozen or void. `digest` is the frozen packet or face digest when the source has one.
+ * A kept paper names the revision recorded by the write that froze it, never the record's current revision;
+ * `revision` is left out only when an older record never journaled that write.
+ */
+export type PaperSource = {
+  kind: 'estimate' | 'invoice' | 'draw';
+  status: 'working' | 'frozen' | 'void';
+  jobId?: string;
+  drawId?: string;
+  invoiceId?: string;
+  revision?: number;
+  digest?: string;
+};
+
+const sourced = <T extends object>(file: T, source: PaperSource): T & { source: PaperSource } => ({ ...file, source });
+
+/** The estimate acceptance a proposal or contract was frozen from. */
+const acceptedSource = (jobId: string, entry: AcceptedEstimatePacket): PaperSource => ({
+  kind: 'estimate', status: 'frozen', jobId, revision: entry.estimateRevision, digest: entry.packet.digest,
+});
+
+/** The invoice revision written by the request that issued it (standalone issue or Draw invoice write). */
+function invoiceIssueRevision(history: readonly BillingHistoryEntry[], invoice: StoredInvoice): number | undefined {
+  const subject = `invoice:${invoice.invoiceId}`;
+  const requests = new Set([invoice.issue?.requestId, `draw-invoice:${invoice.invoiceId}`]);
+  return history.find((entry) => entry.subject === subject && requests.has(entry.requestId))?.revision;
+}
+
+/**
  * Select the exact accepted packet for an explicit packet digest, newest first, optionally pinned to its estimate
  * revision, and verify its fingerprint. Shared by `paper.estimate` and `paper.contract` so both refuse an unknown or
  * mismatched selector the same way and never fall back to another acceptance.
@@ -814,7 +844,9 @@ export const paperWorkflow: Workflow = {
           throw new OperationFailure('estimate_not_accepted', 'Accept the estimate before reading a kept proposal PDF.', { jobId });
         }
         const entry = acceptedPacketByDigest(record.book, jobId, requestedDigest, requestedRevision, 'proposal');
-        const { file, keptPreview } = readKept(jobId, entry, entry.estimateRevision, { packetDigest: requestedDigest });
+        const kept = readKept(jobId, entry, entry.estimateRevision, { packetDigest: requestedDigest });
+        const file = sourced(kept.file, acceptedSource(jobId, entry));
+        const keptPreview = kept.keptPreview;
         if (!preview) return file;
         const lock = estimateLockState(context.store, record, job);
         const latestCurrent = lock.locked && lock.acceptedRevision !== null
@@ -833,7 +865,10 @@ export const paperWorkflow: Workflow = {
       }
       const resolved = resolvePreviewRead(context, input, { includeExplicitCurrentWorkingDatedSchedule: true });
       if (resolved.frozen || resolved.currentAcceptance || (!resolved.working && resolved.accepted)) {
-        const { file, keptPreview } = readKept(resolved.jobId, resolved.frozen ? resolved.acceptedEntry : null, resolved.revision);
+        const acceptedEntry = resolved.frozen ? resolved.acceptedEntry : null;
+        const kept = readKept(resolved.jobId, acceptedEntry, resolved.revision);
+        const file = sourced(kept.file, acceptedSource(resolved.jobId, acceptedEntry!));
+        const keptPreview = kept.keptPreview;
         return preview
           ? {
               ...file,
@@ -852,7 +887,10 @@ export const paperWorkflow: Workflow = {
         date: context.today(),
         mode: 'working',
       });
-      const file = renderProposalFile(paper, proposalPaperFileName(resolved.jobId, paper.preliminary), proposalPaperIdentity(paper));
+      const file = sourced(
+        renderProposalFile(paper, proposalPaperFileName(resolved.jobId, paper.preliminary), proposalPaperIdentity(paper)),
+        { kind: 'estimate', status: 'working', jobId: resolved.jobId, revision: resolved.revision },
+      );
       return preview
         ? {
             ...file,
@@ -949,7 +987,9 @@ export const paperWorkflow: Workflow = {
         && latestCurrent?.packet.digest === entry.packet.digest;
 
       if (entry.contractPaper !== undefined || entry.contractLayout !== undefined) {
-        const { file, preview: keptPreview, proposalPaper } = verifyKeptContractPaper(context.store.directory, jobId, entry);
+        const verified = verifyKeptContractPaper(context.store.directory, jobId, entry);
+        const { preview: keptPreview, proposalPaper } = verified;
+        const file = sourced(verified.file, acceptedSource(jobId, entry));
         return preview
           ? {
               ...file,
@@ -983,7 +1023,10 @@ export const paperWorkflow: Workflow = {
         ...(includeAdditionalOwner !== undefined ? { includeAdditionalOwner } : {}),
         requireCustomerReady: false,
       });
-      const file = renderContractFile(composed, contractPacketFileName(jobId, true));
+      const file = sourced(
+        renderContractFile(composed, contractPacketFileName(jobId, true)),
+        { ...acceptedSource(jobId, entry), status: 'working' },
+      );
       return {
         ...file,
         preview: composed,
@@ -1026,7 +1069,11 @@ export const paperWorkflow: Workflow = {
         const reference = invoice.status === 'void' ? invoice.void?.paper : kept;
         if (!reference) throw new OperationFailure('paper_file_damaged', 'The kept void invoice PDF is missing.', { invoiceId });
         const files = paperStore(store.directory);
-        const file = files.read(reference.sha256);
+        const revision = invoiceIssueRevision(database.history, invoice);
+        const file = sourced(files.read(reference.sha256), {
+          kind: 'invoice', status: invoice.status === 'void' ? 'void' : 'frozen', invoiceId,
+          ...(revision !== undefined ? { revision } : {}), digest,
+        });
         return preview ? { ...file, preview: files.readPreview(reference) } : file;
       }
       const { draft } = invoice;
@@ -1045,7 +1092,10 @@ export const paperWorkflow: Workflow = {
         ...invoiceTotals(draft),
         replacesNumber: replaced?.number ?? null,
       });
-      const file = renderFile(paper, invoicePaperFileName(invoice.number), invoicePaperIdentity(paper), invoiceTextMode(paper));
+      const file = sourced(
+        renderFile(paper, invoicePaperFileName(invoice.number), invoicePaperIdentity(paper), invoiceTextMode(paper)),
+        { kind: 'invoice', status: 'working', invoiceId, revision: invoice.revision },
+      );
       return preview ? { ...file, preview: paper } : file;
     },
   }, {
@@ -1077,7 +1127,19 @@ export const paperWorkflow: Workflow = {
         const reference = invoice?.status === 'void' ? invoice.void?.packetPaper : invoiceId ? invoice?.packetPaper : draw?.issue?.paper;
         if (!reference) throw new OperationFailure('paper_not_kept', 'This issued Draw has no kept PDF.', { jobId, drawId });
         const files = paperStore(store.directory);
-        const file = files.read(reference.sha256);
+        // The Draw issue this packet was frozen by: the current issue, or the earlier issue a reopen kept by invoice.
+        const selectedInvoiceId = invoiceId ?? draw?.issue?.invoiceId;
+        const issueRequestId = draw?.issue && (!invoiceId || draw.issue.invoiceId === invoiceId)
+          ? draw.issue.requestId
+          : draw?.priorIssues?.find((prior) => prior.invoiceId === selectedInvoiceId)?.requestId;
+        const revision = issueRequestId === undefined ? undefined : ownValue(record.journal, issueRequestId)?.revision;
+        const digest = (invoice?.issue?.face.packet ?? draw?.issue?.snapshot)?.digest;
+        const file = sourced(files.read(reference.sha256), {
+          kind: 'draw', status: invoice?.status === 'void' ? 'void' : 'frozen', jobId, drawId,
+          ...(selectedInvoiceId ? { invoiceId: selectedInvoiceId } : {}),
+          ...(revision !== undefined ? { revision } : {}),
+          ...(digest ? { digest } : {}),
+        });
         return preview ? { ...file, preview: files.readPreview(reference) } : file;
       }
       if (!record.book.amountsIncludeTax) {
@@ -1092,7 +1154,9 @@ export const paperWorkflow: Workflow = {
         wording && { body: wording.slots.body, sample: wording.sample },
         orderWording && { body: orderWording.slots.body, sample: orderWording.sample });
       const paper = drawPaper(packet, business, logo);
-      return renderFile(paper, drawPaperFileName(packet.drawNumber), drawPaperIdentity(paper));
+      return sourced(renderFile(paper, drawPaperFileName(packet.drawNumber), drawPaperIdentity(paper)), {
+        kind: 'draw', status: 'working', jobId, drawId, revision: record.revision,
+      });
     },
   }],
 };
