@@ -675,6 +675,41 @@ export function keepContractPaper(
   };
 }
 
+/**
+ * Select the exact accepted packet for an explicit packet digest, newest first, optionally pinned to its estimate
+ * revision, and verify its fingerprint. Shared by `paper.estimate` and `paper.contract` so both refuse an unknown or
+ * mismatched selector the same way and never fall back to another acceptance.
+ */
+function acceptedPacketByDigest(
+  book: { jobId: string; acceptedPackets?: AcceptedEstimatePacket[] },
+  jobId: string,
+  packetDigest: string,
+  revision: number | undefined,
+  paper: 'proposal' | 'contract',
+): AcceptedEstimatePacket {
+  const matched = book.acceptedPackets?.slice().reverse().find((item) =>
+    item.packet?.digest === packetDigest
+    && (revision === undefined || item.estimateRevision === revision),
+  ) ?? null;
+  if (!matched) {
+    throw new OperationFailure('paper_not_kept', `No accepted estimate packet with that digest has a kept ${paper} PDF.`, {
+      jobId,
+      ...(revision !== undefined ? { revision } : {}),
+      packetDigest,
+    });
+  }
+  if (
+    matched.packet.jobId !== book.jobId
+    || matched.packet.revision !== matched.estimateRevision
+    || matched.packet.digest !== estimatePacketDigest(matched.packet)
+  ) {
+    throw new OperationFailure('packet_digest_mismatch', 'The accepted packet no longer matches its fingerprint.', {
+      revision: matched.estimateRevision,
+    });
+  }
+  return matched;
+}
+
 /** Promote all pending staged accepted proposal PDFs across every Draw book on startup. */
 export function catchUpProposalPapers(
   draws: DrawsStore,
@@ -737,32 +772,68 @@ export const paperWorkflow: Workflow = {
     },
   }, {
     name: 'paper.estimate', tool: 'paper_estimate', title: 'Read a proposal PDF',
-    description: 'Return the kept Condensed proposal PDF for an accepted estimate revision or render a working Condensed proposal PDF from a saved working revision and current Settings. Default unlocked reads and explicit reads of the current unlocked, unaccepted revision include the live dated Schedule; older working revisions omit live Schedule dates, and earlier acceptances without a kept proposal PDF return paper_not_kept.',
+    description: 'Return the kept Condensed proposal PDF for an accepted estimate revision or render a working Condensed proposal PDF from a saved working revision and current Settings. Default unlocked reads and explicit reads of the current unlocked, unaccepted revision include the live dated Schedule; older working revisions omit live Schedule dates, and earlier acceptances without a kept proposal PDF return paper_not_kept. Pass packetDigest to read the exact kept proposal of one acceptance, including a superseded same-revision reacceptance; an unknown or mismatched digest returns paper_not_kept and never falls back to another acceptance or a working render.',
     access: 'read', revisioned: false, idempotent: true, destructive: false,
     subject: 'job', app: 'Preview → Proposal → Download PDF', appRoutes: [],
     input: {
       properties: {
         jobId: jobIdField,
-        revision: { type: 'integer', minimum: 1, description: 'Saved revision to read. Defaults to the accepted revision while locked or the latest saved working revision while unlocked; passing the current unlocked, unaccepted revision matches the default working read.' },
+        revision: { type: 'integer', minimum: 1, description: 'Saved revision to read. Defaults to the accepted revision while locked or the latest saved working revision while unlocked; passing the current unlocked, unaccepted revision matches the default working read. With packetDigest, the selected acceptance must be of this revision.' },
+        packetDigest: { type: 'string', pattern: '^[a-f0-9]{64}$', description: 'Optional accepted estimate packet SHA-256 digest to select the exact kept proposal of one acceptance, including when the same estimate revision was reaccepted with a different packet.' },
         preview: { type: 'boolean', description: 'Include the Condensed proposal layout source and revision metadata for the app preview.' },
       },
       required: ['jobId'], additionalProperties: false,
     },
-    run(context, input): PaperFile & { preview?: ProposalPaperDocument; revision?: number; accepted?: boolean; currentAcceptance?: boolean } {
-      const { preview } = input as { jobId: string; revision?: number; preview?: boolean };
-      const resolved = resolvePreviewRead(context, input, { includeExplicitCurrentWorkingDatedSchedule: true });
-      if (resolved.frozen || resolved.currentAcceptance || (!resolved.working && resolved.accepted)) {
-        const acceptedEntry = resolved.frozen ? resolved.acceptedEntry : null;
-        const kept = acceptedEntry ? finishProposalPaper(drawsStoreFor(context.store), resolved.jobId, acceptedEntry) : null;
+    run(context, input): PaperFile & {
+      preview?: ProposalPaperDocument;
+      revision?: number;
+      packetDigest?: string;
+      accepted?: boolean;
+      currentAcceptance?: boolean;
+    } {
+      const { preview, packetDigest: requestedDigest, revision: requestedRevision } = input as {
+        jobId: string;
+        revision?: number;
+        packetDigest?: string;
+        preview?: boolean;
+      };
+      // Verified kept bytes only: finishing promotes already-staged bytes and never renders.
+      const readKept = (jobId: string, entry: AcceptedProposalPaperRecord | null, revision: number, details: Record<string, unknown> = {}) => {
+        const kept = entry ? finishProposalPaper(drawsStoreFor(context.store), jobId, entry) : null;
         if (!kept) {
-          throw new OperationFailure('paper_not_kept', 'This accepted estimate has no kept proposal PDF.', {
-            jobId: resolved.jobId,
-            revision: resolved.revision,
-          });
+          throw new OperationFailure('paper_not_kept', 'This accepted estimate has no kept proposal PDF.', { jobId, revision, ...details });
         }
         const files = paperStore(context.store.directory);
-        const file = files.read(kept.sha256);
-        const keptPreview = files.readProposalPreview(kept);
+        return { file: files.read(kept.sha256), keptPreview: files.readProposalPreview(kept) };
+      };
+      if (requestedDigest !== undefined) {
+        const jobId = input.jobId as string;
+        const job = readJobOrThrow(context.store, jobId);
+        const record = drawsStoreFor(context.store).read(jobId);
+        if (!record) {
+          throw new OperationFailure('estimate_not_accepted', 'Accept the estimate before reading a kept proposal PDF.', { jobId });
+        }
+        const entry = acceptedPacketByDigest(record.book, jobId, requestedDigest, requestedRevision, 'proposal');
+        const { file, keptPreview } = readKept(jobId, entry, entry.estimateRevision, { packetDigest: requestedDigest });
+        if (!preview) return file;
+        const lock = estimateLockState(context.store, record, job);
+        const latestCurrent = lock.locked && lock.acceptedRevision !== null
+          ? readAcceptedEstimatePacket(record.book, lock.acceptedRevision)
+          : null;
+        return {
+          ...file,
+          preview: keptPreview,
+          revision: entry.estimateRevision,
+          packetDigest: entry.packet.digest,
+          accepted: true,
+          currentAcceptance: lock.locked
+            && lock.acceptedRevision === entry.estimateRevision
+            && latestCurrent?.packet.digest === entry.packet.digest,
+        };
+      }
+      const resolved = resolvePreviewRead(context, input, { includeExplicitCurrentWorkingDatedSchedule: true });
+      if (resolved.frozen || resolved.currentAcceptance || (!resolved.working && resolved.accepted)) {
+        const { file, keptPreview } = readKept(resolved.jobId, resolved.frozen ? resolved.acceptedEntry : null, resolved.revision);
         return preview
           ? {
               ...file,
@@ -840,28 +911,8 @@ export const paperWorkflow: Workflow = {
       let entry: AcceptedEstimatePacket | null = null;
       let revision: number;
       if (requestedDigest !== undefined) {
-        const matched = record.book.acceptedPackets?.slice().reverse().find((item) =>
-          item.packet?.digest === requestedDigest
-          && (requestedRevision === undefined || item.estimateRevision === requestedRevision),
-        ) ?? null;
-        if (!matched) {
-          throw new OperationFailure('paper_not_kept', 'No accepted estimate packet with that digest has a kept contract PDF.', {
-            jobId,
-            ...(requestedRevision !== undefined ? { revision: requestedRevision } : {}),
-            packetDigest: requestedDigest,
-          });
-        }
-        if (
-          matched.packet.jobId !== record.book.jobId
-          || matched.packet.revision !== matched.estimateRevision
-          || matched.packet.digest !== estimatePacketDigest(matched.packet)
-        ) {
-          throw new OperationFailure('packet_digest_mismatch', 'The accepted packet no longer matches its fingerprint.', {
-            revision: matched.estimateRevision,
-          });
-        }
-        entry = matched;
-        revision = matched.estimateRevision;
+        entry = acceptedPacketByDigest(record.book, jobId, requestedDigest, requestedRevision, 'contract');
+        revision = entry.estimateRevision;
       } else {
         if (requestedRevision === undefined) {
           if (!lock.locked) {
