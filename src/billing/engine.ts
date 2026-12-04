@@ -32,6 +32,16 @@ export function emptyDraft(): InvoiceDraft {
   return { customerId: null, jobId: null, lines: [], taxRateBps: null, memo: '' };
 }
 
+/** Extend a priced line in exact cents, with one half-up rounding after multiplication. */
+export function invoiceLineAmount(quantityThousandths: number, unitPriceCents: number): number {
+  if (![quantityThousandths, unitPriceCents].every((value) => Number.isSafeInteger(value) && value >= 0)) {
+    throw new BillingError('amount_out_of_range');
+  }
+  const cents = (BigInt(quantityThousandths) * BigInt(unitPriceCents) + 500n) / 1000n;
+  if (cents > BigInt(Number.MAX_SAFE_INTEGER)) throw new BillingError('amount_out_of_range');
+  return Number(cents);
+}
+
 /** Subtotal, tax half-up on the subtotal, and total. With no tax rate chosen, tax and total are missing, not zero. */
 export function invoiceTotals(draft: Pick<InvoiceDraft, 'lines' | 'taxRateBps'>): InvoiceTotals {
   return money(() => {

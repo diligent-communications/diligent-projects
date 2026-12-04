@@ -86,7 +86,10 @@ export type Customer = {
   email: string;
 };
 
-export type InvoiceLine = { lineId: string; description: string; amountCents: number; taxable?: true };
+export type InvoiceLine = { lineId: string; description: string; amountCents: number; taxable?: true } & (
+  | { quantityThousandths?: never; unitPriceCents?: never }
+  | { quantityThousandths: number; unitPriceCents: number }
+);
 
 /** What a standalone draft holds. Edited only while the invoice is a draft. */
 export type InvoiceDraft = {

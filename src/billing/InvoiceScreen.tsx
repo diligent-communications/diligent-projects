@@ -8,7 +8,8 @@ import { displayDate } from '../ui/display-date.ts';
  * Draft edits save as each field is left. They run one at a time, each on the revision the last one returned.
  */
 import { useEffect, useId, useMemo, useRef, useState, type InputHTMLAttributes, type ReactNode, type TextareaHTMLAttributes } from 'react';
-import { DrawsError, parseMoney, parsePercent } from '../draws/model.ts';
+import { DrawsError, parsePercent } from '../draws/model.ts';
+import { formatQuantity } from '../estimate/model.ts';
 import { BillingHeader, invoiceHref } from './BillingChrome.tsx';
 import { NewCustomerDialog } from './NewCustomerDialog.tsx';
 import type { CustomerFields, CustomerResult, CustomerTarget } from './new-customer-state.ts';
@@ -17,6 +18,7 @@ import { newRequestId, readBilling, type BillingWriter, type InvoiceView, type R
 import { InvoiceFace, printableFromFrozen } from './InvoiceFace.tsx';
 import { KeptInvoicePaper, KeptPacketDownload } from '../documents/kept-draw-packet.tsx';
 import { billingMessage, limits, type Customer, type InvoiceLine } from './model.ts';
+import { readLinePricing } from './line-input.ts';
 import { ReadGate, useBillingRead } from './ReadGate.tsx';
 import { callDrawsOperation } from '../draws/http-transport.ts';
 import { newRequestId as newDrawsRequestId } from '../draws/client.ts';
@@ -112,7 +114,7 @@ function CommitField({
   return <input {...(rest as InputHTMLAttributes<HTMLInputElement>)} {...common} onChange={(event) => setText(event.target.value)} />;
 }
 
-type Problem = { control: string; message: string; kind: 'stale' | 'refused' | 'unconfirmed' | 'local' };
+type Problem = { control: string; message: string; kind: 'stale' | 'refused' | 'unconfirmed' | 'local' | 'partial' };
 
 export function DraftEditor({ view, send, jobIds, onView, onReload }: { view: InvoiceView; send: BillingWriter; jobIds: readonly string[]; onView: (view: InvoiceView) => void; onReload: () => void }) {
   const customers = useBillingRead(() => readBilling<{ customers: Customer[] }>('list_customers'), []);
@@ -402,8 +404,11 @@ export function DraftEditor({ view, send, jobIds, onView, onReload }: { view: In
 }
 
 /** The lines table's rows and columns for the keyboard model: each line, then the add row. */
-const lineColumns = ['description', 'amount'] as const;
+const lineColumns = ['description', 'quantity', 'unit-price', 'amount'] as const;
 type LineColumn = (typeof lineColumns)[number];
+const lineLabels: Record<LineColumn, string> = {
+  description: 'Description', quantity: 'Qty', 'unit-price': 'Unit price', amount: 'Amount',
+};
 const addRow = 'add';
 
 /**
@@ -434,10 +439,24 @@ function LinesTable({
   typedRef.current = typed;
   const tableRef = useRef<HTMLTableElement>(null);
   const newLineId = useMemo(() => newRequestId('line'), [invoice.draft.lines.length]);
+  const savingRows = useRef(new Map<string, number>());
 
-  const savedText = (line: InvoiceLine, column: LineColumn) => (column === 'description' ? line.description : amountInputText(line.amountCents));
+  function savedText(line: InvoiceLine | undefined, column: LineColumn): string {
+    if (!line) return '';
+    switch (column) {
+      case 'description': return line.description;
+      case 'quantity': return formatQuantity(line.quantityThousandths ?? null);
+      case 'unit-price': return line.unitPriceCents === undefined ? '' : amountInputText(line.unitPriceCents);
+      case 'amount': return amountInputText(line.amountCents);
+    }
+  }
   const typedAt = (row: string, column: LineColumn) => typed[`${row}:${column}`];
-  const setText = (row: string, column: LineColumn, text: string) => setTyped((current) => ({ ...current, [`${row}:${column}`]: text }));
+  const setText = (row: string, column: LineColumn, text: string) => {
+    setTyped((current) => ({ ...current, [`${row}:${column}`]: text }));
+    const control = row === addRow ? 'add-line' : `line:${row}`;
+    setProblem((current) => current?.control === control &&
+      (current.kind === 'local' || current.kind === 'partial' || current.kind === 'refused') ? null : current);
+  };
   /** Drop typed text once it is saved, unless something newer was typed meanwhile. */
   const dropText = (row: string, column: LineColumn, only?: string) =>
     setTyped((current) => {
@@ -457,9 +476,10 @@ function LinesTable({
   const dirtyKeys: [string, string][] = [];
   for (const line of lines) {
     if (lineDirty(line, 'description')) dirtyKeys.push([`desc:${line.lineId}`, 'a line description']);
+    if (lineDirty(line, 'quantity') || lineDirty(line, 'unit-price')) dirtyKeys.push([`pricing:${line.lineId}`, 'a line quantity or unit price']);
     if (lineDirty(line, 'amount')) dirtyKeys.push([`amount:${line.lineId}`, 'a line amount']);
   }
-  if ((typedAt(addRow, 'description') ?? '').trim() !== '' || (typedAt(addRow, 'amount') ?? '').trim() !== '') dirtyKeys.push(['add-line', 'the new line']);
+  if (lineColumns.some((column) => typedAt(addRow, column)?.trim())) dirtyKeys.push(['add-line', 'the new line']);
   const dirtySignature = JSON.stringify(dirtyKeys);
   const reported = useRef(new Map<string, string>());
   useEffect(() => {
@@ -472,67 +492,61 @@ function LinesTable({
     for (const [key, label] of reported.current) markUnsaved(key, label)(false);
   }, []);
 
-  function amountCents(text: string, control: string): number | null | undefined {
-    try {
-      const cents = parseMoney(text);
-      if (cents === null || cents < 1) {
-        setProblem({ control, message: 'Enter an amount like 1250.00.', kind: 'local' });
-        return undefined;
-      }
-      return cents;
-    } catch {
-      setProblem({ control, message: 'Enter an amount like 1250.00.', kind: 'local' });
-      return undefined;
-    }
-  }
-
-  function saveLine(line: InvoiceLine, column: LineColumn, text: string) {
-    const control = `line:${line.lineId}`;
-    if (column === 'description') {
-      const value = text.trim();
-      // The saved value typed again (a trailing space too) is no change: nothing to send, nothing pending.
-      if (value === line.description) {
-        dropText(line.lineId, column, text);
-        return clearLineProblem(line.lineId);
-      }
-      if (!value) return setProblem({ control, message: 'Enter a description.', kind: 'local' });
-      void edit(control, 'put_invoice_line', { line: { ...line, description: value } }).then((outcome) => outcome.ok && dropText(line.lineId, column, text));
-      return;
-    }
-    const cents = amountCents(text, control);
-    if (cents === undefined) return;
-    if (cents === line.amountCents) {
-      // 400 over 400.00 is the same amount.
-      dropText(line.lineId, column, text);
-      return clearLineProblem(line.lineId);
-    }
-    void edit(control, 'put_invoice_line', { line: { ...line, amountCents: cents } }).then((outcome) => outcome.ok && dropText(line.lineId, column, text));
+  function rowPricing(row: string, line: InvoiceLine | undefined, values: Record<string, string>) {
+    const quantity = values[`${row}:quantity`] ?? savedText(line, 'quantity');
+    const unitPrice = values[`${row}:unit-price`] ?? savedText(line, 'unit-price');
+    const amount = values[`${row}:amount`];
+    return readLinePricing(quantity, unitPrice, amount ?? '', amount === undefined ? line?.amountCents : undefined);
   }
 
   function revertLine(lineId: string) {
-    dropText(lineId, 'description');
-    dropText(lineId, 'amount');
+    for (const column of lineColumns) dropText(lineId, column);
     clearLineProblem(lineId);
   }
 
-  async function addLine(): Promise<boolean> {
-    const description = typedRef.current[`${addRow}:description`] ?? '';
-    const amount = typedRef.current[`${addRow}:amount`] ?? '';
-    const value = description.trim();
-    if (!value) {
-      setProblem({ control: 'add-line', message: 'Enter a description.', kind: 'local' });
+  function saveLine(line?: InvoiceLine): boolean | Promise<boolean> {
+    const row = line?.lineId ?? addRow;
+    const control = line ? `line:${row}` : 'add-line';
+    const pending = savingRows.current.get(row) ?? 0;
+    if (!line && pending) return false;
+    const values = typedRef.current;
+    const changed = lineColumns.filter((column) => values[`${row}:${column}`] !== undefined);
+    if (line && !changed.length) return true;
+    const clearSaved = () => {
+      for (const column of changed) dropText(row, column, values[`${row}:${column}`]);
+      return true;
+    };
+    const description = (values[`${row}:description`] ?? savedText(line, 'description')).trim();
+    if (!description) {
+      setProblem({ control, message: 'Enter a description.', kind: 'local' });
       return false;
     }
-    const cents = amountCents(amount, 'add-line');
-    if (cents == null) return false;
-    const outcome = await edit('add-line', 'put_invoice_line', { line: { lineId: newLineId.replace(/^line-/, 'ln-'), description: value, amountCents: cents } });
-    if (!outcome.ok) return false;
-    dropText(addRow, 'description', description);
-    dropText(addRow, 'amount', amount);
-    return true;
+    const result = rowPricing(row, line, values);
+    if ('message' in result) {
+      setProblem({ control, message: result.message, kind: line && result.partial ? 'partial' : 'local' });
+      // Tabbing from the first field of an incomplete pair must reach the other field.
+      return !!line && !!result.partial;
+    }
+    const { pricing, amountCents } = result;
+    const quantity = 'quantityThousandths' in pricing ? pricing.quantityThousandths : undefined;
+    const unitPrice = 'unitPriceCents' in pricing ? pricing.unitPriceCents : undefined;
+    if (line && !pending && description === line.description && amountCents === line.amountCents &&
+      quantity === line.quantityThousandths && unitPrice === line.unitPriceCents) {
+      clearLineProblem(row);
+      return clearSaved();
+    }
+    savingRows.current.set(row, pending + 1);
+    return edit(control, 'put_invoice_line', { line: { lineId: line?.lineId ?? newLineId.replace(/^line-/, 'ln-'), description, ...pricing } })
+      .then((outcome) => outcome.ok && clearSaved())
+      .finally(() => {
+        const waiting = savingRows.current.get(row)! - 1;
+        if (waiting) savingRows.current.set(row, waiting);
+        else savingRows.current.delete(row);
+      });
   }
 
-  // The keyboard model over this plain table: each line's two cells, then the add row's.
+  const addLine = async () => saveLine();
+  // Move only among editable cells. The calculated amount is not an input.
   const rowKeys = [...lines.map((line) => line.lineId), addRow];
   const rowKeysRef = useRef(rowKeys);
   rowKeysRef.current = rowKeys;
@@ -564,23 +578,32 @@ function LinesTable({
     };
   }, []);
 
-  const cell = (row: string, column: LineColumn, saved: string, label: string, onCommit: (text: string) => void, refused: boolean) => {
+  const cell = (row: string, column: LineColumn, line: InvoiceLine | undefined, refused: boolean) => {
+    const label = column === 'quantity' ? 'Quantity' : lineLabels[column];
+    const saved = savedText(line, column);
     const text = typedAt(row, column) ?? saved;
     const input = (
       <CellInput
         row={row}
         column={column}
-        label={label}
-        inputMode={column === 'amount' ? 'decimal' : 'text'}
+        label={line ? label : `New line ${label.toLowerCase()}`}
+        inputMode={column === 'description' ? 'text' : 'decimal'}
         text={text}
         saved={saved}
         state={text === saved ? 'saved' : refused ? 'refused' : 'pending'}
         onText={(value) => setText(row, column, value)}
-        onCommit={onCommit}
+        onCommit={() => line ? saveLine(line) : undefined}
         onRevert={() => (row === addRow ? (dropText(addRow, column), setProblem((current) => (current?.control === 'add-line' ? null : current))) : revertLine(row))}
       />
     );
-    if (column !== 'amount') return input;
+    if (column === 'amount' && typedAt(row, 'amount') === undefined &&
+      ((typedAt(row, 'quantity') ?? savedText(line, 'quantity')).trim() ||
+        (typedAt(row, 'unit-price') ?? savedText(line, 'unit-price')).trim())) {
+      const result = rowPricing(row, line, typed);
+      const amount = 'amountCents' in result ? formatMoney(result.amountCents) : '—';
+      return <output className="draft-line-extension" aria-label="Calculated amount" title={amount}>{amount}</output>;
+    }
+    if (column !== 'amount' && column !== 'unit-price') return input;
     return (
       <div className="draft-amount">
         {input}
@@ -589,6 +612,16 @@ function LinesTable({
     );
   };
 
+  function lineCell(row: string, column: LineColumn, line: InvoiceLine | undefined, refused: boolean, message?: ReactNode) {
+    return (
+      <td key={column} className={`col-${column}${column === 'description' ? '' : ' billing-num cell-money'}`} data-line-cell={`${row}:${column}`}>
+        <span className="draft-line-label" aria-hidden="true">{lineLabels[column]}</span>
+        {cell(row, column, line, refused)}
+        {message}
+      </td>
+    );
+  }
+
   return (
     <SheetKeysContext.Provider value={keys}>
       <div className="billing-table-wrap sheet-grid draft-lines-wrap">
@@ -596,8 +629,9 @@ function LinesTable({
           <caption>Lines</caption>
           <thead>
             <tr>
-              <th scope="col" className="col-description">Description</th>
-              <th scope="col" className="col-amount billing-num">Amount</th>
+              {lineColumns.map((column) => (
+                <th key={column} scope="col" className={`col-${column}${column === 'description' ? '' : ' billing-num'}`}>{lineLabels[column]}</th>
+              ))}
               <th scope="col" className="col-remove"><span className="billing-sr">Remove</span></th>
             </tr>
           </thead>
@@ -608,15 +642,9 @@ function LinesTable({
               const refused = mine !== null && (mine.kind === 'local' || mine.kind === 'refused');
               return (
                 <tr key={line.lineId} className={mine ? 'has-cell-message' : undefined}>
-                  <td className="col-description" data-line-cell={`${line.lineId}:description`}>
-                    <span className="draft-line-label" aria-hidden="true">Description</span>
-                    {cell(line.lineId, 'description', line.description, 'Description', (text) => saveLine(line, 'description', text), refused)}
-                    {refused ? <CellMessage onRevert={() => revertLine(line.lineId)}>{mine.message}</CellMessage> : problemAt(control)}
-                  </td>
-                  <td className="col-amount billing-num cell-money" data-line-cell={`${line.lineId}:amount`}>
-                    <span className="draft-line-label" aria-hidden="true">Amount</span>
-                    {cell(line.lineId, 'amount', amountInputText(line.amountCents), 'Amount', (text) => saveLine(line, 'amount', text), refused)}
-                  </td>
+                  {lineCell(line.lineId, 'description', line, refused,
+                    refused ? <CellMessage onRevert={() => revertLine(line.lineId)}>{mine.message}</CellMessage> : problemAt(control))}
+                  {lineColumns.slice(1).map((column) => lineCell(line.lineId, column, line, refused))}
                   <td className="col-remove">
                     <button type="button" className="button" aria-label={`Remove ${line.description}`} onClick={() => void edit(control, 'remove_invoice_line', { lineId: line.lineId })}>Remove</button>
                   </td>
@@ -624,15 +652,8 @@ function LinesTable({
               );
             })}
             <tr className="add-line-row">
-              <td className="col-description" data-line-cell={`${addRow}:description`}>
-                <span className="draft-line-label" aria-hidden="true">Description</span>
-                {cell(addRow, 'description', '', 'New line description', () => undefined, problem?.control === 'add-line')}
-                {problemAt('add-line')}
-              </td>
-              <td className="col-amount billing-num cell-money" data-line-cell={`${addRow}:amount`}>
-                <span className="draft-line-label" aria-hidden="true">Amount</span>
-                {cell(addRow, 'amount', '', 'New line amount', () => undefined, problem?.control === 'add-line')}
-              </td>
+              {lineCell(addRow, 'description', undefined, problem?.control === 'add-line', problemAt('add-line'))}
+              {lineColumns.slice(1).map((column) => lineCell(addRow, column, undefined, problem?.control === 'add-line'))}
               <td className="col-remove">
                 <button type="button" className="button" onClick={() => void addLine()}>Add line</button>
               </td>

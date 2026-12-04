@@ -1113,18 +1113,29 @@ function frameDocumentSection(
   function headedRows(block: Extract<PaperDocumentBlock, { kind: 'headed-rows' }>) {
     checkText(block.textHeading);
     checkText(block.valueHeading);
+    const columns = block.detailColumns ?? [];
+    const detailsWidth = columns.reduce((width, column) => width + column.width, 0);
+    let detailRight = valueX - 108 - detailsWidth;
+    const detailColumns = columns.map((column) => {
+      detailRight += column.width;
+      return { ...column, x: detailRight };
+    });
+    const descriptionWidth = span - 126 - detailsWidth;
+    const rows = block.rows.map((row) => ({ ...row, description: wrapText(row.text, descriptionWidth, 9.5) }));
+    const firstDepth = (length: number) => 27.5 + (detailColumns.length ? Math.max(0, Math.min(3, length) - 1) : 0) * 12.5;
     function band() {
       page.push({ kind: 'fill', x: left, y, width: span, height: 20, ink: 'band' },
         text(block.textHeading, left + 6, y + 14, 8.5, 'bold', 'muted'),
+        ...detailColumns.map(({ heading, x }) => text(heading, x, y + 14, 8.5, 'bold', 'muted', true)),
         text(block.valueHeading, valueX, y + 14, 8.5, 'bold', 'muted', true));
       y += 26;
     }
-    reserve(26 + (block.rows.length ? 27.5 : 0));
+    reserve(26 + (rows[0] ? firstDepth(rows[0].description.length) : 0));
     band();
-    for (const row of block.rows) {
-      const description = wrapText(row.text, span - 126, 9.5);
+    for (const row of rows) {
+      const { description } = row;
       for (let start = 0; start < description.length;) {
-        if (y + 27.5 > bottom) {
+        if (y + (start === 0 ? firstDepth(description.length) : 27.5) > bottom) {
           nextPage();
           band();
         }
@@ -1132,6 +1143,10 @@ function frameDocumentSection(
         const chunk = description.slice(start, start + room);
         chunk.forEach((line, index) => page.push(text(line, left + 6, y + 12 + index * 12.5, 9.5)));
         if (start === 0) {
+          detailColumns.forEach(({ width, x }, index) => {
+            const value = row.details?.[index];
+            if (value !== undefined) page.push(text(value, x, y + 12, fitText(value, width - 6, 9.5, 'plain'), 'plain', 'dark', true));
+          });
           page.push(text(row.value, valueX, y + 12, fitText(row.value, 102, 9.5, 'plain'), 'plain', 'dark', true));
           if (row.suffix) page.push(text(row.suffix, right - 13, y + 12, fitText(row.suffix, 13, 9.5, 'plain')));
         }

@@ -238,6 +238,69 @@ test('missing tax withholds tax and total and blocks issue; 0% issues with $0.00
   refused(call('billing.put_invoice_line', { invoiceId: 'inv-big', baseRevision: 2, requestId: 'b3', line: { lineId: 'c', description: 'Zero', amountCents: 0 } }), 'invalid_input');
 });
 
+test('standalone line extension rounds exact half cents once and preserves amount-only lines and replay', () => {
+  const jobs = freshJobs();
+  const call = caller(jobs);
+  const invoiceId = 'mixed';
+  let revision = readyDraft(call, invoiceId);
+  const save = (requestId: string, line: Record<string, unknown>) => {
+    const saved = ok(call('billing.put_invoice_line', { invoiceId, baseRevision: revision, requestId, line }));
+    revision = saved.revision;
+    return saved;
+  };
+  const old = { lineId: 'l1', description: 'Synthetic flat fee', amountCents: 10_000 };
+  assert.deepEqual(save('flat-fee', old).data.invoice.draft.lines, [old]);
+  const examples = [
+    { quantityThousandths: 499, unitPriceCents: 1, amountCents: 0 },
+    { quantityThousandths: 500, unitPriceCents: 1, amountCents: 1 },
+    { quantityThousandths: 501, unitPriceCents: 1, amountCents: 1 },
+    { quantityThousandths: 2125, unitPriceCents: 199, amountCents: 423 },
+    { quantityThousandths: 0, unitPriceCents: 199, amountCents: 0 },
+    { quantityThousandths: 2125, unitPriceCents: 0, amountCents: 0 },
+  ];
+  for (const [index, { amountCents, ...pair }] of examples.entries()) {
+    const line = { lineId: `price-${index}`, description: 'Synthetic priced work', ...pair };
+    const saved = save(`extend-${index}`, line);
+    assert.deepEqual(saved.data.invoice.draft.lines.at(-1), { ...line, amountCents });
+  }
+  const input = {
+    invoiceId, baseRevision: revision, requestId: 'echo-amount',
+    line: { lineId: 'another-half', description: 'Half a cent', ...examples[1] },
+  };
+  const first = ok(call('billing.put_invoice_line', input));
+  const restarted = caller(createJobStore(jobs.directory));
+  const replay = ok(restarted('billing.put_invoice_line', input));
+  assert.equal(replay.replayed, true);
+  assert.deepEqual(replay.data, first.data);
+  assert.deepEqual(replay.data.totals, { subtotalCents: 10_426, taxRateBps: 0, taxCents: 0, totalCents: 10_426 });
+  assert.deepEqual(replay.data.invoice.draft.lines[0], old);
+  refused(restarted('billing.put_invoice_line', { ...input, line: { ...input.line, quantityThousandths: 501 } }), 'request_id_reused');
+});
+
+test('standalone line pricing refuses invalid inputs without moving the revision or storing line facts', () => {
+  const call = caller(freshJobs());
+  const invoiceId = 'invalid-pricing';
+  const baseRevision = readyDraft(call, invoiceId);
+  const before = ok(call('billing.get_invoice', { invoiceId }));
+  const pair = { quantityThousandths: 500, unitPriceCents: 1 };
+  const invalidPricing = [
+    {}, { amountCents: 0 }, { quantityThousandths: 500 }, { unitPriceCents: 0, amountCents: 1 },
+    { ...pair, quantityThousandths: null }, { ...pair, quantityThousandths: -1 }, { ...pair, quantityThousandths: 0.5 },
+    { ...pair, unitPriceCents: -1 }, { ...pair, unitPriceCents: 1.5 }, { ...pair, unitPriceCents: '1' },
+    { ...pair, unitPriceCents: Number.MAX_SAFE_INTEGER + 1 }, { ...pair, amountCents: 0 }, { ...pair, amountCents: null },
+  ];
+  for (const [index, pricing] of invalidPricing.entries()) {
+    refused(call('billing.put_invoice_line', {
+      invoiceId, baseRevision, requestId: `invalid-${index}`, line: { lineId: 'bad', description: 'Invalid pricing', ...pricing },
+    }), 'invalid_input');
+  }
+  const hugePair = { quantityThousandths: Number.MAX_SAFE_INTEGER, unitPriceCents: 1001 };
+  refused(call('billing.put_invoice_line', {
+    invoiceId, baseRevision, requestId: 'overflow', line: { lineId: 'bad', description: 'Overflow', ...hugePair },
+  }), 'amount_out_of_range');
+  assert.deepEqual(ok(call('billing.get_invoice', { invoiceId })), before);
+});
+
 test('the frozen face is unchanged after customer, settings and job edits, and a tampered face is refused', () => {
   const jobs = freshJobs();
   const call = caller(jobs);

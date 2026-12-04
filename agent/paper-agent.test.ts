@@ -25,6 +25,7 @@ import { bindDrawInvoicePacket, catchUpInvoicePapers, catchUpStandalonePapers, s
 import { paperStore } from '../server/paper-store.ts';
 import { makeGolden, sampleBusiness } from '../checks/paper-fixture.ts';
 import { verifyFace } from '../src/billing/engine.ts';
+import { createBillingWriter, readInvoicePaper, type InvoiceView } from '../src/billing/http-transport.ts';
 import { drawInvoiceTextMode } from '../src/documents/draw-invoice-paper.ts';
 import { drawPaper } from '../src/documents/draw-paper.ts';
 import { invoiceTextMode } from '../src/documents/invoice-paper.ts';
@@ -230,6 +231,94 @@ test('standalone invoice issue keeps a verified PDF with Latin Extended and Han 
   const oldFace = result<{ face: typeof issued.face; digest: string }>(call('billing.reprint_invoice', { invoiceId: 'legacy' }));
   assert.deepEqual(oldFace.face, issued.face);
   assert.ok(verifyFace(oldFace.face, oldFace.digest));
+});
+
+test('app, HTTP, CLI and MCP put the same standalone line facts and read the same kept PDF', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'projects-invoice-line-agent-'));
+  const store = createJobStore(directory);
+  const server = createServer((request, response) => {
+    void handleApi(store, request, response).catch((error: Error) => response.writeHead(500).end(error.message));
+  });
+  const client = new Client({ name: 'invoice-line-test', version: '0.0.0' });
+  t.after(async () => {
+    await client.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(directory, { recursive: true, force: true });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const api = `http://127.0.0.1:${address.port}`;
+  await client.connect(new StdioClientTransport({
+    command: process.execPath, cwd: root, stderr: 'pipe',
+    args: ['--experimental-strip-types', 'agent/mcp-server.ts', '--api', api, '--actor-label', 'Synthetic line agent'],
+  }));
+  const cli = async (operation: string, input: Record<string, unknown>) => {
+    const receipt = await run(process.execPath, ['--experimental-strip-types', 'agent/projects.ts', operation,
+      '--api', api, '--actor-label', 'Synthetic line agent', '--input', JSON.stringify(input)], { cwd: root });
+    return JSON.parse(receipt.stdout) as OperationAnswer;
+  };
+  const mcp = async (name: string, args: Record<string, unknown>) => {
+    const reply = await client.callTool({ name, arguments: args });
+    return reply.structuredContent as OperationAnswer;
+  };
+  const appFetch: typeof fetch = (url, options) => fetch(`${api}${String(url)}`, options);
+  const writeApp = createBillingWriter(appFetch);
+  const sendHttp = (input: Record<string, unknown>) => appFetch('/api/operations/billing.put_invoice_line', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ input, actor: { kind: 'person' } }),
+  });
+  const invoiceId = 'synthetic-mixed';
+  const actor = { kind: 'person' } as const;
+  result(runOperation(store, 'billing.update_settings', { baseRevision: 1, requestId: 'seller', business: sampleBusiness }, actor));
+  result(runOperation(store, 'billing.create_customer', { requestId: 'buyer', customerId: 'buyer', name: 'Synthetic Buyer' }, actor));
+  result(runOperation(store, 'billing.create_invoice', { requestId: 'invoice', invoiceId, customerId: 'buyer' }, actor));
+
+  const flat = { lineId: 'flat', description: 'Synthetic flat fee', amountCents: 100 };
+  const app = await writeApp<InvoiceView>('put_invoice_line', { invoiceId, baseRevision: 1, line: flat });
+  assert.ok(app.ok);
+  assert.deepEqual(app.data.invoice.draft.lines[0], flat);
+  const pair = { lineId: 'pair', description: 'Synthetic fractional work', quantityThousandths: 500, unitPriceCents: 1 };
+  const http = await sendHttp({ invoiceId, baseRevision: 2, requestId: 'half', line: pair });
+  assert.equal(http.status, 200);
+  const half = result<{ data: InvoiceView }>(await http.json() as OperationAnswer);
+  assert.deepEqual(half.data.invoice.draft.lines[1], { ...pair, amountCents: 1 });
+  const cliInput = { invoiceId, baseRevision: 3, requestId: 'below',
+    line: { ...pair, lineId: 'cli', quantityThousandths: 499 } };
+  const cliSaved = result<{ data: InvoiceView }>(await cli('billing.put_invoice_line', cliInput));
+  const replay = result<{ data: InvoiceView; replayed: boolean }>(await mcp('billing_put_invoice_line', cliInput));
+  assert.equal(replay.replayed, true);
+  assert.deepEqual(replay.data, cliSaved.data);
+  assert.equal(replay.data.invoice.draft.lines[2]?.amountCents, 0);
+  const mcpInput = { invoiceId, baseRevision: 4, requestId: 'fraction',
+    line: { ...pair, lineId: 'mcp', quantityThousandths: 1250, unitPriceCents: 101 } };
+  const conflictInput = { ...mcpInput, line: { ...mcpInput.line, amountCents: 125 } };
+  const refusedApp = await writeApp<InvoiceView>('put_invoice_line', conflictInput);
+  assert.ok(!refusedApp.ok && refusedApp.code === 'invalid_input');
+  const httpRefused = await sendHttp(conflictInput);
+  assert.equal(httpRefused.status, 400);
+  const refusedMcp = await mcp('billing_put_invoice_line', conflictInput);
+  assert.ok(!refusedMcp.ok && refusedMcp.error.code === 'invalid_input');
+  await assert.rejects(cli('billing.put_invoice_line', conflictInput), /invalid_input/);
+  const mcpSaved = result<{ data: InvoiceView }>(await mcp('billing_put_invoice_line', mcpInput));
+  assert.deepEqual(mcpSaved.data.invoice.draft.lines[3], { ...mcpInput.line, amountCents: 126 });
+  const rate = await writeApp<InvoiceView>('update_invoice', { invoiceId, baseRevision: 5, changes: { taxRateBps: 825 } });
+  assert.ok(rate.ok);
+  assert.deepEqual(rate.data.totals, { subtotalCents: 227, taxRateBps: 825, taxCents: 19, totalCents: 246 });
+  const draft = await readInvoicePaper(invoiceId, appFetch);
+  assert.ok(draft.ok && draft.value.preview);
+  const issue = await writeApp<InvoiceView>('issue_invoice', { invoiceId, baseRevision: 6 });
+  assert.ok(issue.ok && issue.data.invoice.issue);
+  assert.ok(verifyFace(issue.data.invoice.issue.face, issue.data.invoice.issue.digest));
+  assert.deepEqual(issue.data.invoice.issue.face.lines, rate.data.invoice.draft.lines);
+  const kept = result<PaperFile>(await cli('paper.invoice', { invoiceId }));
+  const reloaded = result<PaperFile>(runOperation(createJobStore(directory), 'paper.invoice', { invoiceId }, actor));
+  assert.deepEqual(reloaded, kept);
+  assert.deepEqual(result<PaperFile>(await mcp('paper_invoice', { invoiceId })), kept);
+  const preview = await readInvoicePaper(invoiceId, appFetch);
+  assert.ok(preview.ok && preview.value.preview);
+  assert.equal(preview.value.bytesBase64, kept.bytesBase64);
 });
 
 test('standalone invoice publication follows the committed ledger, recovers on replay and startup, and refuses hash drift', async (t) => {
