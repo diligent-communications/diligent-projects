@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { closeSync, fstatSync, openSync, readSync, readdirSync } from 'node:fs';
+import { closeSync, fstatSync, lstatSync, openSync, readFileSync, readSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { billingBackupFiles } from './billing-store.ts';
 import { invalid, OperationFailure } from './catalog.ts';
@@ -279,6 +279,37 @@ function readStagedPair(directory: string, sha256: string, reference: KeptDrawPa
   } catch {
     return null;
   }
+}
+
+/** One store record as it is on disk now: {} when it does not exist yet, undefined when it is not a readable JSON object. */
+function readCurrentRecord(directory: string, recordPath: string): Record<string, unknown> | undefined {
+  const info = lstatSync(join(directory, recordPath), { throwIfNoEntry: false });
+  if (!info) return {};
+  if (!info.isFile()) return undefined;
+  try {
+    const parsed = JSON.parse(readFileSync(join(directory, recordPath), 'utf8')) as unknown;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The digest of every kept PDF the current Billing and Draws records commit to (the same inventory a backup checks),
+ * staged or published, for the listener's paper stage recovery. Undefined, so nothing is reclaimed, when either record
+ * cannot be read or any committed reference does not name a whole digest.
+ */
+export function committedPaperDigests(directory: string): ReadonlySet<string> | undefined {
+  const billing = readCurrentRecord(directory, billingBackupFiles.record);
+  const draws = readCurrentRecord(directory, drawsBackupFiles.record);
+  if (!billing || !draws) return undefined;
+  const digests = new Set<string>();
+  for (const { reference } of committedPapers(billing, draws)) {
+    const { sha256 } = table(reference);
+    if (typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sha256)) return undefined;
+    digests.add(sha256);
+  }
+  return digests;
 }
 
 /**

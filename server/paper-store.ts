@@ -6,7 +6,7 @@ import { contractPaperLayout } from '../src/documents/contract-paper.ts';
 import type { KeptDrawPaper, PaperDescription, PaperFile, PaperLayout } from '../src/documents/paper.ts';
 import { proposalPaperLayout, type ProposalPaperDocument } from '../src/documents/proposal-paper.ts';
 import { OperationFailure } from './catalog.ts';
-import { createPaperScratch } from './paper-scratch.ts';
+import { createPaperScratch, retirePublishedStage } from './paper-scratch.ts';
 import { isSharingError } from './rename-store-file.ts';
 
 /** Save this reference beside a frozen record, outside the record's existing fingerprint. */
@@ -172,14 +172,18 @@ export function paperStore(directory: string) {
     mkdirSync(folder, { recursive: true });
     // This keep's own scratch folder, owned by a record once both files are written (see paper-scratch).
     const scratch = createPaperScratch(folder, sha256);
+    let moved = false;
     try {
       scratch.write(bytes, JSON.stringify({ ...reference, ...(preview ? { preview } : {}) }) + '\n');
-      if (publishDirectory(scratch.path, destination)) return reference;
+      // A deterministic stage is owned before it exists, so the listener can reclaim it if its write never commits.
+      if (stageKind) scratch.own(stageKind);
+      moved = publishDirectory(scratch.path, destination);
+      if (moved) return reference;
       return readEntry(sha256, destination).metadata;
     } finally {
       // Best effort and fail-soft: a reader may still hold a file inside it, and a failed cleanup must not replace this
       // call's own answer or error. What stays is never read, and the listener removes it once released.
-      scratch.settle();
+      scratch.settle(moved);
     }
   }
 
@@ -208,7 +212,8 @@ export function paperStore(directory: string) {
     const staged = stagedPath(kind, sha256);
     checkPreview(readEntry(sha256, staged).metadata, reference);
     // A failed promotion leaves the committed stage in place for the next read or listener start to finish.
-    if (!publishDirectory(staged, destination)) checkPreview(readEntry(sha256).metadata, reference);
+    if (publishDirectory(staged, destination)) retirePublishedStage(folder, kind, sha256);
+    else checkPreview(readEntry(sha256).metadata, reference);
   }
 
   return {

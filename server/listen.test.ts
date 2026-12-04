@@ -1250,6 +1250,8 @@ function paperLeftovers(f: ReturnType<typeof fixture>) {
   store.keep(Buffer.from('%PDF-1.4 canonical synthetic\n'), paperInfo);
   store.keep(Buffer.from('%PDF-1.4 staged invoice synthetic\n'), paperInfo, 'invoice');
   store.keep(Buffer.from('%PDF-1.4 staged proposal synthetic\n'), paperInfo, 'proposal');
+  // Deterministic stages as earlier versions left them, with no stage record: no pass ever reclaims them.
+  for (const name of readdirSync(paper)) if (name.startsWith('.staging-stage+')) rmSync(join(paper, name));
   const published = new Map(readdirSync(paper).map((name) => [name, readdirSync(join(paper, name)).map((file) => readFileSync(join(paper, name, file)).toString('base64')).join()]));
   leaveOwnedPaperScratch(f.jobs.directory, Buffer.from('%PDF-1.4 held keep synthetic\n'));
   const owned = readdirSync(paper).find((name) => scratchName.test(name))!;
