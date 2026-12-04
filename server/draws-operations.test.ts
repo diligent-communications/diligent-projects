@@ -29,7 +29,9 @@ import {
   type ScreenState,
 } from '../src/draws/client.ts';
 import { applyDrawCommand } from '../src/draws/commands.ts';
-import { contingencyLedger, type DrawHelperRow, type DrawTotals } from '../src/draws/engine.ts';
+import { contingencyLedger, lineAvailability, type DrawHelperRow, type DrawTotals } from '../src/draws/engine.ts';
+import { customerDrawSources, type RecordCustomerDraw } from '../src/draws/customer-draws.ts';
+import { drawJobSummary } from '../src/draws/sheet-figures.ts';
 import { syntheticDrawBook } from '../src/draws/fixtures.ts';
 import { buildDraftPacketPreview, sha256HexBytes } from '../src/draws/packet.ts';
 import { formatMoney, type Actor, type ChangeOrder, type DrawBook, type DrawPacketSnapshot } from '../src/draws/model.ts';
@@ -158,6 +160,210 @@ function finishSavedLine(store: DrawsStore, drawId: string, lineId: string, acto
   const { confirmedCents } = data as { confirmedCents: number };
   return ok(write(store, 'draws.finish_line', { drawId, lineId, confirmedCents, confirmedRevision: revision }, actor));
 }
+
+function customerFixture(approvedCents: number, fundedCents: number | null, pricing: 'fixed_price' | 'cost_plus' = 'fixed_price') {
+  const store = freshStore();
+  const template = templates[0]!;
+  const jobId = 'job-synthetic-1';
+  const draft = deriveDraft(template, jobId);
+  const line = draft.lines[0]!;
+  const lineId = line.lineId;
+  jobStoreOf(store).createJob(jobId, {
+    jobId, customerName: 'Synthetic Customer', customerPhone: '', siteLabel: '1 Synthetic Way', templateId: template.id, documents: [],
+    draft: { ...draft, taxRateBps: 0, items: draft.items.filter((item) => item.itemId === line.itemId),
+      lines: [{ ...line, name: 'Framing', quantityThousandths: 1000, unitCostCents: approvedCents, markupBps: 0 }] },
+  });
+  const accepted = ok(call(store, 'estimate.accept', { requestId: 'accepted', contingencyCents: fundedCents, pricing }));
+  assert.equal(accepted.book.lines[0]!.approvedCents, approvedCents);
+  const send = (command: string, input: Record<string, unknown>) => ok(write(store, `draws.${command}`, input));
+  const read = () => store.read(jobId)!;
+  function addDraft(drawId: string, currentCents: number) {
+    send('create_draft', { drawId });
+    if (currentCents > 0) send('set_line_amount', { drawId, lineId, currentCents });
+  }
+  ok(write(store, 'contract.record_signed', { signedBy: 'Synthetic Customer', signedOn: '2026-11-17',
+    documentBase64: Buffer.from('Synthetic signed contract copy').toString('base64'),
+    document: { fileName: 'synthetic-signed.txt', mediaType: 'text/plain' } }));
+  function purchase(sourceLineId: string | null, amountCents: number, values: Partial<RecordCustomerDraw> = {}): RecordCustomerDraw {
+    const { book, revision } = read();
+    return { type: 'record_customer_draw', sourceLineId, customerDrawId: 'customer-purchase', amountCents, confirmedRevision: revision,
+      confirmedAvailableCents: customerDrawSources(book).find((choice) => choice.sourceLineId === sourceLineId)?.availableCents ?? 0,
+      description: 'Customer purchased engineered lumber', date: '2026-11-18', ...values };
+  }
+  function change(command: RecordCustomerDraw, requestId = 'record-purchase', actor = person) {
+    const { name, input } = operationRequestFor(jobId, { command, requestId, baseRevision: command.confirmedRevision });
+    return call(store, name, input, actor);
+  }
+  function reverse(customerDrawId: string, amountCents: number) {
+    const baseRevision = read().revision;
+    return write(store, 'draws.reverse_customer_draw', { customerDrawId, confirmedCents: amountCents, confirmedRevision: baseRevision }, agent);
+  }
+  return { store, lineId, send, read, addDraft, purchase, change, reverse };
+}
+
+test('customer use preserves line allocation, draft and issued billing to the cent and reverses in one audited revision', async () => {
+  const { store, lineId, read, send, addDraft, purchase, change, reverse } = customerFixture(1_250_000, null);
+  addDraft('issued', 680_000);
+  send('issue_draw', { drawId: 'issued' });
+  addDraft('draft-1', 172_550);
+  const before = read();
+  const { paper, preparedInvoice } = before.book.draws[0]!.issue!;
+  const proposal = before.book.acceptedPackets?.[0]?.proposalPaper;
+  assert.ok(paper && preparedInvoice?.invoicePaper && proposal);
+  const files = paperStore(store.directory);
+  const kept = [paper.sha256, preparedInvoice.invoicePaper.sha256, proposal.sha256];
+  const bytes = kept.map((sha) => files.read(sha));
+  assert.ok(bytes.every((file) => file.byteLength > 0));
+  const signedCopy = ok(call(store, 'contract.read_signed_copy', {})).data;
+  const draftPacket = buildDraftPacketPreview(before.book, 'draft-1');
+  const command = purchase(lineId, 245_025);
+  assert.equal(command.confirmedAvailableCents, 397_450);
+  const result = await runScreenCommand({ book: before.book, revision: before.revision }, command, {
+    actor: person, onCommand: serverHandler(store, person), requestId: 'record-purchase',
+  });
+  assert.ok(result.ok, result.error ?? '');
+  assert.equal(ok(change(command)).replayed, true);
+  const after = read();
+  assert.equal(after.revision, before.revision + 1);
+  assert.deepEqual(after.book.customerDraws, [{ customerDrawId: 'customer-purchase', amountCents: 245_025,
+    sourceLineId: lineId, sourceLabel: 'Framing', description: command.description, date: command.date, actor: person, at: now(), requestId: 'record-purchase' }]);
+  assert.deepEqual(drawJobSummary(before.book), { contractCents: 1_250_000, billedCents: 680_000, leftCents: 570_000 });
+  assert.deepEqual(drawJobSummary(after.book), { contractCents: 1_250_000, billedCents: 680_000, leftCents: 324_975 });
+  const readSource = ok(call(store, 'draws.get_book', {})).data as { customerDrawSources: ReturnType<typeof customerDrawSources> };
+  assert.deepEqual(readSource.customerDrawSources, [{ sourceLineId: lineId, label: 'Framing', availableCents: 152_425 }]);
+  assert.equal(lineAvailability(after.book, after.book.lines[0]!).workingCents, 1_004_975);
+  assert.deepEqual(after.book.draws, before.book.draws);
+  assert.deepEqual(after.book.contract, before.book.contract);
+  assert.deepEqual(buildDraftPacketPreview(after.book, 'draft-1'), draftPacket);
+  assert.deepEqual(kept.map((sha) => files.read(sha)), bytes);
+  assert.deepEqual(ok(call(store, 'contract.read_signed_copy', {})).data, signedCopy);
+  for (const input of [purchase(lineId, 0), purchase(lineId, 1, { description: '' }),
+    purchase(lineId, 1, { description: 'x'.repeat(161) }), purchase(lineId, 1, { date: '2026-11-31' })]) {
+    failure(change({ ...input, customerDrawId: 'invalid-details' }, 'failed-details'), 422, 'customer_draw_invalid');
+  }
+  failure(change(purchase(lineId, 152_426, { customerDrawId: 'other' }), 'too-much'), 422, 'customer_draw_limit');
+  assert.equal(failure(write(store, 'draws.set_line_amount', { drawId: 'draft-1', lineId, currentCents: 324_976 }), 422, 'line_customer_draw_limit').details?.maxCurrentCents, 324_975);
+  assert.deepEqual(read(), after);
+  const exact = { customerDrawId: command.customerDrawId, confirmedCents: 245_025, confirmedRevision: after.revision,
+    baseRevision: after.revision, requestId: 'reverse-purchase' };
+  const reversed = ok(call(store, 'draws.reverse_customer_draw', exact, agent));
+  assert.equal(ok(call(store, 'draws.reverse_customer_draw', exact, agent)).replayed, true);
+  assert.equal(read().revision, after.revision + 1);
+  assert.deepEqual(reversed.book.customerDraws?.[0], { ...after.book.customerDraws?.[0], reversal: { actor: agent, at: now(), requestId: 'reverse-purchase' } });
+  assert.equal(customerDrawSources(reversed.book)[0]?.availableCents, 397_450);
+  failure(reverse(command.customerDrawId, 245_025), 409, 'customer_draw_not_active');
+  failure(reverse('missing', 245_025), 409, 'customer_draw_not_active');
+  send('set_line_amount', { drawId: 'draft-1', lineId, currentCents: 324_976 });
+  assert.deepEqual(read().book.draws[0], before.book.draws[0]);
+  assert.deepEqual(kept.map((sha) => files.read(sha)), bytes);
+  assert.deepEqual(ok(call(store, 'contract.read_signed_copy', {})).data, signedCopy);
+});
+
+test('customer Contingency limits include saved charges while paper and contractor totals stay fixed', () => {
+  const { store, read, send, addDraft, purchase, change, reverse } = customerFixture(1_250_000, 800_000);
+  addDraft('draft-1', 0);
+  const row = (rowId: string, amountCents: number) => ({ rowId, description: 'Synthetic fixtures', amountCents, taxable: true });
+  send('add_contingency_row', { drawId: 'draft-1', row: row('original-charge', 125_000) });
+  const before = read();
+  const command = purchase(null, 237_550, { description: 'Owner purchased exterior fixtures', date: '2026-11-19' });
+  assert.equal(command.confirmedAvailableCents, 675_000);
+  const saved = ok(change(command));
+  const ledger = contingencyLedger(saved.book);
+  assert.deepEqual([ledger.allocatedCents, ledger.reservedDraftCents, ledger.customerUsedCents, ledger.remainingCents], [800_000, 125_000, 237_550, 437_450]);
+  assert.equal(drawJobSummary(saved.book).leftCents, drawJobSummary(before.book).leftCents! - 237_550);
+  assert.deepEqual(buildDraftPacketPreview(saved.book, 'draft-1'), buildDraftPacketPreview(before.book, 'draft-1'));
+  failure(write(store, 'draws.add_contingency_row', { drawId: 'draft-1', row: row('too-much', 437_451) }), 422, 'contingency_overdraw');
+  failure(write(store, 'draws.fund_contingency', { fundedCents: 362_549 }), 422, 'contingency_funding_below_use');
+  const reversed = ok(reverse(command.customerDrawId, command.amountCents));
+  assert.equal(contingencyLedger(reversed.book).remainingCents, 675_000);
+  assert.deepEqual(reversed.book.draws, before.book.draws);
+});
+
+test('customer draws require owner authority, eligible sources and fresh confirmed cents', () => {
+  const { store, lineId, read, send, addDraft, purchase, change } = customerFixture(1_250_000, null);
+  addDraft('draft-1', 100);
+  const before = read();
+  const command = purchase(lineId, 1_249_900);
+  const { type, ...fields } = command;
+  assert.throws(() => drawsCommandChange(type, before.book, { ...fields, baseRevision: before.revision, requestId: 'forbidden' },
+    { store, now, actor: person, lineTransferOwner: false }), { code: 'forbidden' });
+  failure(change({ ...command, confirmedAvailableCents: command.confirmedAvailableCents - 1 }), 409, 'customer_draw_confirmation_stale');
+  failure(change(purchase(null, 1)), 422, 'customer_draw_source_ineligible');
+  send('set_line_note', { drawId: 'draft-1', lineId, note: 'Saved while reviewing the purchase' });
+  const changed = read();
+  failure(change(command), 409, 'stale_base_revision');
+  assert.deepEqual(read(), changed);
+  const saved = ok(change(purchase(lineId, 1_249_900)));
+  assert.equal(saved.revision, changed.revision + 1);
+  assert.equal(ok(change(purchase(lineId, 1_249_900, { ...command, confirmedRevision: changed.revision }))).replayed, true);
+  assert.deepEqual(customerDrawSources(saved.book), []);
+  assert.equal(saved.book.draws[0]!.entries[0]!.note, 'Saved while reviewing the purchase');
+  assert.throws(() => drawsCommandChange('reverse_customer_draw', saved.book, {
+    customerDrawId: 'customer-purchase', confirmedCents: 1_249_900, confirmedRevision: saved.revision,
+    baseRevision: saved.revision, requestId: 'forbidden-reverse',
+  }, { store, now, actor: person, lineTransferOwner: false }), { code: 'forbidden' });
+
+  const costPlus = customerFixture(125_000, 50_000, 'cost_plus');
+  failure(costPlus.change(costPlus.purchase(costPlus.lineId, 1)), 422, 'customer_draw_source_ineligible');
+  failure(costPlus.change(costPlus.purchase(null, 1)), 422, 'customer_draw_source_ineligible');
+  const unverified = seeded();
+  failure(write(unverified, 'draws.record_customer_draw', { ...fields, sourceLineId: 'ln-walls', confirmedRevision: 1 }), 422, 'customer_draw_source_ineligible');
+
+  const retired = customerFixture(100_000, 10_000);
+  retired.addDraft('final', 1000);
+  retired.send('mark_draw_final', { drawId: 'final', final: true });
+  retired.send('issue_draw', { drawId: 'final' });
+  assert.deepEqual(customerDrawSources(retired.read().book), []);
+  failure(retired.change(retired.purchase(retired.lineId, 1)), 422, 'customer_draw_source_ineligible');
+});
+
+test('live customer use blocks #137 finish and holds an exact $0.50 return shortfall until reversed', () => {
+  const framing = customerFixture(1_250_000, 500_000);
+  framing.addDraft('issued', 800_000);
+  framing.send('issue_draw', { drawId: 'issued' });
+  framing.addDraft('draft-1', 175_027);
+  framing.addDraft('draft-2', 100_000);
+  const lineId = framing.lineId;
+  ok(framing.change(framing.purchase(lineId, 30_000)));
+  const active = framing.read();
+  const finish = { drawId: 'draft-1', lineId, confirmedRevision: active.revision, confirmedCents: 174_973 };
+  failure(call(framing.store, 'draws.line_finish_quote', { drawId: finish.drawId, lineId }), 422, 'line_finish_customer_draw_active');
+  failure(write(framing.store, 'draws.finish_line', finish), 422, 'line_finish_customer_draw_active');
+  assert.deepEqual(framing.read(), active);
+  const undone = ok(framing.reverse('customer-purchase', 30_000));
+  const finished = finishSavedLine(framing.store, 'draft-1', lineId, agent);
+  assert.equal(finished.revision, undone.revision + 1);
+  assert.equal(finished.book.lines[0]!.done, true);
+  assert.equal(finished.book.lineFinishMovements?.[0]?.cents, 174_973);
+  assert.deepEqual(finished.book.draws, active.book.draws);
+  failure(framing.change(framing.purchase(lineId, 1, { customerDrawId: 'new' }), 'finished-source'), 422, 'customer_draw_source_ineligible');
+
+  const pool = customerFixture(10_000, 1000);
+  pool.addDraft('issued', 8000);
+  pool.send('issue_draw', { drawId: 'issued' });
+  pool.addDraft('draft-1', 723);
+  const released = finishSavedLine(pool.store, 'draft-1', pool.lineId);
+  assert.equal(released.book.lineFinishMovements?.[0]?.cents, 1277);
+  const row = { rowId: 'charge-6', description: 'Synthetic contractor charge', amountCents: 600, taxable: false };
+  pool.send('add_contingency_row', { drawId: 'draft-1', row });
+  const used = ok(pool.change(pool.purchase(null, 450)));
+  assert.equal(contingencyLedger(used.book).remainingCents, 1227);
+  const saved = pool.read();
+  const confirmReturn = { lineId: pool.lineId, drawId: 'draft-1', confirmedCents: 1277 };
+  const shortfall = failure(write(pool.store, 'draws.reopen_line', { ...confirmReturn, confirmedRevision: saved.revision }), 422, 'contingency_return_shortfall');
+  assert.equal(shortfall.details?.shortfallCents, 50);
+  assert.deepEqual(pool.read(), saved);
+  const reversed = ok(pool.reverse('customer-purchase', 450));
+  const exact = { ...confirmReturn, confirmedRevision: reversed.revision, baseRevision: reversed.revision, requestId: 'return-exact' };
+  const returned = ok(call(pool.store, 'draws.reopen_line', exact, agent));
+  assert.equal(ok(call(pool.store, 'draws.reopen_line', exact, agent)).replayed, true);
+  assert.equal(pool.read().revision, reversed.revision + 1);
+  assert.equal(returned.book.lines[0]!.done, false);
+  assert.equal(returned.book.lines[0]!.approvedCents, 10_000);
+  assert.deepEqual(returned.book.lineFinishMovements?.map(({ kind, cents }) => [kind, cents]), [['release', 1277], ['return', 1277]]);
+  assert.equal(contingencyLedger(returned.book).remainingCents, 400);
+  assert.deepEqual(returned.book.draws, saved.book.draws);
+});
 
 test('finish releases the exact unused cents after issued billing and all drafts, preserving issued bytes', async () => {
   const single = finishFixture(1_250_000, 500_000, 800_000, 275_027);

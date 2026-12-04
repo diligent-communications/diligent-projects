@@ -8,6 +8,7 @@ import { createJobStore } from '../../server/job-store.ts';
 import { runOperation } from '../../server/operations.ts';
 import { operationRequestFor, type CommandResult } from './client.ts';
 import type { DrawCommand } from './commands.ts';
+import { customerDrawSources, type RecordCustomerDraw } from './customer-draws.ts';
 import { drawsDraftTransport, syncDrawsOnce } from './draft-sync.ts';
 import { drawsSaveText } from './offline-draft.ts';
 import { contingencyLedger, drawTotals, entryCents, findDraw } from './engine.ts';
@@ -268,6 +269,89 @@ test('line and pool limits hold offline and at sync to the cent, including anoth
   assert.equal(cents(final.book, '1') + cents(final.book, '2'), 148_500);
   assert.equal(contingencyLedger(final.book).remainingCents, 0);
   assert.equal(findDraw(final.book, '3').contingencyRows[0].amountCents, 30_000);
+});
+
+function purchaseOn(base: { book: DrawBook; revision: number }, sourceLineId: string | null, amountCents: number): RecordCustomerDraw {
+  return {
+    type: 'record_customer_draw', customerDrawId: sourceLineId ? 'line-purchase' : 'pool-purchase', sourceLineId,
+    amountCents, description: 'Synthetic customer purchase', date: '2026-11-18', confirmedRevision: base.revision,
+    confirmedAvailableCents: customerDrawSources(base.book).find((source) => source.sourceLineId === sourceLineId)!.availableCents,
+  };
+}
+
+test('older queued contractor edits cannot spend customer reserves on the line or pool', async (t) => {
+  const { access, add, step, saved, editServer, newId } = await setup(t, '1', '2');
+  editServer(amount('1', 20_000));
+  editServer(amount('2', 10_000));
+  editServer(charge('1', 12_000));
+  access.set(localFromServer(jobId, await saved()));
+  add(amount('1', 98_501));
+  add(charge('2', 8_001));
+  add(note('2', 42));
+  editServer(purchaseOn(await saved(), doors, 40_000));
+  const revision = editServer(purchaseOn(await saved(), null, 30_000)).revision;
+  assert.equal(await step(), 'checked');
+  assert.equal(access.get().saveState, 'conflict');
+  access.set(keepDeviceEdits(access.get(), newId));
+  assert.equal(cents(shownBook(access.get()), '1'), 20_000);
+  for (const code of ['line_customer_draw_limit', 'contingency_overdraw']) {
+    assert.equal(await step(), 'sent');
+    assert.equal(access.get().refusal?.code, code);
+    assert.equal((await saved()).revision, revision);
+    access.set(dropEdit(access.get(), access.get().refusal!.requestId));
+  }
+  assert.equal(await step(), 'sent');
+  add(amount('1', 98_500));
+  add(charge('2', 8_000));
+  assert.equal(await step(), 'sent');
+  assert.equal(await step(), 'sent');
+  const final = await saved();
+  assert.equal(cents(final.book, '1'), 98_500);
+  assert.equal(cents(final.book, '2'), 10_000);
+  assert.equal(findDraw(final.book, '2').entries.find((entry) => entry.lineId === doors)?.note, '42');
+  assert.equal(contingencyLedger(final.book).remainingCents, 0);
+});
+
+test('confirmed customer draws retry the exact request after a lost reply and preserve intent after a stale refusal', async (t) => {
+  const { access, add, step, saved, editServer, newId, sent, fault, checkLocalRefusal } = await setup(t, '1');
+  const command = purchaseOn(await saved(), doors, 30_025);
+  add(command);
+  assert.equal(shownBook(access.get()).customerDraws, undefined);
+  checkLocalRefusal(purchaseOn(await saved(), null, 500), 'draws_edits_unsent');
+  fault.write = 'lose';
+  assert.equal(await step(), 'unknown');
+  assert.equal((await saved()).book.customerDraws?.length, 1);
+  assert.equal(shownBook(access.get()).customerDraws, undefined);
+  add(note('1', 24));
+  access.set(recoverAfterReload(access.get()));
+  delete fault.write;
+  assert.equal(await step(), 'sent');
+  assert.deepEqual(sent[0], sent[1]);
+  assert.equal(await step(), 'sent');
+  assert.equal((await saved()).revision, command.confirmedRevision + 2);
+
+  const stale = purchaseOn(await saved(), null, 450);
+  add(stale);
+  const queued = access.get().queue[0];
+  add(note('1', 25));
+  const revision = editServer(charge('1', 100)).revision;
+  assert.equal(await step(), 'checked');
+  const count = sent.length;
+  access.set(keepDeviceEdits(access.get(), newId));
+  assert.equal(access.get().refusal?.code, 'customer_draw_confirmation_stale');
+  assert.deepEqual(access.get().queue[0]?.command, stale);
+  assert.equal(access.get().queue[0]?.requestId, queued.requestId);
+  assert.equal(await step(), 'idle');
+  assert.equal(sent.length, count);
+  assert.equal((await saved()).revision, revision);
+  access.set(dropEdit(access.get(), queued.requestId));
+  assert.equal(await step(), 'sent');
+  const refreshed = purchaseOn(await saved(), null, 450);
+  add(refreshed);
+  assert.equal(await step(), 'sent');
+  const final = await saved();
+  assert.equal(final.book.customerDraws?.length, 2);
+  assert.equal(findDraw(final.book, '1').entries.find((entry) => entry.lineId === doors)?.note, '25');
 });
 
 test('replayed percent uses the newly issued amount and queued edits to issued or deleted drafts are refused', async (t) => {

@@ -37,6 +37,8 @@ function editLabel(command: OfflineDrawCommand, base: DrawsBase) {
     case 'mark_line_done': edit = command.done ? 'Mark Done' : 'Reopen line'; break;
     case 'finish_line': edit = `Finish line · ${formatMoney(command.confirmedCents)}`; break;
     case 'reopen_line': edit = `Reopen line · ${formatMoney(command.confirmedCents)}`; break;
+    case 'record_customer_draw': edit = `Customer draw · ${formatMoney(command.amountCents)} · ${command.description}`; break;
+    case 'reverse_customer_draw': edit = `Reverse customer draw · ${formatMoney(command.confirmedCents)}`; break;
     case 'set_manual_cost': edit = `Manual cost ${formatMoney(command.manualCostCents)}`; break;
     case 'set_cost_override': edit = `Cost override ${formatMoney(command.overrideCostCents)}`; break;
     case 'set_markup': edit = `Markup ${formatRate(command.markupBps)}`; break;
@@ -267,6 +269,7 @@ export function DrawsWorkspace({ jobId, base, source, initialDrawId }: { jobId: 
     onReadBillDocument={hooks.onReadBillDocument}
     onReadChangeOrderDocument={hooks.onReadChangeOrderDocument}
     issueDisabledReason={canRunOnline(record) ? undefined : waitForEdits}
+    queuedCustomerPurchase={record.queue.map(({ command }) => command).find((command) => command.type === 'record_customer_draw')}
     device={{
       status: drawsDeviceStatus(record, check, persistFailed),
       panel: <ResolutionStrip key={resolutionKey} record={record} check={check} choose={choose} />,
