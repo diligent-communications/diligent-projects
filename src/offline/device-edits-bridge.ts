@@ -57,14 +57,22 @@ async function allInventories(): Promise<DeviceAdapter[] | null> {
 
 /**
  * Mark a subject's screen as open for as long as it is mounted, so the shell's background owner in any tab leaves the
- * subject to that screen. Returns the release.
+ * subject to that screen. `onHeld` runs once the screen holds the subject: until then a background choice may still be
+ * settling it, and the screen must not load, edit or sync the subject. Off the paired loopback origin, or without Web
+ * Locks, there is no background owner and `onHeld` runs at once. Returns the release.
  */
-export function holdDeviceScreen(subject: string) {
-  if (typeof navigator === 'undefined' || !navigator.locks) return () => {};
+export function holdDeviceScreen(subject: string, onHeld: () => void = () => {}) {
+  if (typeof navigator === 'undefined' || !navigator.locks || typeof location === 'undefined' || !isDevicePageOrigin(location.origin)) {
+    onHeld();
+    return () => {};
+  }
   const abort = new AbortController();
   let release = () => {};
   const held = new Promise<void>((resolve) => { release = resolve; });
-  navigator.locks.request(screenLocks + subject, { mode: 'shared', signal: abort.signal }, () => held).catch(() => {});
+  navigator.locks.request(screenLocks + subject, { mode: 'shared', signal: abort.signal }, () => {
+    if (!abort.signal.aborted) onHeld();
+    return held;
+  }).catch(() => {});
   return () => {
     abort.abort();
     release();
