@@ -39,6 +39,9 @@ async function versionOf(value: string) {
 
 class NotOwned extends Error {}
 
+/** Edits are still waiting to be sent, or one was sent without an answer. */
+const unsettled = (record: LocalDraws) => record.saveState === 'local' || record.saveState === 'uncertain' || record.saveState === 'sending';
+
 export type DrawsProfileOptions = {
   /** Reads one stored draft as it is, without repair: null when absent, 'unknown' when it cannot be read. */
   peek: (jobId: string) => LocalDraws | null | 'unknown';
@@ -96,13 +99,21 @@ function backgroundDraws(jobId: string, options: DrawsProfileOptions, busy: Set<
         if (!stored()) return deviceRefusal('device_state_changed', 'The Draws draft changed. Read it again before choosing.');
         busy.add(jobId);
         owned = live;
-        controller = createDrawsSyncController(jobId, { get: () => stored()!, set }, options.transport);
+        // One drain may send every edit this draft holds: no screen is open to add more, and the timer the controller
+        // sets past its usual six-step budget would be cleared when this choice ends, leaving sendable edits behind.
+        // Two more steps cover the read before the first send and the comparison it may adopt. The drain still stops
+        // at the first refusal, conflict, unanswered request, lost ownership or the command's deadline.
+        const maxSteps = stored()!.queue.length + 2;
+        controller = createDrawsSyncController(jobId, { get: () => stored()!, set }, options.transport, { maxSteps });
         try {
           const outcome = await actions.adapter.run(command, applied, live);
           // Drop this edit sends the edits waiting behind it, as on the screen. Send them before answering.
           const left = stored();
-          if (outcome.status === 'applied_on_device' && left && (left.saveState === 'local' || left.saveState === 'uncertain')) {
+          if (outcome.status === 'applied_on_device' && left && unsettled(left)) {
             await controller.checkNow();
+            // The drop is applied, but if any edit behind it is still unanswered, the choice's outcome is not known.
+            const after = stored();
+            if (!after || unsettled(after)) return { status: 'outcome_unknown', appliedOnDevice: true } as const;
           }
           return outcome;
         } finally {
