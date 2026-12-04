@@ -14,7 +14,7 @@
 import { matchesInvoiceQuery } from '../src/billing/invoice-search.ts';
 import { invoicePaper } from '../src/documents/invoice-paper.ts';
 import { createHash } from 'node:crypto';
-import { buildStandaloneFace, checkInvoiceIssueDate, emptyDraft, faceDigest, invoiceTotals, issueBlockers, putLine, removeLine, requireDraft, verifyFace } from '../src/billing/engine.ts';
+import { buildStandaloneFace, checkInvoiceIssueDate, emptyDraft, faceDigest, invoiceLineAmount, invoiceTotals, issueBlockers, putLine, removeLine, requireDraft, verifyFace } from '../src/billing/engine.ts';
 import {
   BillingError,
   billingIdPattern,
@@ -334,7 +334,7 @@ const businessFields = [
 ] as const;
 const customerFields = ['name', 'billingAddress', 'phone', 'email'] as const;
 const invoiceChangeFields = ['customerId', 'jobId', 'taxRateBps', 'memo'] as const;
-const lineFields = ['lineId', 'description', 'amountCents'] as const;
+const lineFields = ['lineId', 'description', 'amountCents', 'quantityThousandths', 'unitPriceCents'] as const;
 
 function readBusiness(value: unknown, current: Business): Business {
   const record = strictObject(value, 'business', businessFields);
@@ -691,15 +691,15 @@ const putInvoiceLine = writeOperation(
   {
     name: 'billing.put_invoice_line',
     title: 'Add or change an invoice line',
-    description: 'Add a line to a draft invoice, or replace the line with the same lineId. Amount is whole cents, 1 or more; there are no negative or credit lines.',
-    app: "Invoice draft: the lines' Description and Amount, and the add row's Add line",
+    description: 'Add a line to a draft invoice, or replace the line with the same lineId. Supply an amount in cents or a quantity and unit price. Priced lines extend to cents with one half-up rounding.',
+    app: "Invoice draft: Description, Qty, Unit price and Amount, and the add row's Add line",
     subject: 'invoice',
     revisioned: true,
     properties: {
       invoiceId: invoiceIdField,
       baseRevision: invoiceRevisionField,
       requestId: requestIdField,
-      line: { type: 'object', description: 'The line: { lineId, description (1 to 300 characters), amountCents (whole cents, 1 or more) }.' },
+      line: { type: 'object', description: 'The line: { lineId, description (1 to 300 characters), amountCents (safe whole cents, 1 or more) } or { lineId, description, quantityThousandths, unitPriceCents } (both nonnegative safe integers, including zero). With the pair, any supplied amountCents must match the derived cents.' },
     },
     required: ['invoiceId', 'baseRevision', 'requestId', 'line'],
   },
@@ -708,8 +708,23 @@ const putInvoiceLine = writeOperation(
     if (typeof line.lineId !== 'string' || !billingIdPattern.test(line.lineId)) invalid('line.lineId', 'must be an ID: letters, digits, ".", "_" or "-"');
     if (typeof line.description !== 'string' || line.description.trim().length === 0) invalid('line.description', 'must not be blank');
     if (line.description.length > limits.lineDescription) invalid('line.description', `must be at most ${limits.lineDescription} characters`);
-    if (typeof line.amountCents !== 'number' || !Number.isSafeInteger(line.amountCents) || line.amountCents < 1) invalid('line.amountCents', 'must be whole cents, 1 or more');
-    return putLine(draft, { lineId: line.lineId, description: line.description.trim(), amountCents: line.amountCents });
+    const identity = { lineId: line.lineId, description: line.description.trim() };
+    const { amountCents, quantityThousandths, unitPriceCents } = line;
+    if (!Object.hasOwn(line, 'quantityThousandths') && !Object.hasOwn(line, 'unitPriceCents')) {
+      if (typeof amountCents !== 'number' || !Number.isSafeInteger(amountCents) || amountCents < 1) invalid('line.amountCents', 'must be whole cents, 1 or more');
+      return putLine(draft, { ...identity, amountCents });
+    }
+    if (typeof quantityThousandths !== 'number' || !Number.isSafeInteger(quantityThousandths) || quantityThousandths < 0) {
+      invalid('line.quantityThousandths', 'must be a nonnegative safe whole number of thousandths when pricing by quantity');
+    }
+    if (typeof unitPriceCents !== 'number' || !Number.isSafeInteger(unitPriceCents) || unitPriceCents < 0) {
+      invalid('line.unitPriceCents', 'must be a nonnegative safe whole number of cents when pricing by quantity');
+    }
+    const derivedCents = invoiceLineAmount(quantityThousandths, unitPriceCents);
+    if (Object.hasOwn(line, 'amountCents') && amountCents !== derivedCents) {
+      invalid('line.amountCents', 'must match the amount calculated from quantity and unit price');
+    }
+    return putLine(draft, { ...identity, quantityThousandths, unitPriceCents, amountCents: derivedCents });
   }),
 );
 

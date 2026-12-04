@@ -229,6 +229,14 @@ test('all retained colours resolve to the before values, even with the opposite 
   before[jobScreen + 'color'] = [['#59636e', '#9198a1']];
   const inactiveAmount = 'billing/billing.css | .draft-lines .draft-amount:has(.draft-amount-text):not(:focus-within) .cell-edit input | color';
   before[inactiveAmount] = [['transparent', 'transparent']];
+  // The pricing columns put Unit price in the right-hand cell that carries the same narrow-layout divider.
+  const narrowInvoice = 'billing/billing.css | @media screen and (max-width: 700px) | .draft-lines ';
+  const priorDivider = narrowInvoice + '.col-amount | border-left';
+  const pricedDivider = narrowInvoice + '.col-unit-price | border-left';
+  assert.ok(before[priorDivider]);
+  assert.equal(after[priorDivider], undefined);
+  before[pricedDivider] = before[priorDivider]!;
+  delete before[priorDivider];
   const jobFacts = 'ui/job.css | ';
   before[jobFacts + '.job-facts | background'] = [['#f6f8fa', '#151b23']];
   before[jobFacts + '.job-facts | border-block'] = [['0.0625rem solid #d1d9e0', '0.0625rem solid #3d444d']];

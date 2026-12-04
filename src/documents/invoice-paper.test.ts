@@ -224,3 +224,43 @@ test('unsupported Unicode and whitespace are refused explicitly without strippin
     );
   }
 });
+
+test('mixed standalone paper repeats the quantity and unit price headings and only prints values on the first fragment', () => {
+  const priced = {
+    lineId: 'long',
+    description: Array.from({ length: 25 }, (_, index) => `Priced scope segment ${index + 1}`).join('\n'),
+    quantityThousandths: 1125, unitPriceCents: 764, amountCents: 860,
+  };
+  const lines = [
+    ...Array.from({ length: 16 }, (_, index) => ({ lineId: `flat-${index}`, description: `Flat fee ${index + 1}`, amountCents: 1234 })),
+    priced,
+    { lineId: 'zero', description: 'Zero units', quantityThousandths: 0, unitPriceCents: 942, amountCents: 0 },
+  ];
+  const mixed = { ...face, lines, subtotalCents: 20604, taxCents: 1700, totalCents: 22304 };
+  for (const [invoice, voided] of [[{ ...mixed, number: null, issueDate: null }, false], [mixed, false], [mixed, true]] as const) {
+    const paper = invoicePaper(invoice, voided);
+    const mode = invoiceTextMode(paper)!;
+    const pages = framePaper(paper, mode).pages;
+    assert.ok(pages.length >= 2);
+    const texts = pages.flatMap(words);
+    const longStarts = pages.find((page) => print(page).includes('Priced scope segment 1\n'));
+    assert.ok(longStarts);
+    const firstFragment = words(longStarts);
+    assert.equal(firstFragment.find(({ value }) => value === 'Priced scope segment 1')?.y, firstFragment.find(({ value }) => value === '1.125')?.y);
+    assert.equal(firstFragment.find(({ value }) => value === '$7.64')?.y, firstFragment.find(({ value }) => value === '$8.60')?.y);
+    assert.match(print(pages[0]!), /Flat fee 1\n\$12\.34\nT\n/);
+    assert.ok(texts.some(({ value }) => value === 'Priced scope segment 25'));
+    for (const value of ['1.125', '$7.64', '$8.60', 'This invoice']) {
+      assert.equal(texts.filter((word) => word.value === value).length, 1, value);
+    }
+    for (const page of pages.filter((page) => print(page).includes('Priced scope segment'))) {
+      assert.match(print(page), /Description\nQty\nUnit price\nAmount/);
+    }
+    for (const page of pages) assert.equal(words(page)[0]?.value === 'VOID', voided);
+    const bytes = renderPaper(jsPDF, paper, invoicePaperIdentity(paper), scriptFont, { textMode: mode, readFallbackFont: fallbackFont });
+    const pdf = Buffer.from(bytes).toString('latin1');
+    assert.equal(pdf.match(/\(\$7\.64\) Tj/g)?.length, 1);
+    assert.equal(pdf.match(/\(VOID\) Tj/g)?.length ?? 0, voided ? pages.length : 0);
+  }
+  assert.doesNotMatch(print(framePaper(invoicePaper(face), invoiceTextMode(invoicePaper(face))).pages[0]!), /Qty|Unit price/);
+});

@@ -1,6 +1,7 @@
 import { businessLetterhead, type InvoiceFace, type InvoiceLayoutVersion } from '../billing/model.ts';
 import { drawTaxLabel, formatMoney } from '../draws/model.ts';
 import { sha256Hex } from '../draws/packet.ts';
+import { formatQuantity } from '../estimate/model.ts';
 import type { PaperDescription, PaperDocumentBlock, PaperIdentity, PaperLayout, PaperText } from './paper.ts';
 import type { PaperTextMode } from './paper-text.ts';
 
@@ -33,10 +34,15 @@ export function invoicePaper(face: InvoicePaperFace, voided = false, version: In
   // Project only printed letterhead fields so install-local registration details never enter invoice papers.
   const seller = businessLetterhead(face.seller);
   const { number, job, billTo, kind, drawNumber, packet, taxRateBps, subtotalCents, taxCents, totalCents } = face;
-  const rows = face.lines.map(({ description, amountCents, taxable }) => ({
-    description, amount: formatMoney(amountCents), taxable: kind === 'standalone' ? taxRateBps !== 0 : taxable === true,
+  const rows = face.lines.map(({ description, amountCents, taxable, quantityThousandths, unitPriceCents }) => ({
+    text: description,
+    value: formatMoney(amountCents),
+    ...((kind === 'standalone' ? taxRateBps !== 0 : taxable === true) ? { suffix: 'T' } : {}),
+    ...(kind === 'standalone' && quantityThousandths !== undefined && unitPriceCents !== undefined
+      ? { details: [formatQuantity(quantityThousandths), formatMoney(unitPriceCents)] }
+      : {}),
   }));
-  const taxable = rows.some((row) => row.taxable);
+  const taxable = rows.some((row) => row.suffix);
   const taxableCents = kind === 'standalone' ? subtotalCents : packet?.totals.taxableCents ??
     face.lines.reduce((cents, line) => cents + (line.taxable ? line.amountCents : 0), 0);
   const title = number ? `Invoice ${number}` : 'Draft invoice';
@@ -76,11 +82,11 @@ export function invoicePaper(face: InvoicePaperFace, voided = false, version: In
       kind: 'headed-rows',
       textHeading: 'Description',
       valueHeading: 'Amount',
-      rows: rows.map(({ description, amount, taxable: rowTaxable }) => ({
-        text: description,
-        value: amount,
-        ...(rowTaxable ? { suffix: 'T' } : {}),
-      })),
+      ...(rows.some((row) => row.details) ? { detailColumns: [
+        { heading: 'Qty', width: 88 },
+        { heading: 'Unit price', width: 108 },
+      ] } : {}),
+      rows,
     },
     {
       kind: 'aligned-totals',
