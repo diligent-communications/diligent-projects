@@ -14,6 +14,10 @@ import { handleApi } from './local-api.ts';
 import { httpStatus, runOperation, type OperationAnswer } from './operations.ts';
 import { catchUpProposalPapers } from './paper-operations.ts';
 import { keptPaperPaths, stagedProposalPaperPaths } from './paper-store.ts';
+import { loadSyntheticNoticeForm, useSyntheticNoticeForm } from '../checks/approved-form-fixture.ts';
+import { after as noticeFormAfter, before as noticeFormBefore } from 'node:test';
+
+useSyntheticNoticeForm({ before: noticeFormBefore, after: noticeFormAfter });
 
 // An accepted estimate's kept proposal PDF is promoted to its canonical folder, then the Draw book records that it is
 // finished (the staged flag is cleared). When Windows still holds draws.json through that last save, the PDF is
@@ -40,6 +44,7 @@ function acceptPendingStaged(t: TestContext, jobId: string) {
     baseRevision: 1, requestId: 'terms-init',
     pack: { schema: 'wording-pack/v1', source: 'Synthetic legal pack', sample: false, papers: { 'contract.terms': { body: 'Synthetic terms for {acceptedDate}.' } } },
   }));
+  loadSyntheticNoticeForm(call);
   ok(call('job.create', { jobId, customerName: 'Synthetic Flag Customer', siteLabel: '100 Cedar Lane' }));
   let rev = ok<{ revision: number }>(call('estimate.start', { jobId, baseRevision: 1, requestId: 'est-start' })).revision;
   rev = ok<{ revision: number }>(call('estimate.set_tax_rate', { jobId, baseRevision: rev, requestId: 'est-tax', taxRateBps: 840 })).revision;

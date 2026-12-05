@@ -2,6 +2,8 @@ import { exclusionsId, isPaperId, paperIds, readWordingPack, WordingPackError, t
 import { billingStoreFor } from './billing-store.ts';
 import { baseRevisionField, invalid, OperationFailure, requestHash, requestIdField, type FieldSchema, type OperationDefinition, type Workflow } from './catalog.ts';
 import { listStatus, loadEntry, paperStatus, wordingStatus } from './documents-store.ts';
+import { noticeToCustomerForm } from '../src/documents/notice-form.ts';
+import { approvedFormState, formFacts, loadApprovedForm, maxApprovedFormBytes } from './approved-form-store.ts';
 
 const paper: FieldSchema = { type: 'string', enum: [...paperIds, exclusionsId], description: 'Paper or list ID.' };
 const revision = baseRevisionField('Documents revision from documents.wording_status.');
@@ -108,7 +110,42 @@ const settings = write('update_settings', 'Update document settings', 'Set wheth
   return {};
 });
 
+const approvedForms = [noticeToCustomerForm];
+const formField: FieldSchema = {
+  type: 'string', enum: approvedForms.map((form) => form.formNumber),
+  description: 'Approved form number. F625-030-000 is the Washington L&I Notice to Customer.',
+};
+
+const formStatus: OperationDefinition = {
+  name: 'documents.form_status', tool: 'documents_form_status', access: 'read', title: 'Read approved form status',
+  description: 'Read whether each approved agency original (the L&I Notice to Customer F625-030-000) is loaded in this install and matches the approved SHA-256. The original is never returned.',
+  app: 'Settings: Documents status', appRoutes: [], subject: 'approved forms', revisioned: false, idempotent: true, destructive: false,
+  input: { properties: {}, required: [] },
+  run: (context) => ({ forms: approvedForms.map((form) => ({ ...formFacts(form), ...approvedFormState(context.store.directory, form) })) }),
+};
+
+const loadForm: OperationDefinition = {
+  name: 'documents.load_form', tool: 'documents_load_form', access: 'write', title: 'Load an approved form original',
+  description: 'Load the exact approved agency original PDF into this install (for example the L&I Notice to Customer F625-030-000 from lni.wa.gov). Only the file whose SHA-256 matches the approved original is accepted; anything else is refused and nothing is written. Loading the same original again changes nothing. The original stays in this install and is placed unchanged in kept contracts with only its designated fields filled.',
+  app: 'Settings: Documents', appRoutes: [], subject: 'approved forms', revisioned: false, idempotent: true, destructive: false,
+  input: {
+    properties: {
+      form: formField,
+      bytesBase64: { type: 'string', maxLength: Math.ceil(maxApprovedFormBytes / 3) * 4, description: 'The original PDF file, base64 encoded.' },
+    },
+    required: ['form', 'bytesBase64'],
+  },
+  run: (context, input) => {
+    const form = approvedForms.find((candidate) => candidate.formNumber === input.form);
+    if (!form) invalid('form', 'is not an approved form');
+    return loadApprovedForm(context.store.directory, form, input.bytesBase64 as string);
+  },
+};
+
 export const documentsWorkflow: Workflow = {
-  name: 'documents', operations: [status, read, load, remove, settings],
-  refusals: { wording_not_loaded: 404, waiver_text_invalid: 422, contract_text_invalid: 422, wording_save_busy: 423 },
+  name: 'documents', operations: [status, read, load, remove, settings, formStatus, loadForm],
+  refusals: {
+    wording_not_loaded: 404, waiver_text_invalid: 422, contract_text_invalid: 422, wording_save_busy: 423,
+    approved_form_unverified: 422, approved_form_save_busy: 423, notice_form_unavailable: 409,
+  },
 };

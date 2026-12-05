@@ -26,6 +26,10 @@ import {
 import type { ContractPaperReadiness } from '../src/documents/contract-paper.ts';
 import type { PaperFile } from '../src/documents/paper.ts';
 import { estimatePacketDigest } from '../src/jobs/packet.ts';
+import { loadSyntheticNoticeForm, useSyntheticNoticeForm } from '../checks/approved-form-fixture.ts';
+import { after as noticeFormAfter, before as noticeFormBefore } from 'node:test';
+
+useSyntheticNoticeForm({ before: noticeFormBefore, after: noticeFormAfter });
 
 const run = promisify(execFile);
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -275,9 +279,25 @@ test('contract.keep_paper and paper.contract enforce setup readiness, wording pr
     estimateRevision: rev1,
     packetDigest: lock1.packet.digest,
   });
+  // Without the approved L&I original in this install, keep refuses by the form's name first and writes nothing.
   assert.equal(keepMissing.ok, false);
-  assert.equal(keepMissing.error.code, 'contract_not_ready');
-  assert.equal(httpStatus(keepMissing), 422);
+  assert.equal(keepMissing.error.code, 'notice_form_unavailable');
+  assert.equal(httpStatus(keepMissing), 409);
+  assert.match(keepMissing.error.message, /F625-030-000 is not loaded in this install\. Nothing was kept\./);
+  assert.deepEqual(keepMissing.error.details, { form: 'F625-030-000', reason: 'missing' });
+  assert.deepEqual(readdirSync(join(directory, 'paper')).sort(), paperDirBeforePreview);
+  assert.deepEqual(readFileSync(join(directory, 'draws.json')), drawsBeforePreview);
+  loadSyntheticNoticeForm(call);
+  const keepUnready = call('contract.keep_paper', {
+    jobId,
+    baseRevision: bookRev,
+    requestId: 'keep-unready',
+    estimateRevision: rev1,
+    packetDigest: lock1.packet.digest,
+  });
+  assert.equal(keepUnready.ok, false);
+  assert.equal(keepUnready.error.code, 'contract_not_ready');
+  assert.equal(httpStatus(keepUnready), 422);
   assert.deepEqual(readdirSync(join(directory, 'paper')).sort(), paperDirBeforePreview);
   assert.deepEqual(readFileSync(join(directory, 'draws.json')), drawsBeforePreview);
 
@@ -296,6 +316,7 @@ test('contract.keep_paper and paper.contract enforce setup readiness, wording pr
     requestId: 'sample-pack',
     pack: { ...fullWordingPack(), sample: true },
   })).revision;
+  loadSyntheticNoticeForm(call);
 
   const samplePreview = ok<ContractPaperResponse>(call('paper.contract', { jobId, preview: true }));
   assert.equal(samplePreview.kept, false);
@@ -324,6 +345,7 @@ test('contract.keep_paper and paper.contract enforce setup readiness, wording pr
       termsBody: 'Late setup terms for {customer} at {jobSite} totaling {contractAmount} (rev {estimateRevision}).',
     }),
   })).revision;
+  loadSyntheticNoticeForm(call);
 
   // Unsupported Unicode in projectName is refused (422 contract_text_unsupported) before writing anything.
   const badUnicodeKeep = call('contract.keep_paper', {
@@ -451,6 +473,7 @@ test('contract.keep_paper and paper.contract enforce setup readiness, wording pr
     requestId: 'post-keep-wording',
     pack: fullWordingPack({ termsBody: 'Completely different post-keep wording.' }),
   })).revision;
+  loadSyntheticNoticeForm(call);
 
   const keptPreview1 = ok<ContractPaperResponse>(call('paper.contract', { jobId, preview: true, projectName: 'Ignored Name' }));
   assert.equal(keptPreview1.kept, true);
@@ -552,6 +575,7 @@ test('contract.keep_paper and paper.contract enforce setup readiness, wording pr
       },
     },
   })).revision;
+  loadSyntheticNoticeForm(call);
   bookRev = ok<{ revision: number }>(call('estimate.accept', { jobId, requestId: 'accept-2', estimateRevision: rev2 })).revision;
   const lock2 = ok<{ acceptedRevision: number; packet: { digest: string; contract: { wording: string } } }>(call('estimate.lock_status', { jobId }));
   assert.equal(lock2.acceptedRevision, rev2);
@@ -568,6 +592,7 @@ test('contract.keep_paper and paper.contract enforce setup readiness, wording pr
       papers: { 'contract.terms': { body: 'SAMPLE REPLACEMENT TERMS MUST BE IGNORED.' } },
     },
   })).revision;
+  loadSyntheticNoticeForm(call);
 
   // Stale UI passing rev1's estimateRevision/packetDigest is refused (409) without altering rev1 or rev2!
   const staleOldAcceptanceKeep = call('contract.keep_paper', {
@@ -620,6 +645,7 @@ test('Cost-Plus contract keeps cleanly while mixed-pricing, Cost-Plus allowances
 
   ok(call('billing.update_settings', { baseRevision: 1, requestId: 'biz', business: syntheticContractBusiness }));
   ok(call('documents.load_wording', { baseRevision: 1, requestId: 'words', pack: fullWordingPack() }));
+  loadSyntheticNoticeForm(call);
 
   // 1. Uniform-fee Cost-Plus keeps and reads cleanly with distinct Cost-Plus cover.
   const cpJob = 'SYN-CP-OK';
@@ -691,6 +717,7 @@ test('corrupted or missing kept contract files refuse without rebuilding, and fa
 
   ok(call('billing.update_settings', { baseRevision: 1, requestId: 'biz', business: syntheticContractBusiness }));
   ok(call('documents.load_wording', { baseRevision: 1, requestId: 'words', pack: fullWordingPack() }));
+  loadSyntheticNoticeForm(call);
 
   const jobId = 'SYN-FAIL-1';
   createReadyEstimate(call, jobId, { includeAllowance: false });

@@ -30,7 +30,40 @@ function PaperElement({ command, logoUrl }: { command: PaperCommand; logoUrl: st
       stroke={command.kind === 'box' ? color(gray[command.ink ?? 'dark']) : 'none'} />;
     case 'logo': return logoUrl ? <image x={x} y={y} width={command.width} height={command.height} href={logoUrl}
       aria-label="Business logo" /> : null;
+    case 'form': return <ApprovedFormPage command={command} />;
   }
+}
+
+/**
+ * The screen cannot draw the agency's original PDF page, and it must not be retyped. Show what the PDF carries on this
+ * page: which original it is and the values filled into its designated fields.
+ */
+function ApprovedFormPage({ command }: { command: Extract<PaperCommand, { kind: 'form' }> }) {
+  const center = command.x + command.width / 2;
+  const top = command.y + 250;
+  const serif = "Times, 'Times New Roman', Georgia, serif";
+  const filled = command.fields.filter((field) => field.value);
+  return (
+    <g>
+      <rect x={command.x + 54} y={command.y + 54} width={command.width - 108} height={command.height - 108}
+        fill="none" stroke={color(gray.rule)} strokeWidth={0.75} strokeDasharray="4 3" />
+      <text x={center} y={top} textAnchor="middle" fontSize={20} fontFamily={serif} fill={color(gray.dark)}>Notice to Customer</text>
+      <text x={center} y={top + 22} textAnchor="middle" fontSize={10} fill={color(gray.muted)}>
+        {`Washington L&I form ${command.form} (${command.revision})`}
+      </text>
+      <text x={center} y={top + 52} textAnchor="middle" fontSize={10} fill={color(gray.dark)}>
+        The original agency page prints here in the PDF, unchanged, with these fields filled in:
+      </text>
+      {filled.map((field, index) => (
+        <text key={field.name} x={center} y={top + 78 + index * 16} textAnchor="middle" fontSize={10} fill={color(gray.dark)}>
+          <tspan fill={color(gray.muted)}>{`${field.name}: `}</tspan>{field.value}
+        </text>
+      ))}
+      <text x={center} y={top + 94 + filled.length * 16} textAnchor="middle" fontSize={10} fill={color(gray.muted)}>
+        The customer signs and dates the original page at signing.
+      </text>
+    </g>
+  );
 }
 
 function FallbackPreview({ faces, children }: { faces: PaperFallbackFont[]; children: ReactNode }) {

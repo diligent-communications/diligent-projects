@@ -18,6 +18,10 @@ import { createDrawBook, drawsStoreFor } from './draws-operations.ts';
 import { createJobStore, type JobStore } from './job-store.ts';
 import { handleApi } from './local-api.ts';
 import { httpStatus, runOperation, type OperationAnswer } from './operations.ts';
+import { loadSyntheticNoticeForm, useSyntheticNoticeForm } from '../checks/approved-form-fixture.ts';
+import { after as noticeFormAfter, before as noticeFormBefore } from 'node:test';
+
+useSyntheticNoticeForm({ before: noticeFormBefore, after: noticeFormAfter });
 
 // A draws.json replacement that Windows still holds after the Draws store's bounded retry is answered as
 // draws_save_busy (HTTP 423) at the operation boundary: nothing was committed, the answer names no path, and the same
@@ -294,6 +298,7 @@ test('contract.keep_paper on a held draws.json answers 423 for the book change; 
   const { directory, run, drawsPath, jobs } = withEstimate(t);
   ok(run('billing.update_settings', { baseRevision: 1, requestId: 'business', business: syntheticContractBusiness }));
   ok(run('documents.load_wording', { baseRevision: 1, requestId: 'wording', pack: contractWordingPack }));
+  loadSyntheticNoticeForm(run);
   ok(run('estimate.accept', { jobId, requestId: 'accept', contingencyCents: null, estimateRevision: 3, pricing: 'fixed_price' }));
   const lock = ok(run('estimate.lock_status', { jobId })) as unknown as { acceptedRevision: number; packet: { digest: string } };
   const book = bytesOf(drawsPath);

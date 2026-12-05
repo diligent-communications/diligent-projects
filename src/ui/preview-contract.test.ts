@@ -19,6 +19,10 @@ import {
 import { prepareRecordSigned } from './contract-transport.ts';
 import type { ContractPaperPreviewFile } from './preview-read.ts';
 import { openRecordSigned, recordSignedView } from './record-signed-state.ts';
+import { loadSyntheticNoticeForm, useSyntheticNoticeForm } from '../../checks/approved-form-fixture.ts';
+import { after as noticeFormAfter, before as noticeFormBefore } from 'node:test';
+
+useSyntheticNoticeForm({ before: noticeFormBefore, after: noticeFormAfter });
 
 type PreviewModule = typeof import('./PreviewScreen.tsx');
 type PacketPreviewModule = typeof import('./PacketPreview.tsx');
@@ -315,6 +319,7 @@ test('Contract Preview shows missing-setup readiness with Open Settings, complet
       requestId: 'wording-1',
       pack: fullWordingPack(),
     });
+    loadSyntheticNoticeForm(run);
 
     browser.dispatchEvent(new Event('focus'));
     const readyTree = await flushRenders(frame, renderScreen);
@@ -473,6 +478,7 @@ test('Cost-Plus acceptance renders ContractPaperPreview, keeps, and disables Dow
       requestId: 'wording-cp',
       pack: fullWordingPack(),
     });
+    loadSyntheticNoticeForm(run);
 
     // Cost-Plus job
     const cpJob = 'synthetic-cost-plus';
@@ -596,6 +602,7 @@ test('unsupported composition pricing (mixed, Cost-Plus allowance, ambiguous Cos
       requestId: 'wording-fb',
       pack: fullWordingPack(),
     });
+    loadSyntheticNoticeForm(run);
 
     // 1. Mixed pricing: fixed-price book with one Cost-Plus line + kept proposal.
     const mixedJob = 'synthetic-mixed-fallback';
@@ -824,6 +831,7 @@ test('live unbound signing on kept-proposal acceptance shows signed PacketPrevie
       requestId: 'wording-ub',
       pack: fullWordingPack(),
     });
+    loadSyntheticNoticeForm(run);
 
     const jobId = 'synthetic-unbound-ui';
     const rev = createEstimateJob(run, jobId, 'Synthetic Unbound Family', '300 Elm Street');
@@ -930,6 +938,7 @@ test('same-revision reacceptance under a different packet while Record signed is
       requestId: 'wording-sr-1',
       pack: fullWordingPack(),
     });
+    loadSyntheticNoticeForm(run);
 
     const jobId = 'synthetic-samerev-dialog';
     const rev = createEstimateJob(run, jobId, 'Synthetic Reaccept Owner', '400 Spruce Lane');
@@ -995,6 +1004,7 @@ test('same-revision reacceptance under a different packet while Record signed is
         },
       },
     });
+    loadSyntheticNoticeForm(run);
     const accept2 = run('estimate.accept', { jobId, estimateRevision: rev, requestId: 'sr-accept-2' }) as { revision: number };
     const digest2 = (run('estimate.lock_status', { jobId }) as { packet: { digest: string } }).packet.digest;
     assert.notEqual(digest2, digest1);

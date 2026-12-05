@@ -1,5 +1,6 @@
 import type { jsPDF } from 'jspdf';
 import type { PaperIdentity } from './paper.ts';
+import { serializePdfValue, serializeStreamDict, type ImportedPdfPage } from './pdf-page-import.ts';
 import { paperFallbackFonts, type PaperFallbackFont } from './paper-text.ts';
 
 type Face = 'plain' | 'bold' | 'italic' | 'serif' | 'script';
@@ -56,6 +57,67 @@ export function pdfWriter(
     script: [scriptName, 'normal'],
   };
   let page = 0;
+  const binary = (bytes: Uint8Array) => {
+    const chunks: string[] = [];
+    for (let offset = 0; offset < bytes.length; offset += 16384) chunks.push(String.fromCharCode(...bytes.subarray(offset, offset + 16384)));
+    return chunks.join('');
+  };
+  // Imported original pages, written once each as a Form XObject whose objects are copied verbatim and renumbered.
+  const imported: { name: string; page: ImportedPdfPage; objectNumber: number }[] = [];
+  function placeImported(source: ImportedPdfPage) {
+    let entry = imported.find((candidate) => candidate.page === source);
+    if (!entry) {
+      entry = { name: `OF${imported.length}`, page: source, objectNumber: 0 };
+      imported.push(entry);
+      if (imported.length === 1) {
+        const internal = pdf.internal as unknown as {
+          events: { subscribe(event: string, handler: () => void): void };
+          newObjectDeferred(): number;
+          newObjectDeferredBegin(oid: number, doOutput: boolean): number;
+          out(value: string): void;
+        };
+        internal.events.subscribe('putResources', () => {
+          for (const item of imported) {
+            const numbers = new Map<number, number>();
+            for (const object of item.page.objects) numbers.set(object.num, internal.newObjectDeferred());
+            const map = (num: number) => {
+              const mapped = numbers.get(num);
+              if (mapped === undefined) throw new Error(`Imported page object ${num} was not copied.`);
+              return mapped;
+            };
+            for (const object of item.page.objects) {
+              internal.newObjectDeferredBegin(map(object.num), true);
+              if (object.stream) {
+                internal.out(serializeStreamDict(object.value, object.stream.length, map));
+                internal.out('stream');
+                internal.out(binary(object.stream));
+                internal.out('endstream');
+              } else {
+                internal.out(serializePdfValue(object.value, map));
+              }
+              internal.out('endobj');
+            }
+            const { box, content } = item.page;
+            item.objectNumber = internal.newObjectDeferred();
+            internal.newObjectDeferredBegin(item.objectNumber, true);
+            const filter = content.filter ? `/Filter ${serializePdfValue(content.filter, map)}` : '';
+            const parms = content.decodeParms ? `/DecodeParms ${serializePdfValue(content.decodeParms, map)}` : '';
+            internal.out(`<</Type /XObject /Subtype /Form /FormType 1 /BBox [${box.join(' ')}] /Matrix [1 0 0 1 0 0] `
+              + `/Resources ${serializePdfValue(item.page.resources, map)} ${filter}${parms}/Length ${content.bytes.length}>>`);
+            internal.out('stream');
+            internal.out(binary(content.bytes));
+            internal.out('endstream');
+            internal.out('endobj');
+          }
+        });
+        internal.events.subscribe('putXobjectDict', () => {
+          for (const item of imported) internal.out(`/${item.name} ${item.objectNumber} 0 R`);
+        });
+      }
+    }
+    // The imported page draws in its own PDF user space, which matches this page's: no scaling or offset.
+    (pdf.internal as unknown as { write(...values: string[]): void }).write('q 1 0 0 1 0 0 cm', `/${entry.name} Do`, 'Q');
+  }
   return {
     addPage() {
       if (page > 0) pdf.addPage();
@@ -85,6 +147,15 @@ export function pdfWriter(
     },
     image(bytes: Uint8Array, format: 'PNG' | 'JPEG', x: number, y: number, w: number, h: number, id: string, compression?: 'FAST') {
       pdf.addImage(bytes, format, x, y, w, h, id, compression);
+    },
+    /** Draw an imported original page full size, then each designated field value in the form's Times-Roman. */
+    importedPage(source: ImportedPdfPage, fields: readonly { value: string; x: number; y: number; size: number }[]) {
+      placeImported(source);
+      for (const field of fields) {
+        if (!field.value) continue;
+        pdf.setFont('times', 'normal').setFontSize(field.size).setTextColor(0);
+        pdf.text(field.value, field.x, field.y, { align: 'left', ...{ doKerning: false } });
+      }
     },
     bytes() {
       return new Uint8Array(pdf.output('arraybuffer'));

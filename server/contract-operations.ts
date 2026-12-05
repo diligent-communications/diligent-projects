@@ -294,6 +294,7 @@ export const contractWorkflow: Workflow = {
   name: 'contract', operations: contractOperations, defaultRefusalStatus: 422,
   refusals: {
     unknown_document: 404,
+    notice_form_unavailable: 409,
     estimate_not_accepted: 409,
     estimate_unlocked: 409,
     accepted_revision_unavailable: 409,

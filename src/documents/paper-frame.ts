@@ -13,7 +13,10 @@ export type PaperCommand =
       angle?: number; runs?: readonly PaperTextRun[] }
   | { kind: 'rule'; x: number; y: number; width: number; ink?: Ink; weight?: number }
   | { kind: 'fill' | 'box'; x: number; y: number; width: number; height: number; ink?: Ink }
-  | { kind: 'logo'; x: number; y: number; width: number; height: number; logo: PaperLogo };
+  | { kind: 'logo'; x: number; y: number; width: number; height: number; logo: PaperLogo }
+  /** An approved original page carried unchanged, with only its designated fields drawn in. */
+  | { kind: 'form'; x: number; y: number; width: number; height: number; form: string; revision: string; sha256: string;
+      fields: readonly { name: string; value: string; x: number; y: number; size: number }[] };
 
 const margin = 28;
 const lineHeight = 14;

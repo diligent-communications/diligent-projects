@@ -136,7 +136,7 @@ export function recoverLogoStages(directory: string): LogoStageRecovery {
  * removed only while it is still the one this call created and holds only the start of these bytes; a file this
  * call did not create, or one replaced since, is never touched. Returns the stage's identity.
  */
-function writeStage(stage: string, bytes: Buffer): FileIdentity {
+export function writeStage(stage: string, bytes: Buffer): FileIdentity {
   const fd = openSync(stage, 'wx');
   let identity: FileIdentity | undefined;
   let failure: { error: unknown } | undefined;

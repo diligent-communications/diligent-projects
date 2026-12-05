@@ -22,6 +22,10 @@ import { runOperation, type OperationAnswer } from '../server/operations.ts';
 import type { PaperSource } from '../server/paper-operations.ts';
 import { keptPaperPaths } from '../server/paper-store.ts';
 import type { PaperFile } from '../src/documents/paper.ts';
+import { loadSyntheticNoticeForm, useSyntheticNoticeForm } from '../checks/approved-form-fixture.ts';
+import { after as noticeFormAfter, before as noticeFormBefore } from 'node:test';
+
+useSyntheticNoticeForm({ before: noticeFormBefore, after: noticeFormAfter });
 
 const execute = promisify(execFile);
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -104,6 +108,7 @@ test('proposal and contract exports name their estimate source, revision, status
     contractorRegistrationExpirationDate, contractorBondOrDepositCents,
   } }));
   ok(call('documents.load_wording', { baseRevision: 1, requestId: 'wording', pack: wordingPack() }));
+  loadSyntheticNoticeForm(call);
   const jobId = 'SYN-SOURCE-EST';
   ok(call('job.create', { jobId, customerName: 'Synthetic Source Customer', siteLabel: '5 Synthetic Way' }));
   let rev = ok<{ revision: number }>(call('estimate.start', { jobId, baseRevision: 1, requestId: 'start' })).revision;
