@@ -4,18 +4,19 @@ import { estimateColumns } from '../ui/estimate-sheet.ts';
 import { fitColumns, grownColumns } from './column-widths.ts';
 import { createLayoutVisit, type SheetColumn } from './layout.ts';
 
-test('Estimate fills the available room, then gives Unit, Lines, Helper, Markup and Tax before scrolling at the floors', () => {
+test('Estimate fills the available room, then gives Unit, Lines, Helper, Markup and Tax down to their full-value floors before scrolling', () => {
   for (const [room, item, unit, lines, helper, markup, tax] of [
     [1681, 853, 80, 48, 96, 108, 52], [1361, 533, 80, 48, 96, 108, 52], [1201, 373, 80, 48, 96, 108, 52],
-    [1084, 280, 56, 48, 96, 108, 52], [1080, 280, 56, 44, 96, 108, 52], [1060, 280, 56, 44, 80, 104, 52],
-    [1039, 280, 56, 44, 80, 90, 45], [881, 280, 56, 44, 80, 90, 45],
+    [1108, 280, 80, 48, 96, 108, 52], [1106, 280, 78, 48, 96, 108, 52], [1102, 280, 78, 44, 96, 108, 52],
+    [1086, 280, 78, 44, 80, 108, 52], [1084, 280, 78, 44, 80, 106, 52], [1082, 280, 78, 44, 80, 106, 50],
+    [1039, 280, 78, 44, 80, 106, 50], [881, 280, 78, 44, 80, 106, 50],
   ]) {
     const sized = grownColumns(estimateColumns, room!);
     const widths = new Map(sized.map(({ key, width }) => [key, width]));
     assert.deepEqual(['item', 'unit', 'lines', 'helper', 'markup', 'tax'].map((key) => widths.get(key)), [item, unit, lines, helper, markup, tax], `${room} px`);
     assert.ok(sized.every((column) => column.width >= (column.minWidth ?? 0)));
     for (const key of ['unitCost', 'cost', 'charge']) assert.equal(widths.get(key), 108);
-    assert.equal(sized.reduce((sum, column) => sum + column.width, 0), Math.max(1039, room!));
+    assert.equal(sized.reduce((sum, column) => sum + column.width, 0), Math.max(1082, room!));
   }
 });
 
@@ -34,12 +35,25 @@ test('measured name width stops at its cap and leaves only the remainder to the 
 test('resizing a sheet recomputes automatic widths without adding them to a saved view', () => {
   const visit = createLayoutVisit(() => null)('estimate', 'wide', estimateColumns, 1199, { main: 'item', side: 'quantity', sideWidth: 112 });
   const widths = visit.autoWidths(1039, 1280);
-  assert.equal(widths.get('unit'), 56);
+  assert.equal(widths.get('unit'), 78);
   visit.save({ columns: estimateColumns.map(({ key, width, pin }) => ({ key, width: widths.get(key) ?? width, pin })) });
   assert.equal(visit.changed(), false);
   assert.equal(visit.load()?.columns.find(({ key }) => key === 'unit')?.width, undefined);
   assert.equal(visit.autoWidths(1199, 1440).get('unit'), 80);
   assert.equal(visit.autoWidths(1199, 1440).get('item'), 371);
+});
+
+test('a view saved below the full-value floors reopens at the floors without changing the saved view', () => {
+  const below = [{ key: 'unit', width: 56 }, { key: 'markup', width: 88 }, { key: 'tax', width: 44 }];
+  for (const [room, viewport] of [[1681, 1920], [1199, 1440], [1039, 1280]]) {
+    const kept = new Map(fitColumns(estimateColumns, room, below, viewport).columns.map(({ key, width }) => [key, width]));
+    assert.deepEqual(['unit', 'markup', 'tax'].map((key) => kept.get(key)), [78, 106, 50], `${viewport} px`);
+  }
+  const visit = createLayoutVisit(() => null)('estimate', 'wide', estimateColumns, 1199, { main: 'item', side: 'quantity', sideWidth: 112 });
+  visit.save({ columns: estimateColumns.map(({ key, width, pin }) => ({ key, pin, width: below.find((column) => column.key === key)?.width ?? width })) });
+  const widths = visit.autoWidths(1199, 1440);
+  assert.deepEqual(['unit', 'markup', 'tax'].map((key) => widths.get(key)), [78, 106, 50]);
+  assert.deepEqual(['unit', 'markup', 'tax'].map((key) => visit.load()?.columns.find((column) => column.key === key)?.width), [56, 88, 44]);
 });
 
 test('optional columns give way before money, and automatic visibility does not save a view', () => {

@@ -6,7 +6,6 @@ import { callDrawsOperation } from './http-transport.ts';
 import { checkedSum, formatMoney, type DrawBook, type OwnerContractAmounts, type OwnerItemAdjustment } from './model.ts';
 import { operativeContractLabel, ownerContractLabel } from './owner-items.ts';
 import { sha256HexBytes } from './packet.ts';
-import { displayDate } from '../ui/display-date.ts';
 
 type AdjustmentTarget = { lineId: string; action: OwnerItemAdjustment['action'] };
 type Quote = Pick<OwnerItemAdjustment, 'estimateRevision' | 'packetDigest' | 'signedCents' | 'deltaCents' | 'line' | 'cleared'> &
@@ -130,7 +129,7 @@ export function OwnerItemChangeLog({ book, revision, canAttach, onReload }: {
         return <li key={requestId}>
           <span>{line.label} · {action === 'mark' ? 'Marked as owner item' : 'Returned to billing'}</span>
           <strong className="money">{signedChange(deltaCents)}</strong>
-          <span><time dateTime={at}>{displayDate(at)}</time> · {actor.kind === 'person' ? 'Owner' : 'Agent'}</span>
+          <span>{at.slice(0, 10)} · {actor.kind === 'person' ? 'Owner' : 'Agent'}</span>
           {cleared.length > 0 && <span>{formatMoney(checkedSum(cleared.map(({ currentCents }) => currentCents)))} cleared on {cleared.length} {cleared.length === 1 ? 'draft' : 'drafts'}</span>}
           {agreement ? <button type="button" className="button" onClick={() => void read(requestId, agreement.document.sha256)}>
             {agreement.document.fileName}
