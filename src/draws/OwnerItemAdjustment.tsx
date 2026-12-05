@@ -4,7 +4,7 @@ import { billDocumentFromReadAnswer, bytesToBase64, newRequestId } from './clien
 import { readChosenFile, showDocument } from './draws-documents.ts';
 import { callDrawsOperation } from './http-transport.ts';
 import { checkedSum, formatMoney, type DrawBook, type OwnerContractAmounts, type OwnerItemAdjustment } from './model.ts';
-import { operativeContractLabel, ownerContractLabel } from './owner-items.ts';
+import { changeLogDay, operativeContractLabel, ownerContractLabel, ownerItemDaysFromAnswer } from './owner-items.ts';
 import { sha256HexBytes } from './packet.ts';
 
 type AdjustmentTarget = { lineId: string; action: OwnerItemAdjustment['action'] };
@@ -80,7 +80,16 @@ export function OwnerItemChangeLog({ book, revision, canAttach, onReload }: {
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState('');
   const [unsure, setUnsure] = useState<Record<string, unknown> | null>(null);
+  const [hostDays, setHostDays] = useState<Readonly<Record<string, string>>>({});
   const items = book.ownerItemAdjustments ?? [];
+  useEffect(() => {
+    if (!items.length) return;
+    let active = true;
+    void callDrawsOperation('draws.get_book', { jobId: book.jobId }).then((answer) => {
+      if (active) setHostDays(ownerItemDaysFromAnswer(answer));
+    });
+    return () => { active = false; };
+  }, [book.jobId, revision, items.length]);
   if (!items.length) return null;
 
   async function attach(input: Record<string, unknown>) {
@@ -129,7 +138,7 @@ export function OwnerItemChangeLog({ book, revision, canAttach, onReload }: {
         return <li key={requestId}>
           <span>{line.label} · {action === 'mark' ? 'Marked as owner item' : 'Returned to billing'}</span>
           <strong className="money">{signedChange(deltaCents)}</strong>
-          <span>{at.slice(0, 10)} · {actor.kind === 'person' ? 'Owner' : 'Agent'}</span>
+          <span>{changeLogDay(requestId, at, hostDays)} · {actor.kind === 'person' ? 'Owner' : 'Agent'}</span>
           {cleared.length > 0 && <span>{formatMoney(checkedSum(cleared.map(({ currentCents }) => currentCents)))} cleared on {cleared.length} {cleared.length === 1 ? 'draft' : 'drafts'}</span>}
           {agreement ? <button type="button" className="button" onClick={() => void read(requestId, agreement.document.sha256)}>
             {agreement.document.fileName}
