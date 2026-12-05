@@ -193,6 +193,18 @@
   white-space: normal;
 }
 
+/* A long scope wraps inside the helper instead of scrolling it sideways. */
+.draw-change-order .helper-rows .draw-order-scope {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.draw-change-order .helper-rows div:has(> .draw-order-scope) > dt {
+  flex: none;
+  white-space: nowrap;
+}
+
 .draw-change-order input,
 .draw-change-order select {
   min-width: 0;

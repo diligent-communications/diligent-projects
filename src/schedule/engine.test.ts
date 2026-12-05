@@ -528,10 +528,23 @@ test('weekday calendar keeps Saturday starts and their real dates in a month beg
   assert.ok(view.weeks.every((week) => week.length === 5 && dayOfWeek(week[0]!.date) === 1 && dayOfWeek(week[4]!.date) === 5));
   const friday = view.weeks[0]![4]!;
   assert.equal(friday.date, '2027-04-30');
-  assert.ok(friday.isToday);
+  // Saturday has no cell, so nothing is marked as today; Friday is not today.
+  assert.equal(friday.isToday, false);
+  assert.ok(view.weeks.flat().every((day) => !day.isToday));
   assert.deepEqual(friday.entries.filter(({ taskId }) => taskId === 'slab').map(({ actualDate, starts }) => [actualDate, starts]),
     [['2027-05-01', true]]);
   assert.equal(taskById(schedule, 'slab').start, '2027-05-01');
+});
+
+test('weekday calendar marks the actual local weekday as today and no cell on a weekend', () => {
+  const schedule = fresh();
+  const today = (date: string) => weekdayCalendarMonth(schedule, '2026-12', date).weeks.flat().filter((day) => day.isToday).map((day) => day.date);
+  assert.deepEqual(today('2026-12-04'), ['2026-12-04']);
+  assert.deepEqual(today('2026-12-07'), ['2026-12-07']);
+  assert.deepEqual(today('2026-12-05'), []);
+  assert.deepEqual(today('2026-12-06'), []);
+  // The day after the last Sunday of a month that fills the extra week.
+  assert.deepEqual(weekdayCalendarMonth(schedule, '2027-02', '2027-03-01').weeks.flat().filter((day) => day.isToday).map((day) => day.date), ['2027-03-01']);
 });
 
 test('weekday calendar shows a Sunday start once on Monday, labelled with its real date', () => {

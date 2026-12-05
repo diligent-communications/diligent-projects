@@ -4,17 +4,18 @@ import { estimateColumns } from '../ui/estimate-sheet.ts';
 import { fitColumns, grownColumns } from './column-widths.ts';
 import { createLayoutVisit, type SheetColumn } from './layout.ts';
 
-test('Estimate fills the available room, then gives Unit, Lines and Helper before scrolling at the floors', () => {
-  for (const [room, item, unit, lines, helper] of [
-    [1681, 881, 80, 48, 96], [1361, 561, 80, 48, 96], [1201, 401, 80, 48, 96],
-    [1058, 280, 58, 48, 96], [1054, 280, 56, 46, 96], [1039, 280, 56, 44, 83], [881, 280, 56, 44, 80],
+test('Estimate fills the available room, then gives Unit, Lines, Helper, Markup and Tax before scrolling at the floors', () => {
+  for (const [room, item, unit, lines, helper, markup, tax] of [
+    [1681, 853, 80, 48, 96, 108, 52], [1361, 533, 80, 48, 96, 108, 52], [1201, 373, 80, 48, 96, 108, 52],
+    [1084, 280, 56, 48, 96, 108, 52], [1080, 280, 56, 44, 96, 108, 52], [1060, 280, 56, 44, 80, 104, 52],
+    [1039, 280, 56, 44, 80, 90, 45], [881, 280, 56, 44, 80, 90, 45],
   ]) {
     const sized = grownColumns(estimateColumns, room!);
     const widths = new Map(sized.map(({ key, width }) => [key, width]));
-    assert.deepEqual(['item', 'unit', 'lines', 'helper'].map((key) => widths.get(key)), [item, unit, lines, helper], `${room} px`);
+    assert.deepEqual(['item', 'unit', 'lines', 'helper', 'markup', 'tax'].map((key) => widths.get(key)), [item, unit, lines, helper, markup, tax], `${room} px`);
     assert.ok(sized.every((column) => column.width >= (column.minWidth ?? 0)));
     for (const key of ['unitCost', 'cost', 'charge']) assert.equal(widths.get(key), 108);
-    assert.equal(sized.reduce((sum, column) => sum + column.width, 0), Math.max(1036, room!));
+    assert.equal(sized.reduce((sum, column) => sum + column.width, 0), Math.max(1039, room!));
   }
 });
 
@@ -38,7 +39,7 @@ test('resizing a sheet recomputes automatic widths without adding them to a save
   assert.equal(visit.changed(), false);
   assert.equal(visit.load()?.columns.find(({ key }) => key === 'unit')?.width, undefined);
   assert.equal(visit.autoWidths(1199, 1440).get('unit'), 80);
-  assert.equal(visit.autoWidths(1199, 1440).get('item'), 399);
+  assert.equal(visit.autoWidths(1199, 1440).get('item'), 371);
 });
 
 test('optional columns give way before money, and automatic visibility does not save a view', () => {

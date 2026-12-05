@@ -245,7 +245,7 @@ export function ChangeOrderPane({ order, lines, canVoid, busy, controls, documen
       <div><dt>Amount</dt><dd><Money cents={order.amountCents} /></dd></div>
       {!draft && <div><dt>Tax</dt><dd>{taxChoiceText(order.taxable)}</dd></div>}
       {!draft && <div><dt>Schedule impact</dt><dd>{scheduleImpactText(order.scheduleImpactDays)}</dd></div>}
-      {!draft && order.scope ? <div><dt>Scope of the change</dt><dd>{order.scope}</dd></div> : null}
+      {!draft && order.scope ? <div><dt>Scope of the change</dt><dd className="draw-order-scope">{order.scope}</dd></div> : null}
       <div><dt>Approved by</dt><dd>{order.approval?.approvedBy ?? '—'}</dd></div>
       <div><dt>Date</dt><dd>{displayDate(order.approval?.approvedOn) || '—'}</dd></div>
       <div><dt>For</dt><dd className="draw-order-for">{lineLabel}</dd></div>
