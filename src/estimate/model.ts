@@ -47,6 +47,12 @@ type LineFields = {
   link: LineLink;
   taxable?: boolean;
   ownerSupplied?: true;
+  /**
+   * Allowance scope on this line, as the earlier app's line allowance flag marked it. It is separate from the item's
+   * allowance flag and budget: a line may carry it on any item that is not customer-furnished, and an item may have
+   * several. Set only by `estimate.import`; it does not change pricing.
+   */
+  allowance?: true;
 };
 
 export type LegacyDraftLine = LineFields & {
@@ -69,7 +75,21 @@ export type DraftLine = LineFields & {
 type TaxableDraftLine = DraftLine & { taxable: boolean };
 
 export type EstimateCategory = { categoryId: string; code: string; name: string };
-export type EstimateItem = { itemId: string; categoryId: string; code: string; name: string; grouped?: boolean; allowance?: boolean; specification?: string | null };
+/**
+ * An allowance item's budget: one of the item's own lines, marked as allowance scope, whose quantity, unit and unit
+ * cost are the budget basis. The numbers live only on that line, so editing the line edits the budget, and removing the
+ * line removes the budget. The budget included in the proposal and contract stays the item's priced total.
+ */
+export type AllowanceBudget = { lineId: string };
+/**
+ * `allowanceBudget` and `customerFurnished` are set only by `estimate.import`, and edits keep them within the rules of
+ * `importedScopeProblem`. A customer-furnished item is scope the customer supplies, outside the contractor charge and
+ * not owner-paid: its lines keep an explicit zero amount, and the proposal lists it under Customer to furnish.
+ */
+export type EstimateItem = {
+  itemId: string; categoryId: string; code: string; name: string; grouped?: boolean; allowance?: boolean; specification?: string | null;
+  allowanceBudget?: AllowanceBudget; customerFurnished?: true;
+};
 
 type DraftFields = {
   jobId: string;
@@ -351,6 +371,8 @@ export function putItem(draft: StructuredEstimate, { itemId, categoryId, code, n
   if (detail !== undefined) next.specification = detail;
   if (grouped !== undefined || current?.grouped !== undefined) next.grouped = grouped ?? current?.grouped;
   if (allowance !== undefined || current?.allowance !== undefined) next.allowance = allowance ?? current?.allowance;
+  if (current?.allowanceBudget) next.allowanceBudget = current.allowanceBudget;
+  if (current?.customerFurnished) next.customerFurnished = true;
   const updated = { ...draft, items: put(draft.items, current, next) };
   return grouped === undefined ? updated : assertEstimateAmounts(updated);
 }
@@ -395,6 +417,7 @@ export function putLine(draft: StructuredEstimate, { lineId, itemId, name, unit,
     taxable: taxable ?? current?.taxable ?? true,
   };
   if (current?.ownerSupplied) next.ownerSupplied = true;
+  if (current?.allowance) next.allowance = true;
   return assertEstimateAmounts({ ...draft, lines: put(draft.lines, current, next) });
 }
 
@@ -426,9 +449,17 @@ export function moveLine(draft: StructuredEstimate, lineId: string, itemId: stri
   return assertEstimateAmounts({ ...draft, lines: move(draft.lines, current, next, before) });
 }
 
+/** Removing an allowance budget's line removes that budget with it: the line holds the budget's numbers. */
 export function removeLine(draft: StructuredEstimate, lineId: string): StructuredEstimate {
   const current = entry(draft.lines, 'lineId', lineId, 'line');
-  return { ...draft, lines: draft.lines.filter((line) => line !== current) };
+  const items = draft.items.some((item) => item.allowanceBudget?.lineId === lineId)
+    ? draft.items.map((item) => {
+        if (item.allowanceBudget?.lineId !== lineId) return item;
+        const { allowanceBudget: _budget, ...rest } = item;
+        return rest;
+      })
+    : draft.items;
+  return { ...draft, items, lines: draft.lines.filter((line) => line !== current) };
 }
 
 export function renameEstimateCategory(draft: StructuredEstimate, categoryId: string, name: string): StructuredEstimate {
@@ -530,6 +561,48 @@ export function projectLine(line: DraftLine, defaultMarkupBps: number, taxRateBp
     }
     throw error;
   }
+}
+
+/** A line whose amount is an explicit zero: a known zero quantity or unit cost, or a manual cost of $0. */
+function explicitZeroLine(line: DraftLine): boolean {
+  if (line.link === 'overridden') return line.manualCostCents === 0;
+  return line.quantityThousandths !== null && line.unitCostCents !== null && (line.quantityThousandths === 0 || line.unitCostCents === 0);
+}
+
+/**
+ * The rules that keep imported allowance budgets and customer-furnished items consistent through every edit, or null
+ * when the estimate keeps them. Every supported write checks this before saving, so a change that would price a
+ * customer-furnished item, make it owner-paid or an allowance, or detach or override an allowance budget's line is
+ * refused, not saved. An estimate without these fields always passes.
+ */
+export function importedScopeProblem(draft: StructuredEstimate): string | null {
+  const marked = draft.items.filter((item) => item.allowanceBudget !== undefined || item.customerFurnished);
+  if (marked.length === 0) return null;
+  const lines = new Map(draft.lines.map((line) => [line.lineId, line]));
+  for (const item of marked) {
+    const name = `Item ${item.itemId}`;
+    if (item.customerFurnished) {
+      if (item.allowance || item.allowanceBudget) return `${name} is customer-furnished, so it cannot be an allowance.`;
+      if (item.grouped) return `${name} is customer-furnished, so it cannot be grouped.`;
+      for (const line of draft.lines) {
+        if (line.itemId !== item.itemId) continue;
+        if (line.ownerSupplied) return `${name} is customer-furnished, so line ${line.lineId} cannot be an owner item.`;
+        if (line.allowance) return `${name} is customer-furnished, so line ${line.lineId} cannot be allowance scope.`;
+        if (!explicitZeroLine(line)) {
+          return `${name} is customer-furnished, so line ${line.lineId} must keep an explicit zero quantity or unit cost (or a $0 manual cost); it cannot be priced or left pending.`;
+        }
+      }
+      continue;
+    }
+    const { lineId } = item.allowanceBudget!;
+    const line = lines.get(lineId);
+    if (item.allowance !== true) return `${name} has an allowance budget, so it must stay an allowance.`;
+    if (!line || line.itemId !== item.itemId) return `Line ${lineId} holds the allowance budget of ${name.toLowerCase()}, so it must stay on that item.`;
+    if (line.allowance !== true) return `Line ${lineId} holds the allowance budget of ${name.toLowerCase()}, so it must stay allowance scope.`;
+    if (line.link !== 'calculated') return `Line ${lineId} holds the allowance budget of ${name.toLowerCase()}, so its cost stays quantity times unit cost; a manual cost cannot replace it.`;
+    if (line.ownerSupplied) return `Line ${lineId} holds the allowance budget of ${name.toLowerCase()}, so it cannot be an owner item.`;
+  }
+  return null;
 }
 
 export function assertEstimateAmounts(draft: StructuredEstimate): StructuredEstimate {

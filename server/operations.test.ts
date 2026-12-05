@@ -106,7 +106,7 @@ test('the catalog lists every operation once, with its CLI command, MCP tool, HT
   assert.equal(new Set(names).size, names.length);
   assert.equal(new Set(tools).size, tools.length);
   assert.deepEqual(estimateOperations.map((operation) => operation.name).sort(), [
-    'document.attach', 'document.read', 'document.remove', 'estimate.move_category', 'estimate.move_item', 'estimate.move_line',
+    'document.attach', 'document.read', 'document.remove', 'estimate.import', 'estimate.move_category', 'estimate.move_item', 'estimate.move_line',
     'estimate.put_category', 'estimate.put_item', 'estimate.put_line', 'estimate.read', 'estimate.reconnect', 'estimate.remove_category',
     'estimate.remove_item', 'estimate.remove_line', 'estimate.rename_category', 'estimate.rename_item', 'estimate.rename_line',
     'estimate.set_default_markup', 'estimate.set_manual_cost', 'estimate.set_owner_item', 'estimate.set_quantity', 'estimate.set_tax_rate', 'estimate.set_taxable',

@@ -736,6 +736,7 @@ const messages: Record<string, string> = {
   unknown_draw: 'That Draw does not exist.',
   unknown_line: 'That line does not exist.',
   owner_item_not_billable: 'Owner items cannot be billed on Draws.',
+  customer_furnished_not_billable: 'Customer-furnished items cannot be billed on Draws.',
   owner_item_unverified: 'The accepted owner-item pricing or issued history cannot be verified.',
   owner_item_issued: 'This item has billing on an issued Draw.',
   owner_item_customer_use: 'Reverse the customer draw on this item before marking it.',

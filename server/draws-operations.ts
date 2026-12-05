@@ -79,6 +79,7 @@ const drawsRefusals: Record<string, number> = {
   unknown_draw: 404,
   unknown_line: 404,
   owner_item_not_billable: 409,
+  customer_furnished_not_billable: 409,
   unknown_bill: 404,
   unknown_contingency_row: 404,
   unknown_change_order: 404,
@@ -847,7 +848,9 @@ function bookFromEstimate(job: Pick<StoredJob, 'snapshot'>, contingencyCents: nu
     throw new DrawsRefusal('estimate_incomplete', 'Enter the customer name and site before accepting the estimate; the Draw packets print them.', { jobId });
   }
   const ownerItems = ownerEstimateItems(draft);
-  const billable = draft.lines.filter((line) => !line.ownerSupplied);
+  // A customer-furnished item is the customer's scope, never billed: its lines are not Draw rows.
+  const furnishedIds = new Set(draft.items.filter((item) => item.customerFurnished).map(({ itemId }) => itemId));
+  const billable = draft.lines.filter((line) => !line.ownerSupplied && !furnishedIds.has(line.itemId));
   if (!billable.length) throw new DrawsRefusal('estimate_incomplete', 'Keep at least one contractor line before accepting the estimate.');
   if (ownerItems.length && pricing === 'cost_plus') {
     throw new DrawsRefusal('owner_item_not_billable', 'Owner items in this estimate require Fixed-Price terms.');
@@ -871,7 +874,7 @@ function bookFromEstimate(job: Pick<StoredJob, 'snapshot'>, contingencyCents: nu
   const groups = groupedEstimateEntries(draft);
   const groupFields = new Map<string, DrawGroup>();
   const prices = new Map<string, number>();
-  const categoryIds = [...new Set(draft.lines.map((line) => line.categoryId))];
+  const categoryIds = [...new Set(draft.lines.filter((line) => !furnishedIds.has(line.itemId)).map((line) => line.categoryId))];
   if (categoryIds.includes(changeOrdersCategoryId) || draft.lines.some((line) => line.lineId === changeOrdersCategoryId)) {
     throw new DrawsRefusal('estimate_reserved_id');
   }
@@ -879,6 +882,9 @@ function bookFromEstimate(job: Pick<StoredJob, 'snapshot'>, contingencyCents: nu
   const ownerIds = new Set(ownerItems.flatMap(({ lineId, children }) => [lineId, ...children.map((child) => child.lineId)]));
   for (const lineId of costPlusIds) {
     if (ownerIds.has(lineId)) throw new DrawsRefusal('owner_item_not_billable', 'Owner items cannot be billed on Draws.', { lineId });
+    if (draft.lines.some((line) => line.lineId === lineId && furnishedIds.has(line.itemId))) {
+      throw new DrawsRefusal('customer_furnished_not_billable', undefined, { lineId });
+    }
     if (!estimateIds.has(lineId)) throw new DrawsRefusal('unknown_line', undefined, { lineId });
   }
   for (const { item, id, children } of groups.values()) {
