@@ -111,7 +111,7 @@ test('grouping changes the billable unit, with one frozen paper and cumulative i
 
   const finish = (drawId: string, expected: number[]) => {
     const { data: view } = ok<{ data: {
-      helperRows: ReturnType<typeof drawHelperRows>; invoiceLines: unknown; totals: { taxableCents: number; grossCents: number };
+      helperRows: ReturnType<typeof drawHelperRows>; invoiceLines: InvoiceFace['lines']; totals: { taxableCents: number; grossCents: number };
     } }>('draws.get_draw', { drawId });
     const [row] = view.helperRows;
     assert.equal(view.helperRows.length, 1);
@@ -125,8 +125,8 @@ test('grouping changes the billable unit, with one frozen paper and cumulative i
     const { face, digest } = ok<{ face: InvoiceFace; digest: string }>('billing.reprint_invoice', { invoiceId: invoice.invoiceId });
     assert.ok(verifyPacket(paper));
     assert.ok(verifyFace(face, digest));
-    assert.deepEqual(face.lines, view.invoiceLines);
-    assert.deepEqual(face.lines, [{ lineId, description: 'Synthetic package', amountCents: expected[3], taxable: true }]);
+    assert.deepEqual(view.invoiceLines, [{ lineId, description: 'Synthetic package', amountCents: expected[3], taxable: true }]);
+    assert.deepEqual(face.lines, [{ ...view.invoiceLines[0]!, description: '0310 - Synthetic package — Synthetic package' }]);
     assert.deepEqual([face.taxCents, face.totalCents], [expected[4], expected[0]]);
     assert.deepEqual(paper.groups.flatMap(({ lines }) => lines.map(({ label, approvedCents }) => [label, approvedCents])), [['Synthetic package', 3582]]);
     return { face, paper };

@@ -25,6 +25,7 @@ import { bindDrawInvoicePacket, catchUpInvoicePapers, catchUpStandalonePapers, s
 import { paperStore } from '../server/paper-store.ts';
 import { makeGolden, sampleBusiness } from '../checks/paper-fixture.ts';
 import { verifyFace } from '../src/billing/engine.ts';
+import type { InvoiceFace } from '../src/billing/model.ts';
 import { createBillingWriter, readInvoicePaper, type InvoiceView } from '../src/billing/http-transport.ts';
 import { drawInvoiceTextMode } from '../src/documents/draw-invoice-paper.ts';
 import { drawPaper } from '../src/documents/draw-paper.ts';
@@ -32,7 +33,10 @@ import { invoiceTextMode } from '../src/documents/invoice-paper.ts';
 import type { DrawPaperFile, PaperFile } from '../src/documents/paper.ts';
 import { backupManifest } from '../server/backup.ts';
 import { framePaper } from '../src/documents/paper-frame.ts';
-import { packetDigest, verifyPacket } from '../src/draws/packet.ts';
+import { createDraft, setLineAmount } from '../src/draws/engine.ts';
+import { syntheticDrawBook } from '../src/draws/fixtures.ts';
+import type { DrawBook } from '../src/draws/model.ts';
+import { buildDraftPacketPreview, packetDigest, reprintPacket, verifyPacket } from '../src/draws/packet.ts';
 
 const run = promisify(execFile);
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -602,6 +606,87 @@ test('paper.draw exports previews and kept Draw PDFs through HTTP, CLI and MCP, 
     assert.ok(backup.entries.some(({ path, sha256 }) => path === `paper/${file.sha256}/file.pdf` && sha256 === file.sha256));
     assert.ok(backup.entries.some(({ path }) => path === `paper/${file.sha256}/file.json`));
   }
+});
+
+test('issued Draw invoices preserve the exact mixed and exempt tax figures while freezing approved descriptions', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'projects-draw-invoice-descriptions-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const store = createJobStore(directory);
+  const actor = { kind: 'agent' } as const;
+  const now = () => '2041-04-07T12:00:00.000Z';
+  const call = (name: string, input: Record<string, unknown>) => runOperation(store, name, input, actor, now);
+  result(call('billing.update_settings', { baseRevision: 1, requestId: 'profile', business: sampleBusiness }));
+  result(call('documents.load_wording', { baseRevision: 1, requestId: 'wording', pack: {
+    schema: 'wording-pack/v1', source: 'Synthetic issue 200 test', sample: false,
+    papers: { 'draw.authorization': { body: authorization.body } },
+  } }));
+  const draws = drawsStoreFor(store);
+  const printed = (page: ReturnType<typeof framePaper>['pages'][number]) => page.filter((command) => command.kind === 'text');
+  function issue(book: DrawBook, drawId: string) {
+    const { jobId } = book;
+    result(call('job.create', { jobId, customerName: 'Synthetic buyer', siteLabel: 'Training Lane' }));
+    draws.create(jobId, { requestId: `seed-${drawId}`, contentHash: 'seed', meta: { actor, operation: 'seed', at: now() } },
+      () => ({ book, data: null }));
+    const { invoice } = result<{ invoice: { invoiceId: string } }>(call('draws.issue_draw',
+      { jobId, drawId, baseRevision: 1, requestId: `issue-${drawId}`, issueDate: '2041-04-07' }));
+    const packet = reprintPacket(draws.read(jobId)!.book, drawId);
+    const { face, digest } = result<{ face: InvoiceFace; digest: string }>(call('billing.reprint_invoice', { invoiceId: invoice.invoiceId }));
+    assert.ok(verifyFace(face, digest));
+    const file = result<DrawPaperFile>(call('paper.invoice', { invoiceId: invoice.invoiceId, preview: true }));
+    assert.equal(hash(Buffer.from(file.bytesBase64, 'base64')), file.sha256);
+    const paper = file.preview!;
+    const [invoicePage, cover, ...supporting] = framePaper(paper, drawInvoiceTextMode(paper)).pages;
+    assert.equal(packet.schema, 'draw-packet/v2');
+    assert.deepEqual(face.lines, packet.invoiceLines);
+    return { packet, face, invoicePage: printed(invoicePage!), cover: printed(cover!), supporting };
+  }
+  const { progress } = workedDrawPaper();
+  Object.assign(progress.lines[0]!, { label: 'Framing labor', itemCode: '0310', itemName: 'Framing' });
+  progress.lines[2]!.taxable = false;
+  progress.lines[4]!.group!.taxableGrossCents = 2596;
+  const draft = buildDraftPacketPreview(progress, 'second', authorization);
+  assert.equal(draft.invoiceLines?.[0]?.description, 'Framing labor');
+  const mixed = issue(progress, 'second');
+  const expectedRows = [
+    ['0310 - Framing — Framing labor', 50, '$0.50', true],
+    ['1112 - Joinery 2 — Entry frame', 1851, '$18.51', true],
+    ['1113 - Joinery 3 — Door fitting', 666, '$6.66', false],
+    ['1115 - Joinery 5 — Joinery 5', 1117, '$11.17', true],
+    ['2101 - Finishing — Finish supplies', 1203, '$12.03', true],
+    ['Add window stops', 1834, '$18.34', true],
+    ['Extra threshold', 1468, '$14.68', true],
+  ] as const;
+  assert.deepEqual(mixed.face.lines.map(({ description, amountCents, taxable }) => [description, amountCents, taxable === true]),
+    expectedRows.map(([description, cents, , taxable]) => [description, cents, taxable]));
+  const { subtotalCents, taxableCents, taxCents, customerChargeCents } = mixed.packet.totals;
+  assert.deepEqual([subtotalCents, taxableCents, taxCents, customerChargeCents, mixed.packet.paper?.cover.currentCents],
+    [8189, 7198, 593, 8782, 8782]);
+  for (const [description, , amount, taxable] of expectedRows) {
+    const line = mixed.invoicePage.find(({ value }) => value === description);
+    const figure = mixed.invoicePage.find(({ value, y }) => value === amount && y === line?.y);
+    assert.ok(figure, description);
+    const marker = mixed.invoicePage.find(({ value, y }) => value === 'T' && y === figure.y);
+    assert.equal(Boolean(marker), taxable, description);
+    if (marker) assert.ok(marker.x > figure.x, description);
+  }
+  const pageText = (page: typeof mixed.invoicePage) => page.map(({ value }) => value).join('\n');
+  assert.match(pageText(mixed.invoicePage), /Subtotal\n\$81\.89\nSales tax 8\.25% on \$71\.98\n\$5\.93\nThis invoice\n\$87\.82\nT = taxable line\. Line amounts are before tax\./);
+  assert.match(pageText(mixed.cover), /This Draw\n\$87\.82[\s\S]*\nFraming labor\n/);
+  const supporting = pageText(mixed.supporting.flatMap(printed));
+  assert.match(supporting, /Schedule of Values[\s\S]*0310 - Framing  Framing labor[\s\S]*Add window stops\nChange Order 1/);
+  assert.match(supporting, /CHANGE ORDER\nChange Order 1[\s\S]*What changed\nAdd window stops/);
+
+  const base = syntheticDrawBook(825);
+  base.jobId = 'job-exempt-200';
+  Object.assign(base.lines[0]!, { taxable: false, itemId: 'uncoded-item', itemName: 'Uncoded item' });
+  const exemptBook = setLineAmount(createDraft(base, 'exempt'), 'exempt', base.lines[0]!.lineId, 30_000);
+  const exempt = issue(exemptBook, 'exempt');
+  assert.deepEqual(exempt.face.lines, [{ lineId: base.lines[0]!.lineId, description: 'Foundation', amountCents: 30_000 }]);
+  assert.deepEqual([exempt.face.subtotalCents, exempt.face.taxCents, exempt.face.totalCents, exempt.packet.paper?.cover.currentCents],
+    [30_000, 0, 30_000, 30_000]);
+  assert.match(pageText(exempt.invoicePage), /Description\nAmount\nFoundation\n\$300\.00\nSubtotal\n\$300\.00\nSales tax\n\$0\.00\nThis invoice\n\$300\.00/);
+  assert.doesNotMatch(pageText(exempt.invoicePage), /\nT\n|T = taxable line/);
+  assert.match(pageText(exempt.cover), /This Draw\n\$300\.00/);
 });
 
 test('draw invoice composite keeps verified PDF across HTTP, CLI, MCP, VOID, $0.00 and mixed-tax groups, and preserves legacy Draw behavior', async (t) => {
