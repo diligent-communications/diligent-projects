@@ -2,8 +2,11 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { authorization, paperCommands, reprintWorked } from '../../checks/draw-paper-fixture.ts';
 import { sampleBusiness } from '../../checks/paper-fixture.ts';
-import type { DrawCommand } from '../draws/commands.ts';
+import { applyDrawCommand, type DrawCommand } from '../draws/commands.ts';
+import { customerDrawSources } from '../draws/customer-draws.ts';
+import { contingencyLedger, lineAvailability } from '../draws/engine.ts';
 import { syntheticDrawBook } from '../draws/fixtures.ts';
+import type { DrawBook } from '../draws/model.ts';
 import { buildDraftPacketPreview } from '../draws/packet.ts';
 import { drawPaper, finalBalanceSplit } from './draw-paper.ts';
 import { framePaper } from './paper-frame.ts';
@@ -147,4 +150,95 @@ test('a job without a pool and every progress Draw keep the single balance and t
     assert.match(printed, line);
     assert.doesNotMatch(printed, /Remaining work|Unused Contingency|of approved contract/);
   }
+});
+
+/*
+ * Customer use (#96) on the current Final paper, kept as approved under #265. The paper
+ * prints the unbilled pool and the unbilled work, frozen at issue; customer use lowers only the working availability.
+ */
+const allButPaintB: [string, number][] = [['ln-walls', 1_800_000], ['ln-grading', 450_000], ['ln-paint-a', 900_000]];
+
+/** The synthetic job accepted and signed, so it is eligible for customer use and can still issue its Final. */
+function signedFinalJob(poolCents: number | null): DrawBook {
+  const actor = { kind: 'person' as const };
+  const { progress } = finalJob(poolCents, allButPaintB);
+  return {
+    ...progress,
+    estimateHistory: [{ kind: 'accepted', estimateRevision: 1, actor, at: '2041-04-01T12:00:00.000Z' }],
+    contract: { signings: [{ signingId: 'synthetic-signing', estimateRevision: 1, packetDigest: null, signedBy: 'Synthetic Customer',
+      signedOn: '2041-04-01', recordedAt: '2041-04-01T12:00:00.000Z', actor, requestId: 'synthetic-signing', document: null, void: null }] },
+  };
+}
+
+function customerUse(book: DrawBook, sourceLineId: string | null, amountCents: number): DrawBook {
+  const confirmedAvailableCents = customerDrawSources(book).find((source) => source.sourceLineId === sourceLineId)!.availableCents;
+  return applyDrawCommand(book, {
+    type: 'record_customer_draw', customerDrawId: `use-${sourceLineId ?? 'pool'}`, sourceLineId, amountCents,
+    description: 'Synthetic customer purchase', date: '2041-04-06', confirmedRevision: 1, confirmedAvailableCents,
+  }, { actor: { kind: 'person' }, requestId: `use-${sourceLineId ?? 'pool'}`, now: '2041-04-06T12:00:00.000Z', chargeId: '',
+    baseRevision: 1, lineTransferOwner: true });
+}
+
+const issueFinal = (book: DrawBook) => reprintWorked(paperCommands(book, [{ type: 'issue_draw', drawId: 'final', issueDate: '2041-04-07' }], authorization), 'final');
+const unallocatedRow = (packet: ReturnType<typeof buildDraftPacketPreview>) => packet.paper!.sections.at(-1)!.rows.at(-1)!;
+
+test('active pool customer use leaves the pooled Final split on the unbilled pool while working availability drops', () => {
+  const signed = signedFinalJob(1_015_000);
+  const used = customerUse(signed, null, 5_000);
+  assert.deepEqual([contingencyLedger(signed).remainingCents, contingencyLedger(used).remainingCents, contingencyLedger(used).customerUsedCents],
+    [1_015_000, 1_010_000, 5_000], 'the working pool drops by the customer use');
+  const preview = buildDraftPacketPreview(used, 'final', authorization);
+  assert.deepEqual(preview, buildDraftPacketPreview(signed, 'final', authorization), 'customer use changes no paper fact');
+  const issued = issueFinal(used);
+  for (const packet of [preview, issued]) {
+    assert.deepEqual(finalBalanceSplit(packet), { remainingWorkCents: 420_000, unusedContingencyCents: 1_015_000 });
+    assert.equal(packet.paper!.cover.balanceCents, 1_435_000);
+    const unallocated = unallocatedRow(packet);
+    assert.deepEqual([unallocated.name, unallocated.values[0], unallocated.values[3]], ['Unallocated Contingency', 1_015_000, 1_015_000]);
+    assert.match(cover(drawPaper(packet, sampleBusiness)), /Previously billed\n\$36,000\.00\nRemaining work\n\$4,200\.00\nUnused Contingency\n\$10,150\.00/);
+  }
+});
+
+test('active line customer use stays in the Final remaining work while the line working balance drops', () => {
+  const signed = signedFinalJob(1_015_000);
+  const paintB = signed.lines.find((line) => line.lineId === 'ln-paint-b')!;
+  const used = customerUse(signed, 'ln-paint-b', 5_000);
+  assert.deepEqual([lineAvailability(signed, paintB).remainingCents, lineAvailability(used, paintB).remainingCents], [420_000, 415_000]);
+  assert.equal(contingencyLedger(used).remainingCents, 1_015_000, 'line use does not touch the pool');
+  assert.throws(() => paperCommands(used, [{ type: 'set_line_amount', drawId: 'final', lineId: 'ln-paint-b', currentCents: 415_001 }]),
+    { code: 'line_customer_draw_limit' }, 'the contractor cannot bill the customer use');
+  const preview = buildDraftPacketPreview(used, 'final', authorization);
+  assert.deepEqual(preview, buildDraftPacketPreview(signed, 'final', authorization));
+  for (const packet of [preview, issueFinal(used)]) {
+    assert.deepEqual(finalBalanceSplit(packet), { remainingWorkCents: 420_000, unusedContingencyCents: 1_015_000 });
+    assert.match(cover(drawPaper(packet, sampleBusiness)), /Remaining work\n\$4,200\.00\nUnused Contingency\n\$10,150\.00/);
+  }
+});
+
+test('a job without a pool keeps the single Final balance, including line customer use', () => {
+  const signed = signedFinalJob(null);
+  const used = customerUse(signed, 'ln-paint-b', 5_000);
+  const paintB = used.lines.find((line) => line.lineId === 'ln-paint-b')!;
+  assert.equal(lineAvailability(used, paintB).remainingCents, 415_000);
+  for (const packet of [buildDraftPacketPreview(used, 'final', authorization), issueFinal(used)]) {
+    assert.equal(finalBalanceSplit(packet), null);
+    assert.equal(Object.hasOwn(packet.paper!, 'pool'), false);
+    const printed = cover(drawPaper(packet, sampleBusiness));
+    assert.match(printed, /Previously billed\n\$36,000\.00\nBalance after this draw\n\$4,200\.00/);
+    assert.match(printed, /billed through (DRAFT )?Final Draw 2  •  \$67,500\.00 total billed/);
+    assert.doesNotMatch(printed, /Remaining work|Unused Contingency|of approved contract/);
+  }
+});
+
+test('a Final is not issued while another open draft reserves pool money, so no reservation reaches its paper', () => {
+  const book = paperCommands(signedFinalJob(1_015_000), [
+    { type: 'create_draft', drawId: 'other' },
+    { type: 'add_contingency_row', drawId: 'other', row: {
+      taxable: true, rowId: 'other-charge', description: 'Synthetic later fixture', amountCents: 25_000, attributedLineId: null, costCode: '06-110',
+    } },
+  ], authorization);
+  assert.deepEqual([contingencyLedger(book).reservedDraftCents, contingencyLedger(book).remainingCents], [25_000, 990_000]);
+  assert.throws(() => issueFinal(book), { code: 'final_other_drafts_open' });
+  const alone = paperCommands(book, [{ type: 'remove_draft', drawId: 'other' }]);
+  assert.deepEqual(finalBalanceSplit(issueFinal(alone)), { remainingWorkCents: 420_000, unusedContingencyCents: contingencyLedger(alone).remainingCents });
 });
