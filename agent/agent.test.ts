@@ -316,6 +316,24 @@ async function syntheticEstimateEdits(call: Call, api: string, jobId: string, la
     return input;
   }
 
+  // A whole working Estimate for another job in one write: revision 1, only the sent rows, and a replay writes nothing.
+  const imported = {
+    jobId: `${jobId}-IMPORT`, customerName: 'Synthetic Customer', siteLabel: '100 Synthetic Street',
+    estimate: {
+      defaultMarkupBps: 1000, taxRateBps: null,
+      categories: [{ categoryId: 'imported', code: '0100', name: 'Imported scope' }],
+      items: [{ itemId: 'imported', categoryId: 'imported', code: '0110', name: 'Imported item', allowance: true,
+        allowanceBudget: { quantityThousandths: 1000, unit: 'EA', unitCostCents: 2500 } }],
+      lines: [{ lineId: 'imported-budget', itemId: 'imported', name: 'Allowance budget', unit: 'EA', quantityThousandths: 1000, unitCostCents: 2500, markupBps: null, taxable: true, allowance: true }],
+    },
+  };
+  const importedJob = ok(await call('estimate.import', imported));
+  assert.deepEqual([importedJob.revision, importedJob.replayed], [1, false]);
+  assert.deepEqual((importedJob.snapshot as JobSnapshot).draft?.items, imported.estimate.items);
+  assert.equal(ok(await call('estimate.import', imported)).replayed, true);
+  assert.equal(ok(await call('job.read', { jobId: imported.jobId })).revision, 1);
+  used.add('estimate.import');
+
   const category = await edit('put_category', { categoryId: 'sample', code: '1200', name: 'Sample scope' });
   assert.equal(ok(await call('estimate.put_category', category)).replayed, true);
   refusedWith(await call('estimate.put_category', { ...category, name: 'Changed request' }), 'request_id_reused');

@@ -46,6 +46,7 @@ Both the CLI and the MCP server go through the local API rather than opening `da
 | `job.list` | read | Jobs list and Job facts: stage (Prospect, Accepted or Signed), with customer and site | `POST /api/operations/job.list` | `projects job.list` | `job_list` |
 | `template.read` | read | Job page: Start estimate uses this template. The response has categories and items with cost codes, and taxable lines under each item. | `POST /api/operations/template.read` | `projects template.read` | `template_read` |
 | `job.create` | write | Jobs: New job in the header line | `POST /api/jobs` (app), `POST /api/operations/job.create` | `projects job.create` | `job_create` |
+| `estimate.import` | write | No screen: agents only. Creates a job with its whole working Estimate as revision 1; the job then opens in Jobs and Estimate like any other. | `POST /api/operations/estimate.import` | `projects estimate.import` | `estimate_import` |
 | `job.read` | read | Job page: saved customer, email and private notes. For older jobs, email and notes read as empty. | `GET /api/jobs/:jobId` (app), `POST /api/operations/job.read` | `projects job.read` | `job_read` |
 | `revision.read` | read | Status footer: Job or Estimate, its full line "Saved revision N" | `POST /api/operations/revision.read` | `projects revision.read` | `revision_read` |
 | `job.update_details` | write | Job page: Name, Email (up to 500 characters), Phone, Site address and Private notes (up to 10,000 characters) | sync `POST /api/jobs/:jobId/draft`, `POST /api/operations/job.update_details` | `projects job.update_details` | `job_update_details` |
@@ -90,6 +91,36 @@ Both the CLI and the MCP server go through the local API rather than opening `da
 Pass `{"jobId":"synthetic-job","revision":4}` to select revision 4 explicitly. If that revision has a frozen packet, the operation returns it with its original digest and facts. A revision without a frozen packet uses its saved Estimate and current Settings, including the template selected in that Estimate. Explicit reads and locked defaults never look up the live Schedule.
 
 `currentAcceptance` says whether the selected revision is the current locked acceptance. `accepted` is the existing packet and acceptance-history indicator. For example, while revision 4 is locked and has a frozen packet, its default read has both flags `true`. After unlocking at revision 4, the default read selects working facts and both flags are `false`. An explicit read of revision 4 still returns its frozen packet with `accepted: true` and `currentAcceptance: false`, including after a later revision is accepted. For an older acceptance that kept only a revision, the default unlocked read at that revision can still have `accepted: true` from its history and `currentAcceptance: false`.
+
+### Importing a working Estimate
+
+`estimate.import` creates a new job and its complete working Estimate together as saved revision 1. It is for an Estimate prepared elsewhere and normalized by the agent, where entering it one edit at a time would leave many partial revisions. It adds no template rows. The job uses the starter template ID, as `job.create` does, but none of its categories, items or lines.
+
+The input is `jobId`, `customerName`, `siteLabel`, optional `customerPhone`, and `estimate`:
+
+- `defaultMarkupBps`: whole basis points. Required.
+- `taxRateBps`: 0 to 10,000 whole basis points, or null for no rate. Required.
+- `categories`: `[{categoryId, code, name}]`, saved in the order sent.
+- `items`: `[{itemId, categoryId, code, name, grouped?, allowance?, specification?, allowanceBudget?, customerFurnished?}]`. `specification` is text or null.
+- `lines`: `[{lineId, itemId, name, unit, quantityThousandths, unitCostCents, markupBps, taxable, note?, allowance?}]`. `quantityThousandths`, `unitCostCents` and `markupBps` are required and may be null: a null quantity or unit cost is not known (Price pending), and a null markup follows the default. 0 is kept as 0.
+- `exclusions`: optional `[{rowId, text, costCents?}]` proposal exclusions. A missing or null amount is unknown.
+
+The whole input is checked before anything is saved. The import is refused with `invalid_input`, naming the row and field, when:
+
+- a field is missing, unknown or the wrong type, or an ID is listed twice;
+- a row refers to a category or item that is not in the import;
+- a number is not a whole number in the stored unit. Convert dollars to cents, percent to basis points and quantities to thousandths exactly; nothing is rounded;
+- text would be saved differently, such as a name with spaces at either end or an empty specification. Send null for no specification.
+
+An amount outside the storable range is refused with `amount_out_of_range`. A job without a customer name and site address is refused with `details_required`, as when an estimate is started. The same import again returns the saved job with `replayed: true` and writes nothing. A different import, or any import, for a job ID that already exists is refused with `job_exists`.
+
+Three fields can be set only by the import. They do not change pricing, and later edits keep them:
+
+- **`allowanceBudget`** `{quantityThousandths, unit, unitCostCents}` on an allowance item (`allowance: true`) records the allowance's budget basis as entered.
+- **`allowance: true`** on one line of that item marks the line that carries the budget. An item with a budget needs exactly one such line, and only an item with a budget can have one.
+- **`customerFurnished: true`** on an item marks scope the customer supplies. Every line on it must have an explicit 0 quantity or 0 unit cost, so it adds nothing to the contractor charge. It cannot also be an allowance, and it is not an owner item.
+
+`job.read` returns them in the snapshot. `estimate.read` returns `allowanceBudget` and `customerFurnished` on its items and `allowance: true` on the budget line's row. A sync from an older app copy that leaves them out keeps the saved values. A sync that adds or changes one is refused.
 
 ### The app's sync write
 

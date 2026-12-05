@@ -47,6 +47,8 @@ type LineFields = {
   link: LineLink;
   taxable?: boolean;
   ownerSupplied?: true;
+  /** The line that carries its allowance item's budget. Set only by `estimate.import`; it does not change pricing. */
+  allowance?: true;
 };
 
 export type LegacyDraftLine = LineFields & {
@@ -69,7 +71,16 @@ export type DraftLine = LineFields & {
 type TaxableDraftLine = DraftLine & { taxable: boolean };
 
 export type EstimateCategory = { categoryId: string; code: string; name: string };
-export type EstimateItem = { itemId: string; categoryId: string; code: string; name: string; grouped?: boolean; allowance?: boolean; specification?: string | null };
+/** An allowance's budget basis as entered: quantity, unit and unit cost. It does not change pricing. */
+export type AllowanceBudget = { quantityThousandths: number; unit: string; unitCostCents: number };
+/**
+ * `allowanceBudget` and `customerFurnished` are set only by `estimate.import`, and edits keep them. A customer-furnished
+ * item is scope the customer supplies; it was imported with every line at an explicit zero amount.
+ */
+export type EstimateItem = {
+  itemId: string; categoryId: string; code: string; name: string; grouped?: boolean; allowance?: boolean; specification?: string | null;
+  allowanceBudget?: AllowanceBudget; customerFurnished?: true;
+};
 
 type DraftFields = {
   jobId: string;
@@ -351,6 +362,8 @@ export function putItem(draft: StructuredEstimate, { itemId, categoryId, code, n
   if (detail !== undefined) next.specification = detail;
   if (grouped !== undefined || current?.grouped !== undefined) next.grouped = grouped ?? current?.grouped;
   if (allowance !== undefined || current?.allowance !== undefined) next.allowance = allowance ?? current?.allowance;
+  if (current?.allowanceBudget) next.allowanceBudget = current.allowanceBudget;
+  if (current?.customerFurnished) next.customerFurnished = true;
   const updated = { ...draft, items: put(draft.items, current, next) };
   return grouped === undefined ? updated : assertEstimateAmounts(updated);
 }
@@ -395,6 +408,7 @@ export function putLine(draft: StructuredEstimate, { lineId, itemId, name, unit,
     taxable: taxable ?? current?.taxable ?? true,
   };
   if (current?.ownerSupplied) next.ownerSupplied = true;
+  if (current?.allowance) next.allowance = true;
   return assertEstimateAmounts({ ...draft, lines: put(draft.lines, current, next) });
 }
 

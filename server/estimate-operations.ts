@@ -48,6 +48,7 @@ import {
   type StructuredEstimate,
 } from '../src/estimate/model.ts';
 import { estimateTemplate, starterTemplate } from '../src/estimate/templates.ts';
+import { buildImportedSnapshot } from './estimate-import.ts';
 import {
   maxProposalDetailLength,
   maxProposalTextLength,
@@ -185,7 +186,7 @@ function wholeNonNegative(value: unknown) {
 const snapshotKeys = ['jobId', 'customerName', 'customerEmail', 'customerPhone', 'siteLabel', 'notes', 'templateId', 'draft', 'documents'];
 const documentKeys = ['id', 'name', 'mediaType', 'byteLength', 'sha256'];
 const draftKeys = ['jobId', 'templateId', 'templateName', 'taxApplied', 'taxRateBps', 'categories', 'items', 'lines', 'proposal', 'defaultMarkupBps'];
-const lineFields = ['lineId', 'categoryId', 'itemId', 'name', 'unit', 'note', 'unitCostCents', 'markupBps', 'manualCostCents', 'link', 'taxable', 'ownerSupplied'];
+const lineFields = ['lineId', 'categoryId', 'itemId', 'name', 'unit', 'note', 'unitCostCents', 'markupBps', 'manualCostCents', 'link', 'taxable', 'ownerSupplied', 'allowance'];
 
 function unknownKey(value: Record<string, unknown>, allowed: string[]) {
   return Object.keys(value).find((key) => !allowed.includes(key)) ?? null;
@@ -216,7 +217,9 @@ function estimateListsProblem(draft: Record<string, unknown>, lines: unknown[]):
     ['item', draft.items, 500],
   ] as const) {
     const key = kind === 'category' ? 'categoryId' : 'itemId';
-    const allowed = kind === 'category' ? ['categoryId', 'code', 'name'] : ['itemId', 'categoryId', 'code', 'name', 'grouped', 'allowance', 'specification'];
+    const allowed = kind === 'category'
+      ? ['categoryId', 'code', 'name']
+      : ['itemId', 'categoryId', 'code', 'name', 'grouped', 'allowance', 'specification', 'allowanceBudget', 'customerFurnished'];
     for (const [index, entry] of entries.entries()) {
       const id: unknown = isRecord(entry) ? entry[key] : undefined;
       if (!isRecord(entry) || !validId(id)) return `${kind} at entry ${index + 1} needs a valid ${key}`;
@@ -235,6 +238,15 @@ function estimateListsProblem(draft: Record<string, unknown>, lines: unknown[]):
         if (Object.hasOwn(entry, 'specification') && entry.specification !== null) {
           const problem = proposalDetailProblem(entry.specification);
           if (problem) return `item ${id} specification: ${problem}`;
+        }
+        if (Object.hasOwn(entry, 'customerFurnished') && entry.customerFurnished !== true) return `item ${id} customerFurnished must be true or absent`;
+        if (Object.hasOwn(entry, 'allowanceBudget')) {
+          const budget = entry.allowanceBudget;
+          if (!isRecord(budget) || unknownKey(budget, ['quantityThousandths', 'unit', 'unitCostCents'])
+            || !wholeNonNegative(budget.quantityThousandths) || !wholeNonNegative(budget.unitCostCents)
+            || typeof budget.unit !== 'string' || budget.unit.length > 40) {
+            return `item ${id} allowanceBudget must have a whole quantityThousandths, a unit of at most 40 characters and whole unitCostCents`;
+          }
         }
         if (itemCategories.has(id)) return `item ${id} is listed twice`;
         if (typeof entry.categoryId !== 'string' || !categoryIds.has(entry.categoryId)) return `item ${id} needs a saved category`;
@@ -319,6 +331,7 @@ export function snapshotProblem(jobId: string, value: unknown): string | null {
     if (extraLineKey) return `line ${line.lineId} ${extraLineKey} is not a line field`;
     if (Object.hasOwn(line, 'taxable') && typeof line.taxable !== 'boolean') return `line ${line.lineId} taxable must be true or false`;
     if (Object.hasOwn(line, 'ownerSupplied') && line.ownerSupplied !== true) return `line ${line.lineId} ownerSupplied must be true or absent`;
+    if (Object.hasOwn(line, 'allowance') && line.allowance !== true) return `line ${line.lineId} allowance must be true or absent`;
     for (const key of ['categoryId', 'name', 'unit', 'note'] as const) {
       if (typeof line[key] !== 'string') return `line ${line.lineId} ${key} must be a string`;
     }
@@ -338,6 +351,38 @@ export function snapshotProblem(jobId: string, value: unknown): string | null {
     if (line.link === 'overridden' && line.manualCostCents === null) return `line ${line.lineId} is overridden without a manual cost`;
   }
   return estimateListsProblem(draft, draft.lines);
+}
+
+const importedItemFields = ['allowanceBudget', 'customerFurnished'] as const;
+
+/**
+ * Item allowance budgets, budget lines and customer-furnished items are set only by `estimate.import`. A sync from a
+ * copy that leaves them out, as an older app does when it rebuilds an edited row, keeps the saved values; a sync that
+ * adds or changes one is refused.
+ */
+function keepImportedFields(previous: EstimateDraft, draft: StructuredEstimate): StructuredEstimate {
+  const priorItems = new Map((previous.items ?? []).map((item) => [item.itemId, item]));
+  const priorLines = new Map(previous.lines.map((line) => [line.lineId, line]));
+  const items = draft.items.map((item) => {
+    const prior = priorItems.get(item.itemId);
+    let kept = item;
+    for (const field of importedItemFields) {
+      const saved = prior?.[field];
+      if (!Object.hasOwn(item, field)) {
+        if (saved !== undefined) kept = { ...kept, [field]: structuredClone(saved) };
+      } else if (canonicalJson(item[field]) !== canonicalJson(saved)) {
+        badSnapshot(`item ${item.itemId} ${field} is set only by estimate.import`);
+      }
+    }
+    return kept;
+  });
+  const lines = draft.lines.map((line) => {
+    const saved = priorLines.get(line.lineId)?.allowance;
+    if (!Object.hasOwn(line, 'allowance')) return saved ? { ...line, allowance: true as const } : line;
+    if (saved !== line.allowance) badSnapshot(`line ${line.lineId} allowance is set only by estimate.import`);
+    return line;
+  });
+  return { ...draft, items, lines };
 }
 
 /** Every saved snapshot fits the app's sync request. */
@@ -457,6 +502,7 @@ export function checkSnapshotTransition(
       return line;
     }) } };
   }
+  if (next.draft && previousDraft) next = { ...next, draft: keepImportedFields(previousDraft, next.draft) };
   const savedFurnished = previousDraft?.proposal?.customerFurnished;
   if (next.draft?.proposal && savedFurnished && !Object.hasOwn(next.draft.proposal, 'customerFurnished')) {
     // Older clients save the proposal without Customer to furnish. Keep the saved rows; an explicit empty list clears them.
@@ -796,6 +842,7 @@ function estimateView(template: EstimateTemplate, snapshot: JobSnapshot, revisio
   const rows = estimateRows(template, draft);
   const { amounts, ...total } = estimatePendingTotal(rows, draft);
   const emptyAllowances = new Set(emptyAllowanceItems(draft).map(({ itemId }) => itemId));
+  const allowanceLines = new Set(draft.lines.flatMap((line) => line.allowance ? [line.lineId] : []));
   const categories = new Map(draft.categories.map((category) => [category.categoryId, {
     ...category, itemIds: [] as string[],
   }]));
@@ -853,6 +900,7 @@ function estimateView(template: EstimateTemplate, snapshot: JobSnapshot, revisio
           kind: row.kind, lineId: row.lineId, categoryId: row.categoryId, name: row.name, unit: row.unit, note: row.note,
           unitCostCents: row.unitCostCents, markupBps: row.markupBps, markupSource: row.markupSource, taxable: row.taxable, projection: row.projection,
           ...(row.ownerSupplied ? { ownerSupplied: true } : {}),
+          ...(allowanceLines.has(row.lineId) ? { allowance: true } : {}),
           quantityThousandths: row.projection.quantityThousandths,
           helper: row.projection.link === 'overridden' ? 'disconnected' : 'connected',
           calculation: calculationText(row),
@@ -1190,6 +1238,72 @@ export const estimateOperations: readonly OperationDefinition[] = [
         draft: null,
         documents: [],
       };
+      let created: ReturnType<JobStore['createJob']>;
+      try {
+        created = context.store.createJob(jobId, snapshot, { actor: context.actor, at: context.now() });
+      } catch (error) {
+        throw jobSaveRefusal(error, jobId);
+      }
+      if (!created.created) {
+        const first = context.store.readRevision(jobId, 1);
+        if (!first || canonicalJson(first.snapshot) !== canonicalJson(snapshot)) {
+          throw new OperationFailure('job_exists', `Job ${jobId} already exists at saved revision ${created.revision}. Nothing was changed.`, { serverRevision: created.revision });
+        }
+      }
+      const job = readJobOrThrow(context.store, jobId);
+      return {
+        status: 'accepted',
+        replayed: !created.created,
+        jobId,
+        revision: 1,
+        latestRevision: job.revision,
+        createdBy: job.createdBy ?? null,
+        snapshot: context.store.readRevision(jobId, 1)?.snapshot ?? created.snapshot,
+      };
+    },
+  },
+  {
+    name: 'estimate.import',
+    tool: 'estimate_import',
+    title: 'Create a job with its complete working Estimate',
+    description: 'Create a new job and its whole working Estimate together as saved revision 1, with no template rows. The estimate uses the stored units: whole cents, basis points and thousandths; send null for a value that is not known. Every field is checked before anything is saved, and a value that cannot be stored exactly as sent is refused. Needs the customer name and site address. Sending the same import again returns the same job; a different import for an existing job ID is refused with job_exists.',
+    access: 'write',
+    revisioned: false,
+    idempotent: true,
+    destructive: false,
+    subject: 'job',
+    app: 'No screen: agents only. The job then opens in Jobs and Estimate like any other.',
+    appRoutes: [],
+    input: {
+      properties: {
+        jobId: jobIdField,
+        customerName: { type: 'string', maxLength: maxDetailLength, description: 'Customer name.' },
+        customerPhone: { type: 'string', maxLength: maxDetailLength, description: 'Customer phone. Defaults to empty.' },
+        siteLabel: { type: 'string', maxLength: maxDetailLength, description: 'Site address.' },
+        estimate: {
+          type: 'object',
+          description: 'The working Estimate: defaultMarkupBps, taxRateBps (or null), categories [{categoryId, code, name}], items [{itemId, categoryId, code, name, grouped?, allowance?, specification?, allowanceBudget? {quantityThousandths, unit, unitCostCents}, customerFurnished?: true}], lines [{lineId, itemId, name, unit, quantityThousandths, unitCostCents, markupBps, taxable, note?, allowance?: true}] and optional exclusions [{rowId, text, costCents?}]. Lists keep the order sent. See docs/AGENT_OPERATIONS.md.',
+        },
+      },
+      required: ['jobId', 'customerName', 'siteLabel', 'estimate'],
+    },
+    run(context, input) {
+      const jobId = input.jobId as string;
+      const details = {
+        customerName: input.customerName as string,
+        customerPhone: (input.customerPhone as string | undefined) ?? '',
+        siteLabel: input.siteLabel as string,
+      };
+      let built: JobSnapshot;
+      try {
+        built = buildImportedSnapshot(jobId, details, input.estimate, findTemplate('rough-bid-starter'));
+      } catch (error) {
+        return estimateError(error);
+      }
+      const problem = snapshotProblem(jobId, built);
+      if (problem) badSnapshot(problem);
+      // A new job whose estimate is newly started: the same checks as any saved job, with the customer details required.
+      const snapshot = checkSnapshotTransition(context.store, jobId, null, built);
       let created: ReturnType<JobStore['createJob']>;
       try {
         created = context.store.createJob(jobId, snapshot, { actor: context.actor, at: context.now() });
