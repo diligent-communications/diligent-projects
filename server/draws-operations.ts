@@ -111,6 +111,7 @@ const drawsRefusals: Record<string, number> = {
   change_order_row_fixed: 409,
   estimate_not_accepted: 409,
   estimate_incomplete: 409,
+  estimate_markup_draft_only: 409,
   estimate_already_unlocked: 409,
   estimate_revision_changed: 409,
   estimate_line_billed: 409,
@@ -841,6 +842,13 @@ function bookFromEstimate(job: Pick<StoredJob, 'snapshot'>, contingencyCents: nu
   const draft = snapshot.draft && readEstimateDraft(snapshot.draft);
   if (!draft || draft.lines.length === 0) {
     throw new DrawsRefusal('estimate_incomplete', `Job ${jobId} has no estimate to accept yet. Start the estimate first.`, { jobId });
+  }
+  // A markup finer than a whole basis point is kept on the working estimate only. The Draw book, its Cost-Plus terms
+  // and everything that reuses accepted lines keep whole basis points, so acceptance refuses it rather than rounding it.
+  const exactRateLines = draft.lines.filter((line) => line.markupMicroPercent !== undefined).map(({ lineId }) => lineId);
+  if (exactRateLines.length > 0) {
+    const named = exactRateLines.length === 1 ? `Line ${exactRateLines[0]} has a markup` : `Lines ${exactRateLines.join(', ')} have markups`;
+    throw new DrawsRefusal('estimate_markup_draft_only', `${named} with more than two decimal places, which only a working estimate keeps. Use at most two decimal places before accepting. Nothing was saved.`, { lineIds: exactRateLines });
   }
   const customerLabel = snapshot.customerName.trim();
   const jobLabel = snapshot.siteLabel.trim();

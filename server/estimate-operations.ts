@@ -18,11 +18,13 @@ import {
   setEstimateOwnerItem,
   formatCents,
   hasEstimateItems,
+  checkMarkupMicroPercent,
   importedScopeProblem,
   isEstimateTaxRate,
   isOversizedLegacyQuantity,
   maxEstimateLineNameLength,
   maxEstimateMarkupBps,
+  maxEstimateMarkupMicroPercent,
   maxTaxableLineIds,
   moveCategory,
   moveItem,
@@ -188,7 +190,7 @@ function wholeNonNegative(value: unknown) {
 const snapshotKeys = ['jobId', 'customerName', 'customerEmail', 'customerPhone', 'siteLabel', 'notes', 'templateId', 'draft', 'documents'];
 const documentKeys = ['id', 'name', 'mediaType', 'byteLength', 'sha256'];
 const draftKeys = ['jobId', 'templateId', 'templateName', 'taxApplied', 'taxRateBps', 'categories', 'items', 'lines', 'proposal', 'defaultMarkupBps'];
-const lineFields = ['lineId', 'categoryId', 'itemId', 'name', 'unit', 'note', 'unitCostCents', 'markupBps', 'manualCostCents', 'link', 'taxable', 'ownerSupplied', 'allowance'];
+const lineFields = ['lineId', 'categoryId', 'itemId', 'name', 'unit', 'note', 'unitCostCents', 'markupBps', 'markupMicroPercent', 'manualCostCents', 'link', 'taxable', 'ownerSupplied', 'allowance'];
 
 function unknownKey(value: Record<string, unknown>, allowed: string[]) {
   return Object.keys(value).find((key) => !allowed.includes(key)) ?? null;
@@ -341,6 +343,15 @@ export function snapshotProblem(jobId: string, value: unknown): string | null {
     }
     if (!(newer && line.unitCostCents === null) && !wholeNonNegative(line.unitCostCents)) return `line ${line.lineId} unitCostCents must be whole cents`;
     if (!(newer && line.markupBps === null) && !wholeNonNegative(line.markupBps)) return `line ${line.lineId} markupBps must be whole basis points`;
+    if (Object.hasOwn(line, 'markupMicroPercent')) {
+      if (!newer || line.markupBps !== null) return `line ${line.lineId} markupMicroPercent must be its only markup, with markupBps null`;
+      try {
+        checkMarkupMicroPercent(line.markupMicroPercent);
+      } catch (error) {
+        if (error instanceof EstimateInputError) return `line ${line.lineId} ${error.code.replace(/^invalid_input:/, '')}`;
+        throw error;
+      }
+    }
     if (newer && (String(line.name).trim() === '' || String(line.name).length > maxEstimateLineNameLength)) {
       return `line ${line.lineId} name must be 1 to ${maxEstimateLineNameLength} characters`;
     }
@@ -921,7 +932,9 @@ function estimateView(template: EstimateTemplate, snapshot: JobSnapshot, revisio
       ? row
       : {
           kind: row.kind, lineId: row.lineId, categoryId: row.categoryId, name: row.name, unit: row.unit, note: row.note,
-          unitCostCents: row.unitCostCents, markupBps: row.markupBps, markupSource: row.markupSource, taxable: row.taxable, projection: row.projection,
+          unitCostCents: row.unitCostCents, markupBps: row.markupBps,
+          ...(row.markupMicroPercent === undefined ? {} : { markupMicroPercent: row.markupMicroPercent }),
+          markupSource: row.markupSource, taxable: row.taxable, projection: row.projection,
           ...(row.ownerSupplied ? { ownerSupplied: true } : {}),
           ...(allowanceLines.has(row.lineId) ? { allowance: true } : {}),
           quantityThousandths: row.projection.quantityThousandths,
@@ -1066,6 +1079,10 @@ const estimateEdits: OperationDefinition[] = [
       unit: { type: 'string', maxLength: 40, description: 'Unit of measure.' },
       unitCostCents: { type: 'integer', minimum: 0, nullable: true, description: 'Unit cost in whole cents. Null leaves the price pending.' },
       markupBps: { type: 'integer', minimum: 0, nullable: true, description: 'Line markup in basis points. Null follows the estimate default.' },
+      markupMicroPercent: {
+        type: 'integer', minimum: 1, maximum: maxEstimateMarkupMicroPercent,
+        description: 'An exact line markup finer than a basis point, in millionths of a percent (12.345678% is 12345678); send it instead of markupBps. A whole number of basis points is sent as markupBps. Kept on the working estimate only: acceptance refuses it.',
+      },
       note: { type: 'string', maxLength: 1000, description: 'Note on this line.' },
       taxable: taxableField,
     },
@@ -1305,7 +1322,7 @@ export const estimateOperations: readonly OperationDefinition[] = [
         siteLabel: { type: 'string', maxLength: maxDetailLength, description: 'Site address.' },
         estimate: {
           type: 'object',
-          description: 'The working Estimate: defaultMarkupBps, taxRateBps (or null), categories [{categoryId, code, name}], items [{itemId, categoryId, code, name, grouped?, allowance?, specification?, allowanceBudget? {lineId, quantityThousandths, unit, unitCostCents} naming the allowance line that holds it, customerFurnished?: true}], lines [{lineId, itemId, name, unit, quantityThousandths, unitCostCents, markupBps, taxable, note?, allowance?: true}] and optional exclusions [{rowId, text, costCents?}]. Lists keep the order sent. See docs/AGENT_OPERATIONS.md.',
+          description: 'The working Estimate: defaultMarkupBps, taxRateBps (or null), categories [{categoryId, code, name}], items [{itemId, categoryId, code, name, grouped?, allowance?, specification?, allowanceBudget? {lineId, quantityThousandths, unit, unitCostCents} naming the allowance line that holds it, customerFurnished?: true}], lines [{lineId, itemId, name, unit, quantityThousandths, unitCostCents, markupBps, markupMicroPercent?, taxable, note?, allowance?: true}] and optional exclusions [{rowId, text, costCents?}]. Lists keep the order sent. See docs/AGENT_OPERATIONS.md.',
         },
       },
       required: ['jobId', 'customerName', 'siteLabel', 'estimate'],

@@ -1,5 +1,5 @@
 import {
-  EstimateInputError, maxEstimateMarkupBps, moveCategory, moveItem, moveLine, parseManualCostCents, putCategory, putItem,
+  EstimateInputError, maxEstimateMarkupBps, maxEstimateMarkupMicroPercent, microPercentPerBasisPoint, moveCategory, moveItem, moveLine, parseManualCostCents, putCategory, putItem,
   putLine, readEstimateDraft, reconnect, removeCategory, removeItem, removeLine, renameEstimateCategory, renameEstimateItem,
   renameEstimateLine, setDefaultMarkup, setEstimateTaxRate, setEstimateTaxable, setManualCost, setQuantityThousandths, type EstimateDraft,
 } from './model.ts';
@@ -14,6 +14,22 @@ export function parseEstimatePercent(raw: string): number | null {
     throw new EstimateInputError('That markup is outside the range this estimate can store.');
   }
   return basisPoints;
+}
+
+/**
+ * A line's own markup as typed: blank follows the default, up to two decimal places is whole basis points, and up to
+ * six decimal places is an exact line rate in millionths of a percent.
+ */
+export function parseEstimateLineMarkup(raw: string): { markupBps: number | null } | { markupMicroPercent: number } {
+  const text = raw.trim();
+  if (text === '') return { markupBps: null };
+  if (!/^\d+(?:\.\d{1,6})?%?$/.test(text)) throw new EstimateInputError('Enter a percent with up to six decimal places.');
+  const [whole, fraction = ''] = text.replace(/%$/, '').split('.');
+  const micro = Number(whole) * 1_000_000 + Number(fraction.padEnd(6, '0'));
+  if (!Number.isSafeInteger(micro) || micro > maxEstimateMarkupMicroPercent) {
+    throw new EstimateInputError('That markup is outside the range this estimate can store.');
+  }
+  return micro % microPercentPerBasisPoint === 0 ? { markupBps: micro / microPercentPerBasisPoint } : { markupMicroPercent: micro };
 }
 
 export function parseEstimateUnitCost(text: string): number | null {

@@ -122,6 +122,8 @@ function lockedFields(draft: StructuredEstimate) {
     draft.items.map(({ itemId, categoryId, code, grouped, allowance, specification }) => [itemId, categoryId, code, grouped ?? false, allowance ?? false, specification ?? null]),
     draft.lines.map((line) => [
       line.lineId, line.categoryId, line.itemId, line.unit, line.quantityThousandths, line.unitCostCents, line.markupBps, line.manualCostCents, line.link, line.taxable, line.ownerSupplied === true,
+      // Listed only when present, so the locked fields of every whole-rate estimate are unchanged.
+      ...(line.markupMicroPercent === undefined ? [] : [line.markupMicroPercent]),
     ]),
   ];
 }

@@ -776,6 +776,7 @@ const messages: Record<string, string> = {
   invalid_id: 'An ID has characters IDs do not allow.',
   book_exists: 'This job already has a Draw book.',
   estimate_not_accepted: 'This job is still a Prospect. Accept its estimate before creating Draws.',
+  estimate_markup_draft_only: 'A line markup with more than two decimal places is kept on the working estimate only. Set it to at most two decimal places before accepting. Nothing was saved.',
   estimate_incomplete: 'The estimate is not ready to accept. Every line needs an amount, and the job needs a customer and site.',
   estimate_reserved_id: 'Change orders has a reserved ID. Change the estimate line or category ID before accepting.',
   estimate_revision_changed: 'The saved estimate changed. Reload it before accepting.',

@@ -102,14 +102,14 @@ The input is `jobId`, `customerName`, `siteLabel`, optional `customerPhone`, and
 - `taxRateBps`: 0 to 10,000 whole basis points, or null for no rate. Required.
 - `categories`: `[{categoryId, code, name}]`, saved in the order sent.
 - `items`: `[{itemId, categoryId, code, name, grouped?, allowance?, specification?, allowanceBudget?, customerFurnished?}]`. `specification` is text or null.
-- `lines`: `[{lineId, itemId, name, unit, quantityThousandths, unitCostCents, markupBps, taxable, note?, allowance?}]`. `quantityThousandths`, `unitCostCents` and `markupBps` are required and may be null: a null quantity or unit cost is not known (Price pending), and a null markup follows the default. 0 is kept as 0.
+- `lines`: `[{lineId, itemId, name, unit, quantityThousandths, unitCostCents, markupBps, markupMicroPercent?, taxable, note?, allowance?}]`. `quantityThousandths`, `unitCostCents` and `markupBps` are required and may be null: a null quantity or unit cost is not known (Price pending), and a null markup follows the default. 0 is kept as 0. A line markup finer than a whole basis point is sent as `markupMicroPercent` with `markupBps: null`; see [Exact line markup](#exact-line-markup).
 - `exclusions`: optional `[{rowId, text, costCents?}]` proposal exclusions. A missing or null amount is unknown.
 
 The whole input is checked before anything is saved. The import is refused with `invalid_input`, naming the row and field, when:
 
 - a field is missing, unknown or the wrong type, or an ID is listed twice;
 - a row refers to a category or item that is not in the import;
-- a number is not a whole number in the stored unit. Convert dollars to cents, percent to basis points and quantities to thousandths exactly; nothing is rounded;
+- a number is not a whole number in the stored unit. Convert dollars to cents, percent to basis points (or, for a line markup with more decimal places, millionths of a percent) and quantities to thousandths exactly; nothing is rounded;
 - text would be saved differently, such as a name with spaces at either end or an empty specification. Send null for no specification.
 
 An amount outside the storable range is refused with `amount_out_of_range`. A job without a customer name and site address is refused with `details_required`, as when an estimate is started. The same import again returns the saved job with `replayed: true` and writes nothing. A different import, or any import, for a job ID that already exists is refused with `job_exists`.
@@ -253,7 +253,17 @@ Actions appear only while that tab shows the job's Job, Estimate or Preview scre
 
 ## Parity checklist: Draws
 
-Draws open when the estimate is first accepted. Until then a job is a **Prospect**, with no Draws link, and Draws operations return `estimate_not_accepted` (409). **Accept estimate** has a Pricing step for Fixed-Price or Cost-Plus, a Cost-Plus lines checklist for a Fixed-Price job, a Contingency step and a confirmation. Acceptance saves the estimate revision, actor and time on the Draw book and locks pricing and line identity on the server. Line renames remain available and are recorded in job revisions. A missing line amount, an explicitly marked allowance item with no lines, or a missing customer name or site returns `estimate_incomplete` (409). The estimate line and category ID `change-orders` is reserved.
+### Exact line markup
+
+A line's own markup can have up to six decimal places of a percent. It is kept as `markupMicroPercent`, the percent × 1,000,000 (12.345678% is `12345678`), and it is then the line's only rate: the line's `markupBps` is null beside it. A rate that is a whole number of basis points is always sent and kept as `markupBps`; sending it as `markupMicroPercent` is refused with `invalid_input`, as is sending both, a fraction, a negative value or more than 10,000%. The estimate's default markup and tax rate stay in whole basis points.
+
+- **Pricing.** The line's charge is cost × (1 + markup), rounded half up to the cent once, then tax is rounded per line, as for every line. Grouped items round once at the group, as before. Whole-basis-point and default lines give the same amounts as before.
+- **Writes.** `estimate.import` and `estimate.put_line` take `markupMicroPercent`. Every other edit, and a `put_line` that names neither rate, keeps it. `put_line` with `markupBps` (a whole rate, 0 or null for the default) replaces it. The app's line Markup field accepts up to six decimal places and stores whole hundredths of a percent as `markupBps`; the default markup field accepts two. The app's whole-snapshot sync accepts the field only as the line's single rate.
+- **Reads.** `job.read` returns the stored line. `estimate.read` rows add `markupMicroPercent` for such a line, with `markupBps: null` and `markupSource: "line"`; their `calculation` text and the app show every decimal place. Other rows are unchanged.
+- **Working estimate only.** `estimate.accept`, including Cost-Plus terms and re-acceptance after unlocking, refuses an estimate with such a line with `estimate_markup_draft_only` (409) and `details.lineIds`, and saves nothing. The Draw book, its Cost-Plus terms, change orders and owner-item returns read only accepted lines, so none of them receives such a rate. `preview.read` and `estimate.read` show the calculated amounts.
+- **Older builds.** An earlier build does not know the field. Its saves and agent edits refuse a job that has it, and its app would show those lines at the default markup, so a store holding such a line is opened only by a build that supports it. An earlier build's own store is unaffected.
+
+Draws open when the estimate is first accepted. Until then a job is a **Prospect**, with no Draws link, and Draws operations return `estimate_not_accepted` (409). **Accept estimate** has a Pricing step for Fixed-Price or Cost-Plus, a Cost-Plus lines checklist for a Fixed-Price job, a Contingency step and a confirmation. Acceptance saves the estimate revision, actor and time on the Draw book and locks pricing and line identity on the server. Line renames remain available and are recorded in job revisions. A missing line amount, an explicitly marked allowance item with no lines, or a missing customer name or site returns `estimate_incomplete` (409). A line markup with more than two decimal places returns `estimate_markup_draft_only` (409). The estimate line and category ID `change-orders` is reserved.
 
 **Unlock estimate** in Settings takes the Draw book's saved revision and a required reason. It records the actor, time and reason. Edits to the unlocked estimate leave all Draw amounts and issued documents intact. Accepting again matches lines by ID, keeps Draw-only rows, Draws, vendor bills and the existing Contingency pool, and refuses any approved amount change on a line that already has billing. Each previously accepted estimate revision stays readable. `estimate.accept` can take an optional `estimateRevision` so a changed estimate can be refused before acceptance. Its input allows additional fields, while the catalog continues to validate the known fields.
 

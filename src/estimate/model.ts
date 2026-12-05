@@ -71,6 +71,12 @@ export type DraftLine = LineFields & {
   quantityThousandths: StoredQuantity;
   unitCostCents: number | null;
   markupBps: number | null;
+  /**
+   * A line markup finer than a whole basis point: the percent × 1,000,000, so up to six decimal places of a percent.
+   * When present it is the line's one rate: `markupBps` is null beside it, and a rate that is a whole number of basis
+   * points is kept in `markupBps` instead. It is supported on the working Estimate only; acceptance refuses it.
+   */
+  markupMicroPercent?: number;
 };
 type TaxableDraftLine = DraftLine & { taxable: boolean };
 
@@ -153,7 +159,10 @@ export type LineTableRow = {
   unit: string;
   note: string;
   unitCostCents: number | null;
-  markupBps: number;
+  /** The rate in whole basis points, or null when the line's own rate is finer (see `markupMicroPercent`). */
+  markupBps: number | null;
+  /** Present only for a line rate finer than a whole basis point, in millionths of a percent. */
+  markupMicroPercent?: number;
   markupSource: 'default' | 'line';
   taxable: boolean;
   projection: ProjectedLine;
@@ -263,6 +272,9 @@ export function deriveDraft(template: EstimateTemplate, jobId: string): Structur
 export const maxEstimateLineNameLength = 500;
 export const maxUnlockReasonLength = 500;
 export const maxEstimateMarkupBps = 1_000_000;
+/** One basis point in millionths of a percent, the unit of `markupMicroPercent`. */
+export const microPercentPerBasisPoint = 10_000;
+export const maxEstimateMarkupMicroPercent = maxEstimateMarkupBps * microPercentPerBasisPoint;
 export const maxEstimateTaxRateBps = 10_000;
 export const maxTaxableLineIds = 500;
 
@@ -393,9 +405,22 @@ export function removeItem(draft: StructuredEstimate, itemId: string): Structure
   return { ...draft, items: draft.items.filter((item) => item !== current), lines: draft.lines.filter((line) => line.itemId !== itemId) };
 }
 
-export function putLine(draft: StructuredEstimate, { lineId, itemId, name, unit, unitCostCents, markupBps, quantityThousandths, note, taxable }: {
+/**
+ * A line markup finer than a whole basis point must be a whole number of millionths of a percent within the markup
+ * range. A rate that is a whole number of basis points belongs in `markupBps`, so each rate has one stored form.
+ */
+export function checkMarkupMicroPercent(value: unknown, field = 'markupMicroPercent'): asserts value is number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0 || value > maxEstimateMarkupMicroPercent) {
+    throw new EstimateInputError(`invalid_input:${field} must be a whole number of millionths of a percent from 1 to ${maxEstimateMarkupMicroPercent}`);
+  }
+  if (value % microPercentPerBasisPoint === 0) {
+    throw new EstimateInputError(`invalid_input:${field} ${value} is a whole number of basis points; send it as markupBps ${value / microPercentPerBasisPoint}`);
+  }
+}
+
+export function putLine(draft: StructuredEstimate, { lineId, itemId, name, unit, unitCostCents, markupBps, markupMicroPercent, quantityThousandths, note, taxable }: {
   lineId: string; itemId?: string; name?: string; unit?: string; unitCostCents?: number | null;
-  markupBps?: number | null; quantityThousandths?: number | null; note?: string; taxable?: boolean;
+  markupBps?: number | null; markupMicroPercent?: number; quantityThousandths?: number | null; note?: string; taxable?: boolean;
 }): StructuredEstimate {
   const current = draft.lines.find((line) => line.lineId === lineId);
   const parentId = itemId ?? current?.itemId;
@@ -406,18 +431,25 @@ export function putLine(draft: StructuredEstimate, { lineId, itemId, name, unit,
   checkText('note', note, 1000);
   checkWhole('unitCostCents', unitCostCents);
   checkWhole('markupBps', markupBps);
+  if (markupMicroPercent !== undefined) {
+    if (markupBps != null) throw new EstimateInputError('invalid_input:send one line markup: markupBps or markupMicroPercent, not both');
+    checkMarkupMicroPercent(markupMicroPercent);
+  }
   checkWhole('quantityThousandths', quantityThousandths);
+  // An edit that names neither rate keeps the line's rate, exact or not; naming either one replaces it.
+  const exactRate = markupMicroPercent ?? (markupBps === undefined ? current?.markupMicroPercent : undefined);
   const next: TaxableDraftLine = {
     lineId, itemId: parentId, categoryId, name: nameFor(name, current?.name, maxEstimateLineNameLength),
     unit: unit ?? current?.unit ?? '', note: note ?? current?.note ?? '',
     unitCostCents: unitCostCents === undefined ? current?.unitCostCents ?? null : unitCostCents,
-    markupBps: markupBps === undefined ? current?.markupBps ?? null : markupBps,
+    markupBps: exactRate !== undefined ? null : markupBps === undefined ? current?.markupBps ?? null : markupBps,
     quantityThousandths: quantityThousandths === undefined ? current?.quantityThousandths ?? null : quantityThousandths,
     manualCostCents: current?.manualCostCents ?? null, link: current?.link ?? 'calculated',
     taxable: taxable ?? current?.taxable ?? true,
   };
   if (current?.ownerSupplied) next.ownerSupplied = true;
   if (current?.allowance) next.allowance = true;
+  if (exactRate !== undefined) next.markupMicroPercent = exactRate;
   return assertEstimateAmounts({ ...draft, lines: put(draft.lines, current, next) });
 }
 
@@ -506,20 +538,47 @@ export function reconnect(draft: EstimateDraft, lineId: string): StructuredEstim
 }
 
 export function chargeBeforeTaxCents(costCents: number, markupBps: number): number {
-  if (!Number.isSafeInteger(costCents) || costCents < 0) {
-    throw new EstimateInputError('cost_not_whole_cents');
-  }
   if (!Number.isSafeInteger(markupBps) || markupBps < 0) {
     throw new EstimateInputError('markup_not_whole_basis_points');
   }
-  const product = costCents * (10000 + markupBps);
-  if (!Number.isSafeInteger(product) || product > Number.MAX_SAFE_INTEGER - 5000) {
-    throw new EstimateInputError('amount_out_of_range');
-  }
-  return Math.floor((product + 5000) / 10000);
+  return chargeBeforeTaxCentsAtMicroPercent(costCents, markupBps * microPercentPerBasisPoint);
 }
 
+const microPercentBasis = 100_000_000n;
+// The earlier whole-basis-point limit, cost × (10000 + markup) ≤ MAX_SAFE_INTEGER − 5000, in millionths of a percent.
+const chargeProductLimit = (BigInt(Number.MAX_SAFE_INTEGER) - 5000n) * BigInt(microPercentPerBasisPoint);
+
+/**
+ * The charge before tax at an exact markup in millionths of a percent: cost × (1 + markup), rounded half up to the
+ * cent once. For a whole number of basis points this is the same figure, and the same range limit, as before.
+ */
+export function chargeBeforeTaxCentsAtMicroPercent(costCents: number, markupMicroPercent: number): number {
+  if (!Number.isSafeInteger(costCents) || costCents < 0) {
+    throw new EstimateInputError('cost_not_whole_cents');
+  }
+  if (!Number.isSafeInteger(markupMicroPercent) || markupMicroPercent < 0) {
+    throw new EstimateInputError('markup_not_whole_basis_points');
+  }
+  const product = BigInt(costCents) * (microPercentBasis + BigInt(markupMicroPercent));
+  if (product > chargeProductLimit) {
+    throw new EstimateInputError('amount_out_of_range');
+  }
+  return Number((product + microPercentBasis / 2n) / microPercentBasis);
+}
+
+/** The rate a line is priced at, in millionths of a percent: its exact rate, its own whole rate, or the default. */
+export function lineMarkupMicroPercent(line: DraftLine, defaultMarkupBps: number): number {
+  return line.markupMicroPercent ?? (line.markupBps ?? defaultMarkupBps) * microPercentPerBasisPoint;
+}
+
+/**
+ * The line's rate in whole basis points, for paths that keep only whole basis points (the Draw book and its terms).
+ * A finer line rate is refused by name rather than rounded.
+ */
 export function effectiveMarkup(line: DraftLine, defaultMarkupBps: number): number {
+  if (line.markupMicroPercent !== undefined) {
+    throw new EstimateInputError('estimate_markup_draft_only', `Line ${line.lineId} has a markup finer than a hundredth of a percent, which only a working estimate keeps.`);
+  }
   return line.markupBps ?? defaultMarkupBps;
 }
 
@@ -552,7 +611,7 @@ export function projectLine(line: DraftLine, defaultMarkupBps: number, taxRateBp
   if (link === 'overridden' && usedCostCents === null) throw new EstimateInputError('overridden_without_manual_cost');
   if (usedCostCents === null) return projection;
   try {
-    const price = chargeBeforeTaxCents(usedCostCents, effectiveMarkup(line, defaultMarkupBps));
+    const price = chargeBeforeTaxCentsAtMicroPercent(usedCostCents, lineMarkupMicroPercent(line, defaultMarkupBps));
     const tax = line.taxable === false || taxRateBps === null ? 0 : roundEstimateTaxCents(price, taxRateBps);
     return { ...projection, usedCostCents, chargeBeforeTaxCents: price, taxCents: tax, totalCents: price + tax, chargeStatus: 'ready' };
   } catch (error) {
@@ -648,8 +707,9 @@ function lineRow(line: TaxableDraftLine, defaultMarkupBps: number, taxRateBps: n
     unit: line.unit,
     note: line.note,
     unitCostCents: line.unitCostCents,
-    markupBps: effectiveMarkup(line, defaultMarkupBps),
-    markupSource: line.markupBps === null ? 'default' : 'line',
+    markupBps: line.markupMicroPercent === undefined ? line.markupBps ?? defaultMarkupBps : null,
+    ...(line.markupMicroPercent === undefined ? {} : { markupMicroPercent: line.markupMicroPercent }),
+    markupSource: line.markupBps === null && line.markupMicroPercent === undefined ? 'default' : 'line',
     taxable: line.taxable,
     ...(line.ownerSupplied ? { ownerSupplied: true as const } : {}),
     projection: line.ownerSupplied ? { ...projection, chargeBeforeTaxCents: 0, taxCents: 0, totalCents: 0 } : projection,
@@ -695,12 +755,12 @@ export type EstimateAmounts = {
   totalCents: number | null;
 };
 
-/** Exact grouped prices use thousandths of a unit and two basis-point factors.
+/** Exact grouped prices use thousandths of a unit, a markup factor in millionths of a percent and a basis-point tax factor.
  * Round P, G and T only at the group boundary. Its internal cost uses the existing My cost figures.
  */
 export function groupedEstimateAmounts(draft: StructuredEstimate, lines: readonly DraftLine[]) {
   const basis = 10000n;
-  const priceScale = 1000n * basis;
+  const priceScale = 1000n * microPercentBasis;
   const grossScale = priceScale * basis;
   const taxableFactor = basis + BigInt(draft.taxRateBps ?? 0);
   let exactPrice = 0n;
@@ -712,7 +772,7 @@ export function groupedEstimateAmounts(draft: StructuredEstimate, lines: readonl
     const exactCostThousandths = line.link === 'overridden'
       ? BigInt(projection.usedCostCents) * 1000n
       : BigInt(line.quantityThousandths!) * BigInt(line.unitCostCents!);
-    const price = exactCostThousandths * (basis + BigInt(effectiveMarkup(line, draft.defaultMarkupBps)));
+    const price = exactCostThousandths * (microPercentBasis + BigInt(lineMarkupMicroPercent(line, draft.defaultMarkupBps)));
     exactPrice += price;
     if (line.taxable !== false) exactTaxablePrice += price;
     costCents = (costCents ?? 0) + projection.usedCostCents;
@@ -812,6 +872,18 @@ export function formatMarkup(markupBps: number): string {
   return `${markupBps / 100}%`;
 }
 
+/** A rate in millionths of a percent as percent text with every decimal place it has, such as 12.345678%. */
+export function formatMarkupMicroPercent(markupMicroPercent: number): string {
+  const whole = Math.trunc(markupMicroPercent / 1_000_000);
+  const fraction = String(markupMicroPercent % 1_000_000).padStart(6, '0').replace(/0+$/, '');
+  return fraction ? `${whole}.${fraction}%` : `${whole}%`;
+}
+
+/** The rate a row shows: its exact line rate when it has one, otherwise its whole basis points. */
+export function formatRowMarkup(row: Pick<LineTableRow, 'markupBps' | 'markupMicroPercent'>): string {
+  return row.markupMicroPercent === undefined ? formatMarkup(row.markupBps!) : formatMarkupMicroPercent(row.markupMicroPercent);
+}
+
 export function parseManualCostCents(text: string): number | null {
   const trimmed = text.trim();
   if (trimmed === '') return null;
@@ -845,7 +917,7 @@ export function calculationText(row: LineTableRow): string {
     ? 'Owner item. Project cost is unknown.' : `Owner item. ${formatCents(projection.usedCostCents)} in project cost.`;
   if (projection.quantityStatus === 'missing' || projection.proposedCostCents == null) {
     if (projection.link === 'overridden' && projection.usedCostCents != null && projection.chargeBeforeTaxCents != null) {
-      return `Manual cost ${formatCents(projection.usedCostCents)} plus ${formatMarkup(row.markupBps)} markup = ${formatCents(projection.chargeBeforeTaxCents)} charge.`;
+      return `Manual cost ${formatCents(projection.usedCostCents)} plus ${formatRowMarkup(row)} markup = ${formatCents(projection.chargeBeforeTaxCents)} charge.`;
     }
     return projection.quantityStatus === 'missing'
       ? 'Quantity is unknown, so the calculated cost is unknown.'
@@ -856,5 +928,5 @@ export function calculationText(row: LineTableRow): string {
   const used = projection.link === 'overridden'
     ? `Manual cost ${formatCents(projection.usedCostCents)} replaces that calculated cost`
     : `Cost used ${formatCents(projection.usedCostCents)}`;
-  return `${quantityStep}. ${used}, plus ${formatMarkup(row.markupBps)} markup = ${formatCents(projection.chargeBeforeTaxCents)} charge.`;
+  return `${quantityStep}. ${used}, plus ${formatRowMarkup(row)} markup = ${formatCents(projection.chargeBeforeTaxCents)} charge.`;
 }
