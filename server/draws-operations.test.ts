@@ -33,7 +33,8 @@ import { contingencyLedger, lineAvailability, type DrawHelperRow, type DrawTotal
 import { customerDrawSources, type RecordCustomerDraw } from '../src/draws/customer-draws.ts';
 import { drawJobSummary } from '../src/draws/sheet-figures.ts';
 import { syntheticDrawBook } from '../src/draws/fixtures.ts';
-import { buildDraftPacketPreview, sha256HexBytes } from '../src/draws/packet.ts';
+import { buildDraftPacketPreview, reprintPacket, sha256HexBytes } from '../src/draws/packet.ts';
+import { finalBalanceSplit } from '../src/documents/draw-paper.ts';
 import { formatMoney, type Actor, type ChangeOrder, type DrawBook, type DrawPacketSnapshot } from '../src/draws/model.ts';
 import { deriveDraft, setQuantity } from '../src/estimate/model.ts';
 import { createDrawsStore, type DrawsStore } from './draws-store.ts';
@@ -277,6 +278,39 @@ test('customer Contingency limits include saved charges while paper and contract
   const reversed = ok(reverse(command.customerDrawId, command.amountCents));
   assert.equal(contingencyLedger(reversed.book).remainingCents, 675_000);
   assert.deepEqual(reversed.book.draws, before.book.draws);
+});
+
+test('reversing pool customer use after the Final changes working availability and keeps the issued Final paper', () => {
+  const { store, read, send, addDraft, purchase, change, reverse } = customerFixture(1_250_000, 1_015_000);
+  addDraft('progress', 680_000);
+  send('issue_draw', { drawId: 'progress' });
+  addDraft('final', 500_000);
+  send('mark_draw_final', { drawId: 'final', final: true });
+  const used = ok(change(purchase(null, 5_000)));
+  assert.equal(contingencyLedger(used.book).remainingCents, 1_010_000);
+  send('issue_draw', { drawId: 'final' });
+  const issued = read();
+  const { issue } = issued.book.draws.find((draw) => draw.drawId === 'final')!;
+  assert.ok(issue?.snapshot.final && issue.paper && issue.preparedInvoice?.invoicePaper);
+  const { snapshot } = issue;
+  assert.ok(snapshot.schema === 'draw-packet/v2' && snapshot.paper);
+  const split = { remainingWorkCents: 70_000, unusedContingencyCents: 1_015_000 };
+  assert.deepEqual(finalBalanceSplit(snapshot), split, 'the issued Final prints the unbilled pool, not the working pool');
+  assert.equal(snapshot.paper.cover.balanceCents, 1_085_000);
+  const files = paperStore(store.directory);
+  const kept = [issue.paper.sha256, issue.preparedInvoice.invoicePaper.sha256];
+  const bytes = kept.map((sha) => files.read(sha));
+  assert.deepEqual(kept, bytes.map((file) => createHash('sha256').update(Buffer.from(file.bytesBase64, 'base64')).digest('hex')));
+
+  const reversed = ok(reverse('customer-purchase', 5_000));
+  assert.equal(reversed.revision, issued.revision + 1);
+  assert.deepEqual([contingencyLedger(reversed.book).remainingCents, contingencyLedger(reversed.book).customerUsedCents], [1_015_000, 0]);
+  assert.equal(drawJobSummary(reversed.book).leftCents, drawJobSummary(issued.book).leftCents! + 5_000);
+  assert.deepEqual(reversed.book.draws, issued.book.draws, 'the issued snapshot and its digest are unchanged');
+  const reprinted = reprintPacket(reversed.book, 'final');
+  assert.ok(reprinted.schema === 'draw-packet/v2');
+  assert.deepEqual(finalBalanceSplit(reprinted), split);
+  assert.deepEqual(kept.map((sha) => files.read(sha)), bytes, 'the kept packet and invoice PDFs keep their bytes');
 });
 
 test('customer draws require owner authority, eligible sources and fresh confirmed cents', () => {
