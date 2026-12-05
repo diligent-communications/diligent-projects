@@ -153,7 +153,7 @@ test('a job without a pool and every progress Draw keep the single balance and t
 });
 
 /*
- * Customer use (#96) on the approved current Final paper (#265, item 508 e15035 "Keep the current Final paper"). The paper
+ * Customer use (#96) on the current Final paper, kept as approved under #265. The paper
  * prints the unbilled pool and the unbilled work, frozen at issue; customer use lowers only the working availability.
  */
 const allButPaintB: [string, number][] = [['ln-walls', 1_800_000], ['ln-grading', 450_000], ['ln-paint-a', 900_000]];
