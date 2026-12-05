@@ -4,16 +4,21 @@
 // model functions as the single edits, then compared with what was sent, so no text is trimmed or cleared on the way.
 // No template rows are seeded. The job, its customer details and the Estimate are saved together by the caller as
 // revision 1.
+//
+// An item's allowance budget names the line that holds it, and the budget sent must equal that line exactly: the
+// budget is kept as that line, never as a second copy of its numbers. A line's own allowance flag is separate and may
+// appear on any line that is not customer-furnished. A customer-furnished item stays outside the contractor charge:
+// every line on it is an explicit zero.
 
 import { invalid } from './catalog.ts';
 import {
   EstimateInputError,
   putCategory,
   putItem,
+  importedScopeProblem,
   putLine,
   setDefaultMarkup,
   setEstimateTaxRate,
-  type AllowanceBudget,
   type EstimateItem,
   type EstimateTemplate,
   type StructuredEstimate,
@@ -27,7 +32,7 @@ const payloadKeys = { required: ['defaultMarkupBps', 'taxRateBps', 'categories',
 const categoryKeys = { required: ['categoryId', 'code', 'name'], optional: [] };
 const itemKeys = { required: ['itemId', 'categoryId', 'code', 'name'], optional: ['grouped', 'allowance', 'specification', 'allowanceBudget', 'customerFurnished'] };
 const lineKeys = { required: ['lineId', 'itemId', 'name', 'unit', 'quantityThousandths', 'unitCostCents', 'markupBps', 'taxable'], optional: ['note', 'allowance'] };
-const budgetKeys = { required: ['quantityThousandths', 'unit', 'unitCostCents'], optional: [] };
+const budgetKeys = { required: ['lineId', 'quantityThousandths', 'unit', 'unitCostCents'], optional: [] };
 const exclusionKeys = { required: ['rowId', 'text'], optional: ['costCents'] };
 
 function isRecord(value: unknown): value is Value {
@@ -96,21 +101,22 @@ function same(saved: unknown, sent: unknown, where: string) {
   if (canonicalJson(saved) !== canonicalJson(sent)) invalid(where, 'would not be saved exactly as sent (for example, text with spaces at either end or an empty specification); send it as it should be saved');
 }
 
-function budget(value: unknown, where: string): AllowanceBudget {
+type SentBudget = { lineId: string; quantityThousandths: number; unit: string; unitCostCents: number };
+
+function budget(value: unknown, where: string): SentBudget {
   const entry = record(value, where, budgetKeys);
-  const unit = text(entry.unit, `${where}.unit`);
-  if (unit.length > 40) invalid(`${where}.unit`, 'must be at most 40 characters');
   return {
+    lineId: text(entry.lineId, `${where}.lineId`),
     quantityThousandths: whole(entry.quantityThousandths, `${where}.quantityThousandths`, false)!,
-    unit,
+    unit: text(entry.unit, `${where}.unit`),
     unitCostCents: whole(entry.unitCostCents, `${where}.unitCostCents`, false)!,
   };
 }
 
 /**
  * Build the snapshot for a new job from the import input, or throw. `details` are the customer fields of the job.
- * Allowance budgets, allowance budget lines and customer-furnished items are checked against each other here; the
- * caller still runs the whole-snapshot checks every saved job passes.
+ * Allowance budgets, their lines and customer-furnished items are checked here with the same rules every later edit
+ * keeps; the caller still runs the whole-snapshot checks every saved job passes.
  */
 export function buildImportedSnapshot(
   jobId: string,
@@ -153,7 +159,7 @@ export function buildImportedSnapshot(
     same(draft.categories.at(-1), sent, where);
   }
 
-  const budgets = new Map<string, AllowanceBudget>();
+  const budgets = new Map<string, SentBudget>();
   const furnished = new Set<string>();
   for (const [index, item] of items.entries()) {
     const where = `estimate.items[${index}] ${String(item.itemId)}`;
@@ -170,13 +176,12 @@ export function buildImportedSnapshot(
     }
     if (Object.hasOwn(item, 'customerFurnished')) {
       only(item.customerFurnished, `${where} customerFurnished`);
-      if (sent.allowance === true) invalid(where, 'cannot be both an allowance and customer-furnished');
       furnished.add(sent.itemId);
     }
     same(draft.items.at(-1), sent, where);
   }
 
-  const budgetLines = new Map<string, string>();
+  const flagged = new Set<string>();
   for (const [index, line] of lines.entries()) {
     const where = `estimate.lines[${index}] ${String(line.lineId)}`;
     const sent = {
@@ -195,28 +200,29 @@ export function buildImportedSnapshot(
     same(saved, { ...sent, categoryId: saved.categoryId, manualCostCents: null, link: 'calculated' }, where);
     if (Object.hasOwn(line, 'allowance')) {
       only(line.allowance, `${where} allowance`);
-      if (!budgets.has(sent.itemId)) invalid(`${where} allowance`, `marks a budget line, but item ${sent.itemId} has no allowanceBudget`);
-      if (budgetLines.has(sent.itemId)) invalid(`${where} allowance`, `item ${sent.itemId} already has budget line ${budgetLines.get(sent.itemId)}`);
-      budgetLines.set(sent.itemId, sent.lineId);
-    }
-    if (furnished.has(sent.itemId)) {
-      const zero = sent.quantityThousandths !== null && sent.unitCostCents !== null && (sent.quantityThousandths === 0 || sent.unitCostCents === 0);
-      if (!zero) invalid(where, `is on customer-furnished item ${sent.itemId}, so its quantity or unit cost must be an explicit 0`);
+      flagged.add(sent.lineId);
     }
   }
-  for (const itemId of budgets.keys()) {
-    if (!budgetLines.has(itemId)) invalid(`estimate.items ${itemId} allowanceBudget`, 'needs one line on that item marked allowance: true to carry the budget');
+  for (const [itemId, sent] of budgets) {
+    const where = `estimate.items ${itemId} allowanceBudget`;
+    const line = draft.lines.find(({ lineId }) => lineId === sent.lineId);
+    if (!line || line.itemId !== itemId) invalid(`${where}.lineId`, `must name a line on item ${itemId}`);
+    if (!flagged.has(sent.lineId)) invalid(`${where}.lineId`, `names line ${sent.lineId}, which must be marked allowance: true`);
+    if (line.quantityThousandths !== sent.quantityThousandths || line.unit !== sent.unit || line.unitCostCents !== sent.unitCostCents) {
+      invalid(where, `must equal line ${sent.lineId}'s quantity, unit and unit cost; the budget is kept as that line, so a budget that differs from it cannot be saved`);
+    }
   }
-  const allowanceLines = new Set(budgetLines.values());
   draft = {
     ...draft,
     items: draft.items.map((item) => {
       const allowanceBudget = budgets.get(item.itemId);
-      if (allowanceBudget) return { ...item, allowanceBudget };
+      if (allowanceBudget) return { ...item, allowanceBudget: { lineId: allowanceBudget.lineId } };
       return furnished.has(item.itemId) ? { ...item, customerFurnished: true } : item;
     }),
-    lines: draft.lines.map((line) => allowanceLines.has(line.lineId) ? { ...line, allowance: true } : line),
+    lines: draft.lines.map((line) => flagged.has(line.lineId) ? { ...line, allowance: true } : line),
   };
+  const conflict = importedScopeProblem(draft);
+  if (conflict) invalid('estimate', conflict);
 
   for (const [index, row] of exclusions.entries()) {
     const where = `estimate.exclusions[${index}] ${String(row.rowId)}`;

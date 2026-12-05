@@ -45,8 +45,8 @@ function storeBytes(store: JobStore) {
 }
 
 // A small synthetic estimate covering each approved field: two categories; an item with specification text, an
-// allowance item with its budget basis and separate budget line, a customer-furnished item with zero-priced lines and a
-// plain item; quantities with decimals, explicit zero and missing; a pending price; markup that follows the default,
+// allowance item whose budget names its allowance line, a separate line allowance flag on a plain item, a
+// customer-furnished item with zero-priced lines and a plain item; quantities with decimals, explicit zero and missing; a pending price; markup that follows the default,
 // an explicit zero and an explicit rate; taxable and untaxed lines; and two exclusions, one with an amount.
 function syntheticImport(jobId = 'SYN-IMPORT-1') {
   return {
@@ -64,7 +64,7 @@ function syntheticImport(jobId = 'SYN-IMPORT-1') {
       items: [
         { itemId: 'syn-prep', categoryId: 'syn-site', code: 'S01.1', name: 'Synthetic Prep', allowance: false, specification: 'Synthetic specification text.' },
         { itemId: 'syn-fixtures', categoryId: 'syn-finish', code: 'S02.1', name: 'Synthetic Fixture Allowance', allowance: true, specification: null,
-          allowanceBudget: { quantityThousandths: 4000, unit: 'EA', unitCostCents: 12550 } },
+          allowanceBudget: { lineId: 'syn-fixtures-budget', quantityThousandths: 4000, unit: 'EA', unitCostCents: 12550 } },
         { itemId: 'syn-owner-tile', categoryId: 'syn-finish', code: 'S02.2', name: 'Synthetic Tile Supplied By Customer', allowance: false, customerFurnished: true },
         { itemId: 'syn-paint', categoryId: 'syn-finish', code: '', name: 'Synthetic Paint' },
       ],
@@ -74,7 +74,7 @@ function syntheticImport(jobId = 'SYN-IMPORT-1') {
         { lineId: 'syn-fixtures-budget', itemId: 'syn-fixtures', name: 'Allowance budget', unit: 'EA', quantityThousandths: 4000, unitCostCents: 12550, markupBps: null, taxable: true, allowance: true },
         { lineId: 'syn-fixtures-labor', itemId: 'syn-fixtures', name: 'Synthetic install labor', unit: 'LS', quantityThousandths: 1000, unitCostCents: 30000, markupBps: 1500, taxable: true },
         { lineId: 'syn-owner-tile-0', itemId: 'syn-owner-tile', name: 'Synthetic tile by customer', unit: 'SF', quantityThousandths: 120000, unitCostCents: 0, markupBps: null, taxable: true },
-        { lineId: 'syn-paint-zero', itemId: 'syn-paint', name: 'Synthetic touch-up', unit: 'LS', quantityThousandths: 0, unitCostCents: 5000, markupBps: null, taxable: true },
+        { lineId: 'syn-paint-zero', itemId: 'syn-paint', name: 'Synthetic touch-up', unit: 'LS', quantityThousandths: 0, unitCostCents: 5000, markupBps: null, taxable: true, allowance: true },
         { lineId: 'syn-paint-pending', itemId: 'syn-paint', name: 'Synthetic paint, price pending', unit: 'LS', quantityThousandths: null, unitCostCents: null, markupBps: null, taxable: true },
       ],
       exclusions: [
@@ -115,9 +115,10 @@ test('an estimate import saves the job and its working Estimate as one revision 
   const draft = snapshot.draft!;
   assert.equal(draft.defaultMarkupBps, 1700);
   assert.equal(draft.taxRateBps, 1025);
-  // Only the sent rows, in the sent order: nothing from the template.
+  // Only the sent rows, in the sent order: nothing from the template. The budget is kept as the line it names.
   assert.deepEqual(draft.categories, input.estimate.categories);
-  assert.deepEqual(draft.items, input.estimate.items);
+  assert.deepEqual(draft.items, input.estimate.items.map((item) => item.allowanceBudget
+    ? { ...item, allowanceBudget: { lineId: item.allowanceBudget.lineId } } : item));
   assert.deepEqual(draft.lines!.map(({ lineId }) => lineId), input.estimate.lines.map(({ lineId }) => lineId));
   for (const sent of input.estimate.lines) {
     const saved = draft.lines!.find(({ lineId }) => lineId === sent.lineId)!;
@@ -133,11 +134,12 @@ test('an estimate import saves the job and its working Estimate as one revision 
   // The imported Estimate reads back through estimate.read with its import-only fields.
   const estimate = ok(call('estimate.read', { jobId: input.jobId }));
   const items = estimate.items as Array<Record<string, unknown>>;
-  assert.deepEqual(items.find(({ itemId }) => itemId === 'syn-fixtures')?.allowanceBudget, { quantityThousandths: 4000, unit: 'EA', unitCostCents: 12550 });
+  assert.deepEqual(items.find(({ itemId }) => itemId === 'syn-fixtures')?.allowanceBudget, input.estimate.items[1]!.allowanceBudget);
   assert.equal(items.find(({ itemId }) => itemId === 'syn-owner-tile')?.customerFurnished, true);
   const rows = estimate.rows as Array<Record<string, unknown>>;
   assert.equal(rows.find(({ lineId }) => lineId === 'syn-fixtures-budget')?.allowance, true);
   assert.equal(rows.find(({ lineId }) => lineId === 'syn-fixtures-labor')?.allowance, undefined);
+  assert.equal(rows.find(({ lineId }) => lineId === 'syn-paint-zero')?.allowance, true);
   assert.equal(estimate.revision, 1);
 }));
 
@@ -226,7 +228,7 @@ test('an import is refused, writing nothing, when a value cannot be kept exactly
   refusedWithoutWrite((input) => { (input.estimate as Record<string, unknown>).taxRateBps = 1025.5; }, 'invalid_input', /taxRateBps/);
   refusedWithoutWrite((input) => { (input.estimate as Record<string, unknown>).taxRateBps = 10001; }, 'invalid_input', /taxRateBps/);
   refusedWithoutWrite((input) => { (input.estimate.lines[0] as Record<string, unknown>).unitCostCents = -1; }, 'invalid_input', /unitCostCents/);
-  refusedWithoutWrite((input) => { (input.estimate.items[1] as Record<string, unknown>).allowanceBudget = { quantityThousandths: 4000, unit: 'EA', unitCostCents: 125.5 }; }, 'invalid_input', /allowanceBudget/);
+  refusedWithoutWrite((input) => { (input.estimate.items[1] as Record<string, unknown>).allowanceBudget = { lineId: 'syn-fixtures-budget', quantityThousandths: 4000, unit: 'EA', unitCostCents: 125.5 }; }, 'invalid_input', /allowanceBudget/);
   // Text the Estimate would trim or clear is refused rather than changed.
   refusedWithoutWrite((input) => { input.estimate.items[0]!.name = ' Synthetic Prep'; }, 'invalid_input', /syn-prep/);
   refusedWithoutWrite((input) => { input.estimate.lines[0]!.name = 'Synthetic lump sum '; }, 'invalid_input', /syn-prep-ls/);
@@ -261,19 +263,47 @@ test('an import needs the customer name and site address, as a newly started est
   refusedWithoutWrite((input) => { input.siteLabel = '   '; }, 'details_required');
 });
 
-test('allowance budgets and their budget lines must agree with an allowance item', () => {
+test('an allowance budget is kept as the allowance line it names, and must equal that line', () => {
   refusedWithoutWrite((input) => { input.estimate.items[1]!.allowance = false; }, 'invalid_input', /syn-fixtures.*allowance/);
-  refusedWithoutWrite((input) => { delete (input.estimate.items[1] as Record<string, unknown>).allowanceBudget; }, 'invalid_input', /syn-fixtures-budget/);
-  refusedWithoutWrite((input) => { (input.estimate.lines[3] as Record<string, unknown>).allowance = true; }, 'invalid_input', /syn-fixtures/);
+  // The budget must name its line, and that line must be on the item and marked as allowance scope.
+  refusedWithoutWrite((input) => { delete (input.estimate.items[1]!.allowanceBudget as Record<string, unknown>).lineId; }, 'invalid_input', /lineId/);
+  refusedWithoutWrite((input) => { input.estimate.items[1]!.allowanceBudget!.lineId = 'syn-prep-ls'; }, 'invalid_input', /syn-fixtures/);
+  refusedWithoutWrite((input) => { input.estimate.items[1]!.allowanceBudget!.lineId = 'syn-missing'; }, 'invalid_input', /syn-fixtures/);
+  refusedWithoutWrite((input) => { delete (input.estimate.lines[2] as Record<string, unknown>).allowance; }, 'invalid_input', /syn-fixtures-budget.*allowance: true/);
+  // A budget that differs from its line would be a second budget: refused, not saved beside it.
+  refusedWithoutWrite((input) => { input.estimate.items[1]!.allowanceBudget!.quantityThousandths = 5000; }, 'invalid_input', /must equal line syn-fixtures-budget/);
+  refusedWithoutWrite((input) => { input.estimate.items[1]!.allowanceBudget!.unit = 'LS'; }, 'invalid_input', /must equal line syn-fixtures-budget/);
+  refusedWithoutWrite((input) => { input.estimate.items[1]!.allowanceBudget!.unitCostCents = 12551; }, 'invalid_input', /must equal line syn-fixtures-budget/);
   refusedWithoutWrite((input) => { (input.estimate.lines[2] as Record<string, unknown>).allowance = false; }, 'invalid_input', /allowance/);
-  refusedWithoutWrite((input) => { (input.estimate.items[1] as Record<string, unknown>).allowanceBudget = { quantityThousandths: 4000, unit: 'EA' }; }, 'invalid_input', /unitCostCents/);
 });
+
+test('a line allowance flag is its own field: it needs no budget, and an item may have none or several', () => withStore((store) => {
+  const call = caller(store);
+  const input = syntheticImport();
+  // Several flagged lines on the budget item, a flagged line on an item that is not an allowance, and an allowance
+  // item with flagged lines but no budget.
+  (input.estimate.lines[3] as Record<string, unknown>).allowance = true;
+  input.estimate.items[3]!.allowance = true;
+  ok(call('estimate.import', input));
+  const draft = (ok(call('job.read', { jobId: input.jobId })).snapshot as JobSnapshot).draft!;
+  const flagged = draft.lines.filter((line) => (line as Record<string, unknown>).allowance === true).map(({ lineId }) => lineId);
+  assert.deepEqual(flagged, ['syn-fixtures-budget', 'syn-fixtures-labor', 'syn-paint-zero']);
+  assert.deepEqual((draft.items!.find(({ itemId }) => itemId === 'syn-fixtures') as Record<string, unknown>).allowanceBudget, { lineId: 'syn-fixtures-budget' });
+  assert.equal((draft.items!.find(({ itemId }) => itemId === 'syn-paint') as Record<string, unknown>).allowanceBudget, undefined);
+  // An allowance item with no flagged line at all stays an allowance without a budget.
+  const plain = syntheticImport('SYN-IMPORT-2');
+  delete (plain.estimate.items[1] as Record<string, unknown>).allowanceBudget;
+  delete (plain.estimate.lines[2] as Record<string, unknown>).allowance;
+  ok(call('estimate.import', plain));
+}));
 
 test('a customer-furnished item stays unpriced customer scope, never priced or owner-paid work', () => {
   refusedWithoutWrite((input) => { input.estimate.lines[4]!.unitCostCents = 100; }, 'invalid_input', /syn-owner-tile/);
   refusedWithoutWrite((input) => { input.estimate.lines[4]!.unitCostCents = null; }, 'invalid_input', /syn-owner-tile/);
   refusedWithoutWrite((input) => { input.estimate.items[2]!.allowance = true; }, 'invalid_input', /syn-owner-tile/);
   refusedWithoutWrite((input) => { (input.estimate.items[2] as Record<string, unknown>).customerFurnished = false; }, 'invalid_input', /customerFurnished/);
+  refusedWithoutWrite((input) => { (input.estimate.lines[4] as Record<string, unknown>).allowance = true; }, 'invalid_input', /syn-owner-tile/);
+  refusedWithoutWrite((input) => { (input.estimate.items[2] as Record<string, unknown>).grouped = true; }, 'invalid_input', /syn-owner-tile/);
 
   withStore((store) => {
     const call = caller(store);
@@ -298,7 +328,7 @@ test('import-only fields survive single edits and older app copies, and the app 
   revision = ok(call('estimate.rename_line', { jobId, baseRevision: revision, requestId: 'budget-name', lineId: 'syn-fixtures-budget', name: 'Allowance budget line' })).revision as number;
   const afterEdits = (ok(call('job.read', { jobId })).snapshot as JobSnapshot).draft!;
   const item = (itemId: string) => afterEdits.items!.find((entry) => entry.itemId === itemId) as Record<string, unknown>;
-  assert.deepEqual(item('syn-fixtures').allowanceBudget, { quantityThousandths: 4000, unit: 'EA', unitCostCents: 12550 });
+  assert.deepEqual(item('syn-fixtures').allowanceBudget, { lineId: 'syn-fixtures-budget' });
   assert.equal(item('syn-owner-tile').customerFurnished, true);
   assert.equal((afterEdits.lines!.find(({ lineId }) => lineId === 'syn-fixtures-budget') as Record<string, unknown>).allowance, true);
 
@@ -318,7 +348,7 @@ test('import-only fields survive single edits and older app copies, and the app 
 
   // The app's sync cannot add, change or newly set these fields.
   const changed = structuredClone(saved);
-  (changed.draft!.items!.find(({ itemId }) => itemId === 'syn-fixtures') as Record<string, unknown>).allowanceBudget = { quantityThousandths: 1000, unit: 'EA', unitCostCents: 1 };
+  (changed.draft!.items!.find(({ itemId }) => itemId === 'syn-fixtures') as Record<string, unknown>).allowanceBudget = { lineId: 'syn-fixtures-labor' };
   assert.throws(() => saveAppSnapshot(store, jobId, { opId: 'changed-budget', baseRevision: revision, snapshot: changed }, person), /estimate\.import/);
   const added = structuredClone(saved);
   (added.draft!.items!.find(({ itemId }) => itemId === 'syn-paint') as Record<string, unknown>).customerFurnished = true;

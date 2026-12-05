@@ -86,7 +86,11 @@ export type Packet = {
   datedSchedule?: DatedSchedulePhase[];
   plans: Pick<JobDocument, 'id' | 'name' | 'sha256'>[];
   exclusions: ProposalCostRow[];
-  /** What the customer supplies, text only and outside every amount. Omitted when there are none. */
+  /**
+   * What the customer supplies, outside every amount: the proposal's Customer to furnish rows, then each
+   * customer-furnished estimate item (`estimate:<itemId>`). Such an item is not contractor scope, so it is not listed
+   * in categories, lines or allowances. Omitted when there are none.
+   */
   customerFurnished?: ProposalRow[];
   /** Included allowance budgets already in the item and contractor totals. Omitted when there are none. */
   allowances?: PacketAllowance[];
@@ -230,8 +234,9 @@ export function buildPacket(snapshot: JobSnapshot, revision: number, template: E
   const byLineId = new Map(projections.map((projection) => [projection.lineId, projection]));
   const groups = groupedEstimateEntries(draft);
   const includedGroups = new Set<string>();
+  const furnishedIds = new Set(draft.items.filter((item) => item.customerFurnished).map(({ itemId }) => itemId));
   for (const [index, line] of draft.lines.entries()) {
-    if (line.ownerSupplied) continue;
+    if (line.ownerSupplied || furnishedIds.has(line.itemId)) continue;
     const group = groups.get(line.itemId);
     if (group) {
       if (includedGroups.has(group.id)) continue;
@@ -279,7 +284,12 @@ export function buildPacket(snapshot: JobSnapshot, revision: number, template: E
   const { amounts } = estimateTotalLabel(rows);
   const contractorChargeCents = amounts.totalCents;
   const proposal = proposalContent(snapshot.draft);
-  const customerFurnished = proposalRows(proposal, 'customer_furnished').map(({ id, text }) => ({ id, text }));
+  const customerFurnished = [
+    ...proposalRows(proposal, 'customer_furnished').map(({ id, text }) => ({ id, text })),
+    ...draft.items.filter((item) => item.customerFurnished).map(({ itemId, name, specification }) => ({
+      id: `estimate:${itemId}`, text: specification ? `${name}: ${specification}` : name,
+    })),
+  ];
   let ownerPaidKnownCents = 0;
   let ownerPaidUnknownCount = 0;
   const estimateOwnerRows = ownerEstimateItems(draft).map(({ lineId, label, costCents }) => ({ id: `estimate:${lineId}`, text: label, costCents }));
@@ -307,12 +317,21 @@ export function buildPacket(snapshot: JobSnapshot, revision: number, template: E
 
   const billableIds = new Set(draft.lines.filter((line) => !line.ownerSupplied).map(({ itemId }) => itemId));
   const ownerIds = new Set(draft.lines.filter((line) => line.ownerSupplied).map(({ itemId }) => itemId));
-  const billableDraft = ownerIds.size ? {
+  // Customer-furnished items are the customer's scope: like whole owner items, they are left out of the categories.
+  const furnishedLines = new Set(draft.lines.filter((line) => furnishedIds.has(line.itemId)).map(({ lineId }) => lineId));
+  const furnishedOnlyCategories = new Set(draft.categories.filter(({ categoryId }) => {
+    const items = draft.items.filter((item) => item.categoryId === categoryId);
+    return items.length > 0 && items.every(({ itemId }) => furnishedIds.has(itemId));
+  }).map(({ categoryId }) => categoryId));
+  const billableDraft = ownerIds.size || furnishedIds.size ? {
     ...draft,
-    lines: draft.lines.filter((line) => !line.ownerSupplied),
-    items: draft.items.filter(({ itemId }) => !ownerIds.has(itemId) || billableIds.has(itemId)),
+    categories: furnishedOnlyCategories.size ? draft.categories.filter(({ categoryId }) => !furnishedOnlyCategories.has(categoryId)) : draft.categories,
+    lines: draft.lines.filter((line) => !line.ownerSupplied && !furnishedIds.has(line.itemId)),
+    items: draft.items.filter(({ itemId }) => !furnishedIds.has(itemId) && (!ownerIds.has(itemId) || billableIds.has(itemId))),
   } : draft;
-  const categories = packetCategories(billableDraft, rows.filter((row) => row.kind === 'category' || !row.ownerSupplied), byLineId, groups);
+  const categories = packetCategories(billableDraft, rows.filter((row) => row.kind === 'category'
+    ? !furnishedOnlyCategories.has(row.categoryId)
+    : !row.ownerSupplied && !furnishedLines.has(row.lineId)), byLineId, groups);
   const allowances: PacketAllowance[] = categories.flatMap((category) => category.items.flatMap((item) => {
     if (!item.allowance) return [];
     const incomplete = item.incomplete || item.pricedTotalCents === null;

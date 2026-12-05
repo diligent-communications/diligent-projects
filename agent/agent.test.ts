@@ -317,21 +317,37 @@ async function syntheticEstimateEdits(call: Call, api: string, jobId: string, la
   }
 
   // A whole working Estimate for another job in one write: revision 1, only the sent rows, and a replay writes nothing.
+  // It carries an allowance budget held by its allowance line, a customer-furnished item and an exclusion.
   const imported = {
     jobId: `${jobId}-IMPORT`, customerName: 'Synthetic Customer', siteLabel: '100 Synthetic Street',
     estimate: {
       defaultMarkupBps: 1000, taxRateBps: null,
       categories: [{ categoryId: 'imported', code: '0100', name: 'Imported scope' }],
-      items: [{ itemId: 'imported', categoryId: 'imported', code: '0110', name: 'Imported item', allowance: true,
-        allowanceBudget: { quantityThousandths: 1000, unit: 'EA', unitCostCents: 2500 } }],
-      lines: [{ lineId: 'imported-budget', itemId: 'imported', name: 'Allowance budget', unit: 'EA', quantityThousandths: 1000, unitCostCents: 2500, markupBps: null, taxable: true, allowance: true }],
+      items: [
+        { itemId: 'imported', categoryId: 'imported', code: '0110', name: 'Imported item', allowance: true,
+          allowanceBudget: { lineId: 'imported-budget', quantityThousandths: 1000, unit: 'EA', unitCostCents: 2500 } },
+        { itemId: 'furnished', categoryId: 'imported', code: '0120', name: 'Customer supplied item', customerFurnished: true },
+      ],
+      lines: [
+        { lineId: 'imported-budget', itemId: 'imported', name: 'Allowance budget', unit: 'EA', quantityThousandths: 1000, unitCostCents: 2500, markupBps: null, taxable: true, allowance: true },
+        { lineId: 'furnished-1', itemId: 'furnished', name: 'Supplied by customer', unit: 'EA', quantityThousandths: 3000, unitCostCents: 0, markupBps: null, taxable: true },
+      ],
+      exclusions: [{ rowId: 'imported-exclusion', text: 'Synthetic exclusion' }],
     },
   };
   const importedJob = ok(await call('estimate.import', imported));
   assert.deepEqual([importedJob.revision, importedJob.replayed], [1, false]);
-  assert.deepEqual((importedJob.snapshot as JobSnapshot).draft?.items, imported.estimate.items);
+  const importedDraft = (importedJob.snapshot as JobSnapshot).draft!;
+  assert.deepEqual(importedDraft.items, [
+    { ...imported.estimate.items[0], allowanceBudget: { lineId: 'imported-budget' } },
+    imported.estimate.items[1],
+  ]);
+  assert.deepEqual(importedDraft.proposal?.exclusions, [{ id: 'imported-exclusion', text: 'Synthetic exclusion', costCents: null }]);
+  const importedRead = ok(await call('estimate.read', { jobId: imported.jobId }));
+  assert.deepEqual((importedRead.items as Array<Record<string, unknown>>)[0]!.allowanceBudget, imported.estimate.items[0]!.allowanceBudget);
   assert.equal(ok(await call('estimate.import', imported)).replayed, true);
   assert.equal(ok(await call('job.read', { jobId: imported.jobId })).revision, 1);
+  refusedWith(await call('estimate.put_line', { jobId: imported.jobId, baseRevision: 1, requestId: 'price-furnished', lineId: 'furnished-1', unitCostCents: 100 }), 'imported_scope_conflict');
   used.add('estimate.import');
 
   const category = await edit('put_category', { categoryId: 'sample', code: '1200', name: 'Sample scope' });

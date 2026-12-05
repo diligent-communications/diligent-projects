@@ -114,13 +114,21 @@ The whole input is checked before anything is saved. The import is refused with 
 
 An amount outside the storable range is refused with `amount_out_of_range`. A job without a customer name and site address is refused with `details_required`, as when an estimate is started. The same import again returns the saved job with `replayed: true` and writes nothing. A different import, or any import, for a job ID that already exists is refused with `job_exists`.
 
-Three fields can be set only by the import. They do not change pricing, and later edits keep them:
+Three fields can be set only by the import. None of them changes pricing:
 
-- **`allowanceBudget`** `{quantityThousandths, unit, unitCostCents}` on an allowance item (`allowance: true`) records the allowance's budget basis as entered.
-- **`allowance: true`** on one line of that item marks the line that carries the budget. An item with a budget needs exactly one such line, and only an item with a budget can have one.
-- **`customerFurnished: true`** on an item marks scope the customer supplies. Every line on it must have an explicit 0 quantity or 0 unit cost, so it adds nothing to the contractor charge. It cannot also be an allowance, and it is not an owner item.
+- **`allowanceBudget`** `{lineId, quantityThousandths, unit, unitCostCents}` on an allowance item (`allowance: true`) names the line that holds the allowance's budget basis. That line must be on the item and marked `allowance: true`, and the budget sent must equal its quantity, unit and unit cost; a budget that differs from its line is refused. The job saves only `{lineId}`: the numbers live on the line, so there is never a second copy. In the earlier app, the allowance dialog wrote the budget onto the item's first line marked as allowance, so that is the line to name.
+- **`allowance: true`** on a line marks that line as allowance scope, as the earlier app's line allowance flag did. It is separate from the item's allowance flag and budget: it may be on any line that is not customer-furnished, an item may have none or several, and it does not need a budget.
+- **`customerFurnished: true`** on an item marks scope the customer supplies, outside the contractor charge and not owner-paid. Every line on it must have an explicit 0 quantity or 0 unit cost, or a $0 manual cost. It may have no lines. It cannot be an allowance or grouped, and its lines cannot be owner items or allowance scope.
 
-`job.read` returns them in the snapshot. `estimate.read` returns `allowanceBudget` and `customerFurnished` on its items and `allowance: true` on the budget line's row. A sync from an older app copy that leaves them out keeps the saved values. A sync that adds or changes one is refused.
+`job.read` returns them in the snapshot. `estimate.read` returns `customerFurnished` and `allowanceBudget` on its items, with the budget's numbers read from its line, and `allowance: true` on flagged rows.
+
+Later writes keep these meanings. Every single edit and the app's sync check them before saving:
+
+- An edit that would price or leave pending a line on a customer-furnished item, add or move a priced line into it, make one of its lines an owner item, or make it an allowance or grouped is refused with `imported_scope_conflict` (HTTP 409), and nothing is saved. A sync with the same change is refused as an invalid snapshot.
+- Editing the budget line's quantity, unit or unit cost edits the budget. Moving it to another item, giving it a manual cost, making it an owner item or turning its item's allowance off is refused with `imported_scope_conflict`. Removing the line removes the budget with it.
+- A sync from an older app copy that leaves the fields out keeps the saved values, except a budget whose line the copy removed. A sync that adds or changes one is refused.
+
+The proposal and contract keep their meanings. An allowance's included budget is still the item's priced total, with or without `allowanceBudget`. A customer-furnished item is listed only under Customer to furnish, after the proposal's own Customer to furnish rows, as `estimate:<itemId>` with its name and specification. It is not in the categories, lines, allowances or contractor total, and it is not a Draw book row. Naming one of its lines as a Cost-Plus line on acceptance is refused with `customer_furnished_not_billable`.
 
 ### The app's sync write
 

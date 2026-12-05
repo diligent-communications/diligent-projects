@@ -18,6 +18,7 @@ import {
   setEstimateOwnerItem,
   formatCents,
   hasEstimateItems,
+  importedScopeProblem,
   isEstimateTaxRate,
   isOversizedLegacyQuantity,
   maxEstimateLineNameLength,
@@ -167,6 +168,7 @@ const estimateRefusals: Record<string, number> = {
   document_write_unverified: 503,
   attachment_publication_busy: 423,
   job_save_busy: 423,
+  imported_scope_conflict: 409,
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -242,10 +244,8 @@ function estimateListsProblem(draft: Record<string, unknown>, lines: unknown[]):
         if (Object.hasOwn(entry, 'customerFurnished') && entry.customerFurnished !== true) return `item ${id} customerFurnished must be true or absent`;
         if (Object.hasOwn(entry, 'allowanceBudget')) {
           const budget = entry.allowanceBudget;
-          if (!isRecord(budget) || unknownKey(budget, ['quantityThousandths', 'unit', 'unitCostCents'])
-            || !wholeNonNegative(budget.quantityThousandths) || !wholeNonNegative(budget.unitCostCents)
-            || typeof budget.unit !== 'string' || budget.unit.length > 40) {
-            return `item ${id} allowanceBudget must have a whole quantityThousandths, a unit of at most 40 characters and whole unitCostCents`;
+          if (!isRecord(budget) || unknownKey(budget, ['lineId']) || !validId(budget.lineId)) {
+            return `item ${id} allowanceBudget must name its line: { lineId }`;
           }
         }
         if (itemCategories.has(id)) return `item ${id} is listed twice`;
@@ -356,20 +356,24 @@ export function snapshotProblem(jobId: string, value: unknown): string | null {
 const importedItemFields = ['allowanceBudget', 'customerFurnished'] as const;
 
 /**
- * Item allowance budgets, budget lines and customer-furnished items are set only by `estimate.import`. A sync from a
- * copy that leaves them out, as an older app does when it rebuilds an edited row, keeps the saved values; a sync that
- * adds or changes one is refused.
+ * Item allowance budgets, line allowance flags and customer-furnished items are set only by `estimate.import`. A sync
+ * from a copy that leaves them out, as an older app does when it rebuilds an edited row, keeps the saved values, except
+ * a budget whose line the copy removed; a sync that adds or changes one is refused. The result is then held to
+ * `importedScopeProblem` like every other write.
  */
 function keepImportedFields(previous: EstimateDraft, draft: StructuredEstimate): StructuredEstimate {
   const priorItems = new Map((previous.items ?? []).map((item) => [item.itemId, item]));
   const priorLines = new Map(previous.lines.map((line) => [line.lineId, line]));
+  const lineIds = new Set(draft.lines.map(({ lineId }) => lineId));
   const items = draft.items.map((item) => {
     const prior = priorItems.get(item.itemId);
     let kept = item;
     for (const field of importedItemFields) {
       const saved = prior?.[field];
       if (!Object.hasOwn(item, field)) {
-        if (saved !== undefined) kept = { ...kept, [field]: structuredClone(saved) };
+        // A budget is its line: a copy that removed the line removed the budget with it, as remove_line does.
+        const removedWithLine = field === 'allowanceBudget' && saved !== undefined && !lineIds.has((saved as { lineId: string }).lineId);
+        if (saved !== undefined && !removedWithLine) kept = { ...kept, [field]: structuredClone(saved) };
       } else if (canonicalJson(item[field]) !== canonicalJson(saved)) {
         badSnapshot(`item ${item.itemId} ${field} is set only by estimate.import`);
       }
@@ -503,6 +507,10 @@ export function checkSnapshotTransition(
     }) } };
   }
   if (next.draft && previousDraft) next = { ...next, draft: keepImportedFields(previousDraft, next.draft) };
+  if (next.draft) {
+    const conflict = importedScopeProblem(readEstimateDraft(next.draft));
+    if (conflict) badSnapshot(conflict);
+  }
   const savedFurnished = previousDraft?.proposal?.customerFurnished;
   if (next.draft?.proposal && savedFurnished && !Object.hasOwn(next.draft.proposal, 'customerFurnished')) {
     // Older clients save the proposal without Customer to furnish. Keep the saved rows; an explicit empty list clears them.
@@ -767,6 +775,12 @@ export function jobSaveRefusal(error: unknown, jobId: string): unknown {
   ), { cause: error });
 }
 
+/** A single edit that would break an imported allowance budget or customer-furnished item is refused before saving. */
+function checkImportedScope(snapshot: JobSnapshot) {
+  const conflict = snapshot.draft && importedScopeProblem(readEstimateDraft(snapshot.draft));
+  if (conflict) throw new OperationFailure('imported_scope_conflict', `${conflict} Nothing was saved.`);
+}
+
 function revisionedWrite(
   context: OperationContext,
   operation: string,
@@ -796,6 +810,7 @@ function revisionedWrite(
         checkEstimateGrouping(context.store, current, next);
         checkAcceptedOwnerItems(context.store, current, next);
         const upgraded = upgradeForSave(next, current);
+        checkImportedScope(upgraded);
         checkSnapshotSize(upgraded);
         return upgraded;
       },
@@ -846,10 +861,18 @@ function estimateView(template: EstimateTemplate, snapshot: JobSnapshot, revisio
   const categories = new Map(draft.categories.map((category) => [category.categoryId, {
     ...category, itemIds: [] as string[],
   }]));
+  const linesById = new Map(draft.lines.map((line) => [line.lineId, line]));
   const items = new Map(draft.items.map((item) => {
     categories.get(item.categoryId)!.itemIds.push(item.itemId);
+    // The budget's numbers are read from its line, which holds them.
+    const budgetLine = item.allowanceBudget && linesById.get(item.allowanceBudget.lineId);
+    const allowanceBudget = budgetLine ? {
+      allowanceBudget: {
+        lineId: budgetLine.lineId, quantityThousandths: budgetLine.quantityThousandths, unit: budgetLine.unit, unitCostCents: budgetLine.unitCostCents,
+      },
+    } : {};
     return [item.itemId, {
-      ...item, lineIds: [] as string[], overriddenCount: 0, taxableLineCount: 0,
+      ...item, ...allowanceBudget, lineIds: [] as string[], overriddenCount: 0, taxableLineCount: 0,
     }];
   }));
   const lineRows = new Map(rows.flatMap((row) => row.kind === 'line' ? [[row.lineId, row] as const] : []));
@@ -1266,7 +1289,7 @@ export const estimateOperations: readonly OperationDefinition[] = [
     name: 'estimate.import',
     tool: 'estimate_import',
     title: 'Create a job with its complete working Estimate',
-    description: 'Create a new job and its whole working Estimate together as saved revision 1, with no template rows. The estimate uses the stored units: whole cents, basis points and thousandths; send null for a value that is not known. Every field is checked before anything is saved, and a value that cannot be stored exactly as sent is refused. Needs the customer name and site address. Sending the same import again returns the same job; a different import for an existing job ID is refused with job_exists.',
+    description: 'Create a new job and its whole working Estimate together as saved revision 1, with no template rows. The estimate uses the stored units: whole cents, basis points and thousandths; send null for a value that is not known. Every field is checked before anything is saved, and a value that cannot be stored exactly as sent is refused. Needs the customer name and site address. Later edits keep an allowance budget tied to its line and a customer-furnished item at an explicit zero, or are refused with imported_scope_conflict. Sending the same import again returns the same job; a different import for an existing job ID is refused with job_exists.',
     access: 'write',
     revisioned: false,
     idempotent: true,
@@ -1282,7 +1305,7 @@ export const estimateOperations: readonly OperationDefinition[] = [
         siteLabel: { type: 'string', maxLength: maxDetailLength, description: 'Site address.' },
         estimate: {
           type: 'object',
-          description: 'The working Estimate: defaultMarkupBps, taxRateBps (or null), categories [{categoryId, code, name}], items [{itemId, categoryId, code, name, grouped?, allowance?, specification?, allowanceBudget? {quantityThousandths, unit, unitCostCents}, customerFurnished?: true}], lines [{lineId, itemId, name, unit, quantityThousandths, unitCostCents, markupBps, taxable, note?, allowance?: true}] and optional exclusions [{rowId, text, costCents?}]. Lists keep the order sent. See docs/AGENT_OPERATIONS.md.',
+          description: 'The working Estimate: defaultMarkupBps, taxRateBps (or null), categories [{categoryId, code, name}], items [{itemId, categoryId, code, name, grouped?, allowance?, specification?, allowanceBudget? {lineId, quantityThousandths, unit, unitCostCents} naming the allowance line that holds it, customerFurnished?: true}], lines [{lineId, itemId, name, unit, quantityThousandths, unitCostCents, markupBps, taxable, note?, allowance?: true}] and optional exclusions [{rowId, text, costCents?}]. Lists keep the order sent. See docs/AGENT_OPERATIONS.md.',
         },
       },
       required: ['jobId', 'customerName', 'siteLabel', 'estimate'],
