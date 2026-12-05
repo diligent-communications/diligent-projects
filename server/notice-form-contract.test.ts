@@ -37,14 +37,14 @@ function refused(answer: OperationAnswer, code: string, status: number) {
 type ContractRead = PaperFile & { preview?: ContractPacketDocument; readiness?: { customerReady: boolean; issues: string[] } };
 
 /** An accepted synthetic job with complete contract setup, including typed customer notice wording from earlier installs. */
-function setup(t: TestContext) {
+function setup(t: TestContext, business: Partial<typeof syntheticContractBusiness> = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'projects-notice-form-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   let store = createJobStore(directory);
   const call = (name: string, input: Record<string, unknown> = {}) =>
     runOperation(store, name, input, actor, () => '2026-12-05T16:00:00.000Z', () => '2026-12-05');
   const settings = ok<{ revision: number }>(call('billing.get_settings'));
-  ok(call('billing.update_settings', { baseRevision: settings.revision, requestId: 'business', business: { ...syntheticContractBusiness } }));
+  ok(call('billing.update_settings', { baseRevision: settings.revision, requestId: 'business', business: { ...syntheticContractBusiness, ...business } }));
   const { terms, defectNotice, customerNotice } = syntheticContractWording;
   ok(call('documents.load_wording', { baseRevision: 1, requestId: 'wording', pack: {
     schema: 'wording-pack/v1', source: 'Synthetic legal pack', sample: false,
@@ -188,14 +188,16 @@ test('the kept contract carries the original page unchanged after the defect not
   assert.equal(latin1(bytes).includes(acknowledgment), false);
   assert.equal(JSON.stringify(preview).includes(syntheticContractWording.customerNotice.body.slice(0, 40)), false);
   const expiration = 'December 31, 2027';
+  // The original prints its own dollar sign before each bond or deposit blank, so the amount is filled bare.
+  const bond = '30,000.00';
   assert.deepEqual(preview.noticeForm, {
     form: 'F625-030-000', revision: '12-2015', sha256: pin.sha256,
     fields: [
       { name: 'Business Name', value: syntheticContractBusiness.name },
       { name: 'Registration Number', value: syntheticContractBusiness.contractorRegistrationNumber },
-      { name: 'State Bond or Deposit Amount', value: '$30,000.00' },
+      { name: 'State Bond or Deposit Amount', value: bond },
       { name: "Expiration of Contractor's Registration", value: expiration },
-      { name: 'State Bond or Deposit to Pay Valid Claims Up To', value: '$30,000.00' },
+      { name: 'State Bond or Deposit to Pay Valid Claims Up To', value: bond },
     ],
   });
 
@@ -210,7 +212,7 @@ test('the kept contract carries the original page unchanged after the defect not
   // Nothing of ours is printed on the original page except the filled values: no footer, page number or draft mark.
   const formContent = pages[formIndex]!.content;
   const shown = [...formContent.matchAll(/\(((?:[^()\\]|\\.)*)\) Tj/g)].map((match) => match[1]);
-  assert.deepEqual(shown, [syntheticContractBusiness.name, syntheticContractBusiness.contractorRegistrationNumber, '$30,000.00', expiration, '$30,000.00']);
+  assert.deepEqual(shown, [syntheticContractBusiness.name, syntheticContractBusiness.contractorRegistrationNumber, bond, expiration, bond]);
   assert.ok(formContent.startsWith('q 1 0 0 1 0 0 cm\n/OF0 Do\nQ') || formContent.includes('q 1 0 0 1 0 0 cm /OF0 Do Q'));
 
   // Each value is drawn at its widget in the form's 12 pt Times-Roman; the customer's day, month, year stay empty.
@@ -238,6 +240,18 @@ test('the kept contract carries the original page unchanged after the defect not
   const formDict = form.value as { entries: Map<string, PdfValue> };
   assert.deepEqual(file.resolve(formDict.entries.get('BBox')), { kind: 'array', items: [0, 0, 612, 792].map((value) => ({ kind: 'number', text: String(value), value })) });
   assert.equal(latin1(bytes).includes('/Annots'), false, 'no interactive widgets or Reset button are copied');
+
+  // One dollar sign per bond or deposit blank: the original's own, printed just left of the widget. Nothing filled adds one.
+  const printedMarks = [...new TextDecoder('latin1').decode(inflate(original.content.bytes)).matchAll(/([\d.]+) ([\d.]+) Td \(\$\) Tj/g)];
+  assert.equal(printedMarks.length, 2);
+  for (const [index, name] of noticeToCustomerForm.fill.bondOrDeposit.entries()) {
+    const [x1, y1, , y2] = noticeToCustomerForm.fields.find((field) => field.name === name)!.rect;
+    const markX = Number(printedMarks[index]![1]);
+    assert.ok(markX < x1 && x1 - markX < 8 && Number(printedMarks[index]![2]) > y1 && Number(printedMarks[index]![2]) < y2, `${name} has the printed mark`);
+    const filled = draws.find((match) => Math.abs(Number(match[3]) - (x1 + 2)) < 0.01)!;
+    assert.equal(filled[5], bond, `${name} is filled bare`);
+  }
+  assert.ok(draws.every((match) => !match[5]!.includes('$')), 'no filled value carries a currency symbol');
 });
 
 test('kept contract bytes and the installed original stay byte for byte across Settings, wording, form changes and restart', (t) => {
@@ -269,4 +283,38 @@ test('kept contract bytes and the installed original stay byte for byte across S
   assert.equal(ok<{ data: { paper: { sha256: string } }; replayed: boolean }>(keep('keep')).data.paper.sha256, kept.data.paper.sha256);
   ok(call('documents.load_form', { form: 'F625-030-000', bytesBase64: pin.base64 }));
   assert.deepEqual(readFileSync(approvedFormPath(directory, noticeToCustomerForm)), Buffer.from(pin.bytes));
+});
+
+test('a business name with a WinAnsi character prints in the form field; a character the field cannot print is refused by name and nothing is kept', (t) => {
+  const pin = pinSyntheticNoticeForm(t);
+  const paperFiles = (directory: string) => (existsSync(join(directory, 'paper')) ? readdirSync(join(directory, 'paper')).sort() : []);
+
+  // U+0141 is outside the form's Times-Roman WinAnsi set: the draft and keep refuse by code and field, and nothing is kept.
+  const unsupported = setup(t, { name: 'Sample Łuk Builders' });
+  ok(unsupported.call('documents.load_form', { form: 'F625-030-000', bytesBase64: pin.base64 }));
+  const before = paperFiles(unsupported.directory);
+  const draws = readFileSync(join(unsupported.directory, 'draws.json'));
+  for (const answer of [unsupported.call('paper.contract', { jobId: unsupported.jobId, preview: true }), unsupported.keep('keep-unsupported')]) {
+    const error = refused(answer, 'contract_text_unsupported', 422);
+    assert.equal(error.message, 'The contract PDF cannot print Unicode U+0141. The source text is still saved.');
+    assert.deepEqual(error.details, { field: 'Business Name', codePoint: 0x141, unicode: 'U+0141' });
+  }
+  assert.deepEqual(paperFiles(unsupported.directory), before);
+  assert.deepEqual(readFileSync(join(unsupported.directory, 'draws.json')), draws);
+
+  // U+2019 is a WinAnsi character of the field's standard Times-Roman: it prints, and the contract is kept.
+  const name = 'Sample O’Neil Builders';
+  const curly = setup(t, { name });
+  ok(curly.call('documents.load_form', { form: 'F625-030-000', bytesBase64: pin.base64 }));
+  const draft = ok<ContractRead>(curly.call('paper.contract', { jobId: curly.jobId, preview: true }));
+  assert.equal(draft.readiness?.customerReady, true);
+  assert.equal(draft.preview!.noticeForm!.fields[0]!.value, name);
+  ok(curly.keep('keep-curly'));
+  const kept = ok<ContractRead>(curly.call('paper.contract', { jobId: curly.jobId, preview: true }));
+  const { pages } = readPages(Buffer.from(kept.bytesBase64, 'base64'));
+  const formContent = pages.find((page) => page.content.includes('/OF0 Do'))!.content;
+  // The standard font's WinAnsi encoding prints U+2019 as byte 0x92, inside the widget at full size.
+  const drawn = [...formContent.matchAll(/BT\n\/F\d+ ([\d.]+) Tf\n[\d.]+ TL\n[^\n]*\n([\d.]+) ([\d.]+) Td\n\((.*)\) Tj\nET/g)][0]!;
+  assert.equal(drawn[4], 'Sample O\x92Neil Builders');
+  assert.equal(Number(drawn[1]), 12);
 });

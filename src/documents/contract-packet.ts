@@ -786,7 +786,8 @@ export function composeContractPacket(input: ContractPacketInput): ContractPacke
       businessName: business.name,
       registrationNumber: business.contractorRegistrationNumber ?? '',
       registrationExpiration: formatIsoDate(business.contractorRegistrationExpirationDate),
-      bondOrDeposit: business.contractorBondOrDepositCents == null ? '' : formatMoney(business.contractorBondOrDepositCents),
+      // The original prints its own dollar sign before both bond or deposit blanks, so the amount is filled without one.
+      bondOrDeposit: business.contractorBondOrDepositCents == null ? '' : formatMoney(business.contractorBondOrDepositCents).replace('$', ''),
     });
     try {
       placeNoticeFormText(noticeToCustomerForm, noticeForm);

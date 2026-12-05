@@ -82,10 +82,16 @@ export function syntheticNoticeFormPdf(): Uint8Array {
   // Synthetic printed content: a heading, a ruled line under each fillable field, and a placeholder footer.
   const lines = form.fields.filter((field) => field.type === 'Tx')
     .map((field) => `${field.rect[0]} ${field.rect[1]} m ${field.rect[2]} ${field.rect[1]} l S`).join('\n');
+  // Like the agency original, the page itself prints a dollar sign ending where each bond or deposit widget begins.
+  const currencyMarks = form.fill.bondOrDeposit.map((name) => {
+    const [x1, y1] = form.fields.find((field) => field.name === name)!.rect;
+    return `BT /F1 10 Tf ${Math.round((x1 - 5.56) * 100) / 100} ${Math.round((y1 + 1) * 100) / 100} Td ($) Tj ET`;
+  });
   const content = deflateSync(encoder.encode([
     'q /GS0 gs 0.5 w 0 G',
     lines,
     'Q',
+    ...currencyMarks,
     'BT /F1 18 Tf 72 730 Td (SYNTHETIC NOTICE FORM FIXTURE) Tj ET',
     'BT /F1 9 Tf 72 40 Td (Synthetic test page. Not an agency form. F000-000-000 \\(01-2000\\)) Tj ET',
     '',

@@ -83,7 +83,10 @@ test('form text is measured with the standard Times-Roman widths, and placed ins
     const char = String.fromCharCode(code);
     assert.ok(Math.abs(measureTimesRoman(char, 12) - pdf.getTextWidth(char)) < 0.12, `width of ${JSON.stringify(char)}`);
   }
-  assert.throws(() => measureTimesRoman('Café', 12, 'Business Name'), /U\+00E9/);
+  // WinAnsi characters beyond ASCII print in the standard font with their own Times-Roman widths; others are refused.
+  assert.equal(measureTimesRoman('O’Neil Café', 12), measureTimesRoman("O'Neil Cafe", 12) + ((333 - 180) + (444 - 444)) * 12 / 1000);
+  assert.ok(Math.abs(measureTimesRoman('’éÆ€', 12) - pdf.getTextWidth('’éÆ€')) < 0.12 * 4);
+  assert.throws(() => measureTimesRoman('Łuk', 12, 'Business Name'), /U\+0141 in Business Name/);
 
   const fill = noticeFormFill(noticeToCustomerForm, {
     businessName: 'Sample Builder Co.', registrationNumber: 'SYNBLDR*001AB', registrationExpiration: 'December 31, 2027', bondOrDeposit: '$30,000.00',

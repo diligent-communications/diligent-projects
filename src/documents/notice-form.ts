@@ -1,4 +1,4 @@
-import { UnsupportedPaperText } from './paper-text.ts';
+import { UnsupportedPaperText, winAnsiExtended } from './paper-text.ts';
 import type { PdfFormField } from './pdf-page-import.ts';
 
 /**
@@ -107,6 +107,15 @@ const timesRoman = [
   556, 722, 667, 556, 611, 722, 722, 944, 722, 722, 611, 333, 278, 333, 469, 500, 333, 444, 500, 444, 500, 444, 333, 500,
   500, 278, 278, 500, 278, 778, 500, 500, 500, 500, 333, 389, 278, 500, 500, 722, 500, 500, 444, 480, 200, 480, 541,
 ];
+// Times-Roman widths for the printable WinAnsi characters beyond ASCII, in the order of winAnsiExtended, from the same metrics.
+const timesRomanExtended = [
+  500, 333, 500, 444, 1000, 500, 500, 333, 1000, 556, 333, 889, 611, 333, 333, 444, 444, 350, 500, 1000, 333, 980, 389, 333,
+  722, 444, 722, 333, 500, 500, 500, 500, 200, 500, 333, 760, 276, 500, 564, 760, 333, 400, 564, 300, 300, 333, 500, 453,
+  250, 333, 300, 310, 500, 750, 750, 750, 444, 722, 722, 722, 722, 722, 722, 889, 667, 611, 611, 611, 611, 333, 333, 333,
+  333, 722, 722, 722, 722, 722, 722, 722, 564, 722, 722, 722, 722, 722, 722, 556, 500, 444, 444, 444, 444, 444, 444, 667,
+  444, 444, 444, 444, 444, 278, 278, 278, 278, 500, 500, 500, 500, 500, 500, 500, 564, 500, 500, 500, 500, 500, 500, 500,
+  500,
+];
 const timesAscent = 683;
 const timesDescent = 217;
 const fieldPadding = 2;
@@ -117,8 +126,10 @@ export function measureTimesRoman(value: string, size: number, field?: string) {
   let units = 0;
   for (const char of value) {
     const code = char.codePointAt(0)!;
-    if (code < 32 || code > 126) throw new UnsupportedPaperText(char, field);
-    units += timesRoman[code - 32]!;
+    // The field's standard Times-Roman prints WinAnsi: ASCII and the characters of winAnsiExtended. Anything else is refused.
+    const advance = code >= 32 && code <= 126 ? timesRoman[code - 32] : timesRomanExtended[winAnsiExtended.indexOf(char)];
+    if (advance === undefined) throw new UnsupportedPaperText(char, field);
+    units += advance;
   }
   return (units * size) / 1000;
 }

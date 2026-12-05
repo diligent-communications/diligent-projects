@@ -559,6 +559,8 @@ export function composeAcceptedContract(
     if (error instanceof ContractCompositionError) {
       throw new OperationFailure(error.code, error.message, error.details);
     }
+    // A filled form value the original's field cannot print (composition measures it) is refused by name, like any contract text.
+    unsupportedContractText(error);
     throw error;
   }
 }
