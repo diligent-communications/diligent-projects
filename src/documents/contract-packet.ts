@@ -10,6 +10,7 @@ import {
   contractPaperFileName,
   contractPaperLayout,
   contractPaperReadiness,
+  formatIsoDate,
   type ContractAllowance,
   type ContractLoadedPaper,
   type ContractPaperInput,
@@ -17,6 +18,14 @@ import {
   type ContractPaperWording,
   type ContractPricing,
 } from './contract-paper.ts';
+import {
+  NoticeFormValueTooLong,
+  noticeFormFill,
+  noticeToCustomerForm,
+  placeNoticeFormText,
+  type ApprovedFormState,
+  type NoticeFormFill,
+} from './notice-form.ts';
 import { framePaper, paperFallbackFaces, paperTextHelpers, type PaperCommand } from './paper-frame.ts';
 import type { KeptDrawPaper, PaperDescription, PaperIdentity, PaperLayout, PaperLogo } from './paper.ts';
 import {
@@ -32,7 +41,7 @@ import {
   proposalPaperLayout,
   type ProposalPaperDocument,
 } from './proposal-paper.ts';
-import { renderPaperFrame } from './render-paper.ts';
+import { renderPaperFrame, type ReadApprovedForm } from './render-paper.ts';
 import { papers as wordingPapers } from './wording.ts';
 
 export const contractPacketLayout = { name: 'contract-composed', version: 1 } as const;
@@ -60,6 +69,7 @@ export type ContractCompositionErrorCode =
   | 'logo_conflict'
   | 'wording_invalid'
   | 'contract_not_ready'
+  | 'notice_form_value_too_long'
   | 'composed_document_invalid';
 
 export class ContractCompositionError extends Error {
@@ -111,6 +121,11 @@ export type ContractPacketInput = {
   /** Loaded contract terms and Washington notices (synthetic placeholders in repository tests). */
   wording?: ContractPaperWording | null;
   customerNoticeReceiptStatement?: string;
+  /**
+   * The install's copy of the approved L&I Notice to Customer original. When given, the original page is placed after
+   * the construction defect notice with only its designated fields filled, in place of the typed notice section.
+   */
+  noticeForm?: ApprovedFormState;
   /** When true, throws ContractCompositionError('contract_not_ready') if required wording or setup is missing or sample. */
   requireCustomerReady?: boolean;
 };
@@ -138,6 +153,11 @@ export type ContractPacketDocument = {
   contract: PaperDescription;
   /** Immutable frozen Condensed proposal preview representation appended behind the notices. */
   proposal: ProposalPaperDocument;
+  /**
+   * The approved L&I Notice to Customer original placed after the construction defect notice, with the values frozen
+   * into its designated fields. Absent on contracts kept before the original was supported.
+   */
+  noticeForm?: NoticeFormFill;
 };
 
 const mediumDate = new Intl.DateTimeFormat('en-US', { dateStyle: 'medium', timeZone: 'UTC' });
@@ -728,6 +748,7 @@ function prepareContractInput(input: ContractPacketInput): {
     ...(input.customerNoticeReceiptStatement !== undefined
       ? { customerNoticeReceiptStatement: input.customerNoticeReceiptStatement }
       : {}),
+    ...(input.noticeForm !== undefined ? { noticeForm: input.noticeForm } : {}),
     mode: 'accepted',
     requireCustomerReady: false,
   };
@@ -758,6 +779,24 @@ export function composeContractPacket(input: ContractPacketInput): ContractPacke
 
   const contract = contractPaper(contractInput);
   const frozenProposal = structuredClone(proposal);
+  let noticeForm: NoticeFormFill | undefined;
+  if (input.noticeForm?.state === 'verified') {
+    const { business } = contractInput;
+    noticeForm = noticeFormFill(noticeToCustomerForm, {
+      businessName: business.name,
+      registrationNumber: business.contractorRegistrationNumber ?? '',
+      registrationExpiration: formatIsoDate(business.contractorRegistrationExpirationDate),
+      bondOrDeposit: business.contractorBondOrDepositCents == null ? '' : formatMoney(business.contractorBondOrDepositCents),
+    });
+    try {
+      placeNoticeFormText(noticeToCustomerForm, noticeForm);
+    } catch (error) {
+      if (error instanceof NoticeFormValueTooLong) {
+        throw new ContractCompositionError('notice_form_value_too_long', error.message, { form: noticeToCustomerForm.formNumber, field: error.field });
+      }
+      throw error;
+    }
+  }
   const mark = contract.mark === 'DRAFT' || contract.mark === 'SAMPLE' ? contract.mark : undefined;
 
   return {
@@ -780,6 +819,7 @@ export function composeContractPacket(input: ContractPacketInput): ContractPacke
     },
     contract,
     proposal: frozenProposal,
+    ...(noticeForm ? { noticeForm } : {}),
   };
 }
 
@@ -881,11 +921,12 @@ export function frameContractPacket(
     || paper.contract.layout?.version !== contractPaperLayout.version
     || paper.contract.pageNumbers !== 'continuous'
     || !Array.isArray(paper.contract.sections)
-    || paper.contract.sections.length !== 4
+    || paper.contract.sections.length !== (paper.noticeForm === undefined ? 4 : 3)
     || !paper.contract.sections.every((section) => section.kind === 'flow')
   ) {
     throw new ContractCompositionError('composed_document_invalid', 'Composed contract sections are invalid or incomplete.');
   }
+  const noticeFormPage = paper.noticeForm === undefined ? undefined : frameNoticeForm(paper.noticeForm);
   if (
     !isRecord(paper.proposal)
     || paper.proposal.layout?.name !== proposalPaperLayout.name
@@ -915,8 +956,9 @@ export function frameContractPacket(
 
   const tools = paperTextHelpers(textMode);
   const contractCount = contractFramed.pages.length;
+  const formCount = noticeFormPage ? 1 : 0;
   const proposalCount = proposalFramed.pages.length;
-  const totalPages = contractCount + proposalCount;
+  const totalPages = contractCount + formCount + proposalCount;
 
   // Renumber contract pages continuously across the combined packet (1..C of C+P).
   const contractPages: PaperCommand[][] = contractFramed.pages.map((page, index) => {
@@ -969,7 +1011,7 @@ export function frameContractPacket(
     if (!match || Number(match[1]) !== index + 1 || Number(match[2]) !== proposalCount) {
       throw new ContractCompositionError('composed_document_invalid', `Appended proposal page ${index + 1} footer (${last.value}) could not be renumbered.`);
     }
-    const nextTag = `Accepted proposal / ${contractCount + index + 1} of ${totalPages}`;
+    const nextTag = `Accepted proposal / ${contractCount + formCount + index + 1} of ${totalPages}`;
     const { runs: _runs, ...rest } = last;
     const updatedFooter: Extract<PaperCommand, { kind: 'text' }> = {
       ...rest,
@@ -987,8 +1029,36 @@ export function frameContractPacket(
   return {
     width: 612,
     height: 792,
-    pages: [...contractPages, ...proposalPages],
+    // The approved original carries its own layout and footer: nothing is added to it, not even a draft mark.
+    pages: [...contractPages, ...(noticeFormPage ? [noticeFormPage] : []), ...proposalPages],
   };
+}
+
+function frameNoticeForm(fill: NoticeFormFill): PaperCommand[] {
+  const form = noticeToCustomerForm;
+  const expected = form.fields.filter((field) => Object.values(form.fill).some((names) => names.includes(field.name)));
+  if (
+    !isRecord(fill)
+    || fill.form !== form.formNumber
+    || fill.revision !== form.revision
+    || typeof fill.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(fill.sha256)
+    || !Array.isArray(fill.fields)
+    || fill.fields.length !== expected.length
+    || !fill.fields.every((field, index) => isRecord(field) && field.name === expected[index]!.name && typeof field.value === 'string')
+  ) {
+    throw new ContractCompositionError('composed_document_invalid', `Composed ${form.formNumber} field values are invalid.`);
+  }
+  let fields;
+  try {
+    fields = placeNoticeFormText(form, fill);
+  } catch (error) {
+    if (error instanceof NoticeFormValueTooLong) {
+      throw new ContractCompositionError('notice_form_value_too_long', error.message, { form: form.formNumber, field: error.field });
+    }
+    throw error;
+  }
+  const [, , width, height] = form.box;
+  return [{ kind: 'form', x: 0, y: 0, width, height, form: form.formNumber, revision: form.revision, sha256: fill.sha256, fields }];
 }
 
 /** Render the composed contract packet PDF through the shared renderPaperFrame / pdfWriter kit. */
@@ -1000,6 +1070,7 @@ export function renderContractPacket(
   options?: {
     textMode?: PaperTextMode;
     readFallbackFont?: (font: PaperFallbackFont) => Uint8Array;
+    readApprovedForm?: ReadApprovedForm;
   },
 ): Uint8Array {
   const framed = frameContractPacket(paper, options?.textMode);
@@ -1009,7 +1080,7 @@ export function renderContractPacket(
       `The contract packet requires fallback font(s) (${neededFaces.join(', ')}) for non-WinAnsi text; pass readFallbackFont.`,
     );
   }
-  return renderPaperFrame(Engine, framed, identity, font, paper.letterhead.logo, options?.readFallbackFont);
+  return renderPaperFrame(Engine, framed, identity, font, paper.letterhead.logo, options?.readFallbackFont, options?.readApprovedForm);
 }
 
 /** Deterministic PDF identity derived from the immutable composed contract packet content. */

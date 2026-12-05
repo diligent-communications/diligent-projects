@@ -17,6 +17,10 @@ import { billingStoreFor } from './billing-store.ts';
 import { drawsStoreFor } from './draws-store.ts';
 import { createJobStore, type JobStore } from './job-store.ts';
 import { runOperation, type OperationAnswer } from './operations.ts';
+import { loadSyntheticNoticeForm, useSyntheticNoticeForm } from '../checks/approved-form-fixture.ts';
+import { after as noticeFormAfter, before as noticeFormBefore } from 'node:test';
+
+useSyntheticNoticeForm({ before: noticeFormBefore, after: noticeFormAfter });
 
 const template = JSON.parse(readFileSync(new URL('../src/estimate/template.json', import.meta.url), 'utf8')) as EstimateTemplate;
 const agent: Actor = { kind: 'agent', label: 'Synthetic agent' };
@@ -69,6 +73,7 @@ function prepareJob(store: JobStore, jobId: string, { adjust, final, cycles = 1 
         'contract.customer_notice': { title: customerNotice.title, citation: customerNotice.citation, body: customerNotice.body, note: customerNotice.note },
       },
     } }));
+    loadSyntheticNoticeForm(settings);
   }
   const estimateRevision = 1;
   ok(call('estimate.accept', { estimateRevision, requestId: 'accept', contingencyCents: 5000 }));

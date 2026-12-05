@@ -28,6 +28,10 @@ import { drawsStoreFor } from './draws-store.ts';
 import { catchUpInvoicePapers, catchUpStandalonePapers } from './paper-operations.ts';
 import { paperStore } from './paper-store.ts';
 import { crc32, planZip } from './zip.ts';
+import { loadSyntheticNoticeForm, useSyntheticNoticeForm } from '../checks/approved-form-fixture.ts';
+import { after as noticeFormAfter, before as noticeFormBefore } from 'node:test';
+
+useSyntheticNoticeForm({ before: noticeFormBefore, after: noticeFormAfter });
 
 const actor = { kind: 'agent', label: 'Synthetic backup test' } as const;
 const at = '2026-12-01T20:00:00.000Z';
@@ -927,6 +931,7 @@ test('backup preserves kept contract PDF + preview, restores without the rendere
       },
     },
   }));
+  loadSyntheticNoticeForm(api.call);
   ok(api.call('job.create', { jobId, customerName: 'Synthetic Contract Owner', siteLabel: '100 Backup Cedar Ln' }));
   let rev = ok<{ revision: number }>(api.call('estimate.start', { jobId, baseRevision: 1, requestId: 'est-start' })).revision;
   rev = ok<{ revision: number }>(api.call('estimate.set_tax_rate', { jobId, baseRevision: rev, requestId: 'est-tax', taxRateBps: 825 })).revision;

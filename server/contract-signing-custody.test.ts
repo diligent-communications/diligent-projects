@@ -8,6 +8,10 @@ import { drawsStoreFor } from './draws-store.ts';
 import { createJobStore } from './job-store.ts';
 import { httpStatus, runOperation, type OperationAnswer } from './operations.ts';
 import type { PaperFile } from '../src/documents/paper.ts';
+import { loadSyntheticNoticeForm, useSyntheticNoticeForm } from '../checks/approved-form-fixture.ts';
+import { after as noticeFormAfter, before as noticeFormBefore } from 'node:test';
+
+useSyntheticNoticeForm({ before: noticeFormBefore, after: noticeFormAfter });
 
 const actor = { kind: 'agent', label: 'Synthetic signing custody test' } as const;
 const fixedNow = '2026-12-03T16:00:00.000Z';
@@ -79,6 +83,7 @@ function setupContractReadyStore(directory: string, jobId: string) {
     requestId: `wording-${jobId}`,
     pack: wordingPack(),
   }));
+  loadSyntheticNoticeForm(call);
 
   ok(call('job.create', { jobId, customerName: 'Synthetic Family', siteLabel: '742 Cedar Lane' }));
   let rev = ok<{ revision: number }>(call('estimate.start', { jobId, baseRevision: 1, requestId: `start-${jobId}` })).revision;
@@ -277,6 +282,7 @@ test('contract.record_signed binds verified kept contract paper, preserves it ac
       requestId: 'wording-edit-after',
       pack: wordingPack('Completely changed synthetic legal terms.'),
     }));
+    loadSyntheticNoticeForm(call);
 
     const keptAfter = ok<PaperFile>(call('paper.contract', { jobId, revision: estimateRevision }));
     assert.equal(keptAfter.sha256, kept.data.paper.sha256);
@@ -345,6 +351,7 @@ test('stale same-revision reacceptance refuses signing and historical paper.cont
       requestId: 'wording-2',
       pack: wordingPack('Updated synthetic contract terms for same-revision reacceptance.'),
     }));
+    loadSyntheticNoticeForm(call);
     const accept2 = ok<{ revision: number }>(call('estimate.accept', {
       jobId,
       estimateRevision,
@@ -590,6 +597,7 @@ test('live unbound signing refuses contract.keep_paper with 409 contract_already
       requestId: 'wording-distinct-packet',
       pack: wordingPack('Distinct synthetic contract terms for same-revision reacceptance.'),
     }));
+    loadSyntheticNoticeForm(call);
     const accept2 = ok<{ revision: number }>(call('estimate.accept', {
       jobId,
       estimateRevision,

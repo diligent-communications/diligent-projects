@@ -15,6 +15,8 @@ import {
   type ContractPacketDocument,
 } from '../src/documents/contract-packet.ts';
 import type { ContractPaperReadiness, ContractPaperWording } from '../src/documents/contract-paper.ts';
+import { noticeToCustomerForm } from '../src/documents/notice-form.ts';
+import { approvedFormState, approvedFormUnavailable, readApprovedFormPage } from './approved-form-store.ts';
 import { drawInvoicePaper, drawInvoicePaperFileName, drawInvoicePaperIdentity, drawInvoiceTextMode } from '../src/documents/draw-invoice-paper.ts';
 import { drawPaper, drawPaperFileName, drawPaperIdentity } from '../src/documents/draw-paper.ts';
 import { invoicePaper, invoicePaperFileName, invoicePaperIdentity, invoiceTextMode } from '../src/documents/invoice-paper.ts';
@@ -445,13 +447,14 @@ function unsupportedContractText(error: unknown) {
   }
 }
 
-function renderContractFile(paper: ContractPacketDocument, fileName: string): PaperFile {
+function renderContractFile(directory: string, paper: ContractPacketDocument, fileName: string): PaperFile {
   try {
     const engine = load('jspdf') as { jsPDF: typeof jsPDF };
     font ??= readFileSync(new URL('../src/documents/fonts/AlexBrush-Regular.ttf', import.meta.url));
     const textMode = contractPacketTextMode(paper);
+    const readApprovedForm = (sha256: string) => readApprovedFormPage(directory, noticeToCustomerForm, sha256);
     const bytes = Buffer.from(
-      renderContractPacket(engine.jsPDF, paper, contractPacketIdentity(paper), font, { textMode, readFallbackFont }),
+      renderContractPacket(engine.jsPDF, paper, contractPacketIdentity(paper), font, { textMode, readFallbackFont, readApprovedForm }),
     );
     return {
       fileName,
@@ -463,6 +466,7 @@ function renderContractFile(paper: ContractPacketDocument, fileName: string): Pa
     };
   } catch (error) {
     unsupportedContractText(error);
+    if (error instanceof OperationFailure) throw error;
     if (error instanceof ContractCompositionError) {
       throw new OperationFailure(error.code, error.message, error.details);
     }
@@ -530,8 +534,10 @@ export function composeAcceptedContract(
   const proposalPreview = files.readProposalPreview(entry.proposalPaper);
   const { business, logo } = paperProfile(store);
   const wording = loadedContractWording(store, now);
+  const noticeForm = approvedFormState(store.directory, noticeToCustomerForm);
   try {
     const composed = composeContractPacket({
+      noticeForm,
       accepted: {
         estimateRevision: entry.estimateRevision,
         acceptedAt: entry.acceptedAt,
@@ -628,12 +634,16 @@ export function keepContractPaper(
   now: string,
   options: Omit<ContractComposeOptions, 'requireCustomerReady'>,
 ): KeptContractReceipt {
+  // The kept contract carries the approved L&I original. Refuse by name, before composing, when this install's copy
+  // is missing or is not that original: nothing is kept.
+  const noticeForm = approvedFormState(store.directory, noticeToCustomerForm);
+  if (noticeForm.state !== 'verified') throw approvedFormUnavailable(noticeToCustomerForm, noticeForm, ' Nothing was kept.');
   const { composed, proposalPaper } = composeAcceptedContract(store, jobId, entry, now, {
     ...options,
     requireCustomerReady: true,
   });
   const fileName = contractPacketFileName(jobId, false);
-  const rendered = renderContractFile(composed, fileName);
+  const rendered = renderContractFile(store.directory, composed, fileName);
   const reference: KeptDrawPaper = { sha256: rendered.sha256, previewSha256: previewDigest(composed) };
   const binding: ContractPaperBinding = {
     jobId,
@@ -783,7 +793,7 @@ export const paperWorkflow: Workflow = {
     packet_digest_mismatch: 422, legacy_packet_unsupported: 422, mixed_pricing_unsupported: 422, cost_plus_allowances_unsupported: 422,
     cost_plus_fee_missing: 422, cost_plus_fee_ambiguous: 422, cost_plus_lines_mismatch: 422, allowance_mismatch: 422,
     proposal_damaged: 422, proposal_mismatch: 422, logo_conflict: 422, wording_invalid: 422, acceptance_invalid: 422,
-    composed_document_invalid: 422, details_required: 409, estimate_not_started: 409, accepted_revision_unavailable: 409,
+    composed_document_invalid: 422, notice_form_unavailable: 409, notice_form_value_too_long: 422, details_required: 409, estimate_not_started: 409, accepted_revision_unavailable: 409,
     forbidden: 403, billing_save_busy: 423, wording_not_loaded: 409, wording_is_sample: 409,
     waiver_confirmation_changed: 409, waiver_already_kept: 409, waiver_receipt_changed: 409,
     waiver_source_damaged: 503, waiver_source_ineligible: 422, waiver_payment_unconfirmed: 422,
@@ -1024,7 +1034,7 @@ export const paperWorkflow: Workflow = {
         requireCustomerReady: false,
       });
       const file = sourced(
-        renderContractFile(composed, contractPacketFileName(jobId, true)),
+        renderContractFile(context.store.directory, composed, contractPacketFileName(jobId, true)),
         { ...acceptedSource(jobId, entry), status: 'working' },
       );
       return {

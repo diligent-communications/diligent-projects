@@ -19,6 +19,10 @@ import { syntheticContractBusiness, syntheticContractWording } from '../checks/c
 import { canonicalJson, readEstimateSnapshot, snapshotDifferences, type Actor, type JobSnapshot, type LocalRecord } from '../src/jobs/revision.ts';
 import { createJobStore, type JobStore } from './job-store.ts';
 import { catalogView, checkAppCreate, estimateOperations, httpStatus, operations, OperationFailure, runOperation, saveAppSnapshot, storeDocument, type OperationAnswer } from './operations.ts';
+import { loadSyntheticNoticeForm, useSyntheticNoticeForm } from '../checks/approved-form-fixture.ts';
+import { after as noticeFormAfter, before as noticeFormBefore } from 'node:test';
+
+useSyntheticNoticeForm({ before: noticeFormBefore, after: noticeFormAfter });
 
 const templateText = readFileSync(new URL('../src/estimate/template.json', import.meta.url), 'utf8');
 const templateOnDisk = JSON.parse(templateText) as EstimateTemplate;
@@ -330,6 +334,7 @@ test('the preview of a saved revision is the app\'s pinned preview of that revis
   ok(call('documents.load_wording', { baseRevision: 1, requestId: 'preview-wording',
     pack: { schema: 'wording-pack/v1', source: 'Synthetic', papers: { 'contract.terms': { body: 'Proposed charge {contractAmount} for {customer}.' } } },
   }));
+  loadSyntheticNoticeForm(call);
   ok(call('billing.update_settings', {
     baseRevision: 1, requestId: 'preview-settings',
     business: { ...business, signerName: 'Synthetic Signer', signerTitle: 'Manager' },
@@ -467,6 +472,7 @@ test('reaccepting owner items refreshes the Draw budget from the kept proposal w
       'contract.customer_notice': { title: customerNotice.title, citation: customerNotice.citation, body: customerNotice.body, note: customerNotice.note },
     },
   } }));
+  loadSyntheticNoticeForm(settings);
   let estimateRevision = revisionOf(call('estimate.put_line', {
     baseRevision: 1, requestId: 'price-fixture', lineId: 'fixture', quantityThousandths: 1000, unitCostCents: 15000,
   }));
@@ -566,6 +572,7 @@ test('accepted owner adjustment clears $25 once, returns exactly $250, and prese
       'contract.customer_notice': { title: customerNotice.title, citation: customerNotice.citation, body: customerNotice.body, note: customerNotice.note },
     },
   } }));
+  loadSyntheticNoticeForm(settings);
   const estimateRevision = 1;
   ok(call('estimate.accept', { estimateRevision, requestId: 'accept', contingencyCents: 5000 }));
   const { digest: packetDigest } = ok(call('estimate.lock_status')).packet as Packet;

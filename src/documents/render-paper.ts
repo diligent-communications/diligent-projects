@@ -3,9 +3,12 @@ import { framePaper, gray } from './paper-frame.ts';
 import { grayscaleLogo } from './paper-logo.ts';
 import type { PaperDescription, PaperIdentity, PaperLogo } from './paper.ts';
 import type { PaperFallbackFont, PaperTextMode } from './paper-text.ts';
+import type { ImportedPdfPage } from './pdf-page-import.ts';
 import { pdfWriter } from './pdf-writer.ts';
 
 type ReadFallbackFont = (font: PaperFallbackFont) => Uint8Array;
+/** The verified original page for an approved form, by the SHA-256 of the original PDF. */
+export type ReadApprovedForm = (sha256: string) => ImportedPdfPage;
 
 export function renderPaper(Engine: typeof jsPDF, paper: PaperDescription, identity: PaperIdentity, font: Uint8Array,
   options?: { textMode: PaperTextMode; readFallbackFont: ReadFallbackFont }) {
@@ -13,7 +16,7 @@ export function renderPaper(Engine: typeof jsPDF, paper: PaperDescription, ident
 }
 
 export function renderPaperFrame(Engine: typeof jsPDF, { width, height, pages }: ReturnType<typeof framePaper>,
-  identity: PaperIdentity, font: Uint8Array, paperLogo?: PaperLogo, readFallbackFont?: ReadFallbackFont) {
+  identity: PaperIdentity, font: Uint8Array, paperLogo?: PaperLogo, readFallbackFont?: ReadFallbackFont, readApprovedForm?: ReadApprovedForm) {
   const writer = pdfWriter(Engine, { width, height, identity, font, scriptName: 'AlexBrush', readFallbackFont,
     orientation: width > height ? 'landscape' : 'portrait' });
   const logo = paperLogo ? grayscaleLogo(paperLogo) : undefined;
@@ -38,6 +41,11 @@ export function renderPaperFrame(Engine: typeof jsPDF, { width, height, pages }:
         case 'fill': writer.rect(x, y, command.width, command.height, gray[command.ink ?? 'band'], true); break;
         case 'box': writer.rect(x, y, command.width, command.height, gray[command.ink ?? 'dark'], false); break;
         case 'logo': writer.image(logo!, 'PNG', x, y, command.width, command.height, 'letterhead', 'FAST'); break;
+        case 'form': {
+          if (!readApprovedForm) throw new Error(`The original ${command.form} page is needed to make this PDF.`);
+          writer.importedPage(readApprovedForm(command.sha256), command.fields);
+          break;
+        }
       }
     }
   }

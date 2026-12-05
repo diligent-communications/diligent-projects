@@ -1,6 +1,7 @@
 import type { Business } from '../billing/model.ts';
 import { formatMoney, formatRate } from '../draws/model.ts';
 import { sha256Hex } from '../draws/packet.ts';
+import { approvedFormIssue, approvedFormName, noticeToCustomerForm, type ApprovedFormState } from './notice-form.ts';
 import type { PaperDescription, PaperFlowBlock, PaperIdentity, PaperLogo, PaperSection } from './paper.ts';
 
 export const contractPaperLayout = { name: 'contract-packet', version: 1 } as const;
@@ -76,6 +77,12 @@ export type ContractPaperInput = {
   attachedProposal?: ContractAttachedProposal | null;
   /** Optional custom receipt line for the Notice to Customer. */
   customerNoticeReceiptStatement?: string;
+  /**
+   * The install's copy of the approved L&I Notice to Customer original. When given, the original page replaces the
+   * typed Notice to Customer section (the caller places it after the construction defect notice) and the typed
+   * customer notice wording is no longer read. Left out, the earlier typed section is laid out as before.
+   */
+  noticeForm?: ApprovedFormState;
   mode?: 'accepted' | 'draft';
   /** When true, throws if draft state, sample wording, or missing required setup prevents customer-ready output. */
   requireCustomerReady?: boolean;
@@ -90,7 +97,7 @@ export type ContractPaperReadiness = {
 
 const longDate = new Intl.DateTimeFormat('en-US', { dateStyle: 'long', timeZone: 'UTC' });
 
-function formatIsoDate(value: string | null | undefined): string {
+export function formatIsoDate(value: string | null | undefined): string {
   const trimmed = value?.trim() ?? '';
   if (!trimmed) return '';
   if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
@@ -191,7 +198,7 @@ export function contractPaperReadiness(input: ContractPaperInput): ContractPaper
 
   const terms = input.wording?.terms;
   const defectNotice = input.wording?.defectNotice;
-  const customerNotice = input.wording?.customerNotice;
+  const customerNotice = input.noticeForm === undefined ? input.wording?.customerNotice : undefined;
   const sample = Boolean(terms?.sample || defectNotice?.sample || customerNotice?.sample);
 
   if (!terms?.body.trim()) issues.push('Contract terms are not loaded in Settings > Documents.');
@@ -200,7 +207,10 @@ export function contractPaperReadiness(input: ContractPaperInput): ContractPaper
   if (!defectNotice?.body.trim()) issues.push('Construction defect notice (RCW 64.50.050) is not loaded in Settings > Documents.');
   else if (defectNotice.sample) issues.push('Construction defect notice uses sample wording and is not customer-ready.');
 
-  if (!customerNotice?.body.trim()) issues.push('Notice to Customer (RCW 18.27.114) is not loaded in Settings > Documents.');
+  if (input.noticeForm !== undefined) {
+    const formIssue = approvedFormIssue(noticeToCustomerForm, input.noticeForm);
+    if (formIssue) issues.push(formIssue);
+  } else if (!customerNotice?.body.trim()) issues.push('Notice to Customer (RCW 18.27.114) is not loaded in Settings > Documents.');
   else if (customerNotice.sample) issues.push('Notice to Customer uses sample wording and is not customer-ready.');
 
   if (!input.business.contractorRegistrationNumber?.trim()) {
@@ -503,6 +513,27 @@ export function contractPaper(input: ContractPaperInput): PaperDescription {
     blocks: customerNoticeBlocks,
   };
 
+  // With the approved original in use, a verified copy is placed by the composed packet as its own page. A missing or
+  // unusable copy keeps a readiness page in its place on the draft, never a retyped notice.
+  const noticeFormIssue = input.noticeForm === undefined ? undefined : approvedFormIssue(noticeToCustomerForm, input.noticeForm);
+  const noticeFormSection: PaperSection | undefined = noticeFormIssue === undefined ? undefined : {
+    kind: 'flow',
+    sectionLabel: 'Notice to Customer',
+    continuationTitle: 'Notice to Customer (continued)',
+    header: {
+      title: 'Notice to Customer',
+      ...(headerLabel ? { label: headerLabel } : {}),
+      detail: { text: `${noticeToCustomerForm.publisher} form ${noticeToCustomerForm.formNumber}`, face: 'plain' },
+    },
+    footer,
+    blocks: [{
+      kind: 'banner',
+      heading: 'Notice to Customer form not ready',
+      items: [noticeFormIssue, `Load the original ${approvedFormName(noticeToCustomerForm)} PDF into this install before preparing a customer-ready agreement.`],
+    }],
+  };
+  const noticeSections = input.noticeForm === undefined ? [customerNoticeSection] : noticeFormSection ? [noticeFormSection] : [];
+
   // Preserve the supplied immutable proposal sections without mutating them.
   const proposalSections = attachedSections.map((section): PaperSection => ({
     ...section,
@@ -531,7 +562,7 @@ export function contractPaper(input: ContractPaperInput): PaperDescription {
       coverSection,
       termsSection,
       defectSection,
-      customerNoticeSection,
+      ...noticeSections,
       ...proposalSections,
     ],
   };
