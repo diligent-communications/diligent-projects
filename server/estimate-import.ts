@@ -31,7 +31,7 @@ type Value = Record<string, unknown>;
 const payloadKeys = { required: ['defaultMarkupBps', 'taxRateBps', 'categories', 'items', 'lines'], optional: ['exclusions'] };
 const categoryKeys = { required: ['categoryId', 'code', 'name'], optional: [] };
 const itemKeys = { required: ['itemId', 'categoryId', 'code', 'name'], optional: ['grouped', 'allowance', 'specification', 'allowanceBudget', 'customerFurnished'] };
-const lineKeys = { required: ['lineId', 'itemId', 'name', 'unit', 'quantityThousandths', 'unitCostCents', 'markupBps', 'taxable'], optional: ['note', 'allowance'] };
+const lineKeys = { required: ['lineId', 'itemId', 'name', 'unit', 'quantityThousandths', 'unitCostCents', 'markupBps', 'taxable'], optional: ['note', 'allowance', 'markupMicroPercent'] };
 const budgetKeys = { required: ['lineId', 'quantityThousandths', 'unit', 'unitCostCents'], optional: [] };
 const exclusionKeys = { required: ['rowId', 'text'], optional: ['costCents'] };
 
@@ -58,6 +58,15 @@ function whole(value: unknown, where: string, nullable: boolean): number | null 
   if (value === null && nullable) return null;
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
     invalid(where, `must be a whole number of at least 0${nullable ? ', or null' : ''}; it cannot be rounded`);
+  }
+  return value;
+}
+
+function exactMarkup(line: Value, where: string): number {
+  if (line.markupBps !== null) invalid(`${where} markupMicroPercent`, 'is the line’s only markup: send markupBps null beside it');
+  const value = line.markupMicroPercent;
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    invalid(`${where} markupMicroPercent`, 'must be a whole number of millionths of a percent; it cannot be rounded');
   }
   return value;
 }
@@ -194,6 +203,8 @@ export function buildImportedSnapshot(
       unitCostCents: whole(line.unitCostCents, `${where} unitCostCents`, true),
       markupBps: whole(line.markupBps, `${where} markupBps`, true),
       taxable: bool(line.taxable, `${where} taxable`),
+      // An exact line rate finer than a basis point is the line's one rate; markupBps is null beside it.
+      ...(Object.hasOwn(line, 'markupMicroPercent') ? { markupMicroPercent: exactMarkup(line, where) } : {}),
     };
     draft = apply(where, () => putLine(draft, sent));
     const saved = draft.lines.at(-1)!;

@@ -12,6 +12,7 @@ import {
   EstimateInputError,
   formatCents,
   formatMarkup,
+  formatMarkupMicroPercent,
   formatQuantity,
   manualCostBaseline,
   manualCostTextUnapplied,
@@ -24,7 +25,7 @@ import {
   type LineTableRow,
 } from '../estimate/model';
 import { commitQuantityText, pendingQuantityCommits, quantityEditUnresolved, quantityFieldAfterTyping, reconcileManualCostField, reconcileQuantityField, refusedQuantityField, savePendingQuantities, visiblePendingEdits, withoutPendingLines, type PendingQuantitySave, type ManualCostField, type PendingEstimateEdits, type QuantityField } from '../estimate/quantity-input';
-import { applyEstimateEdit, estimateEditMessage, parseEstimatePercent, parseEstimateUnitCost, siblingPosition, type EstimateEdit } from '../estimate/estimate-input';
+import { applyEstimateEdit, estimateEditMessage, parseEstimateLineMarkup, parseEstimatePercent, parseEstimateUnitCost, siblingPosition, type EstimateEdit } from '../estimate/estimate-input';
 import { CellInput, CellMessage, RowEndButton, SheetKeysContext } from '../grid/cells';
 import { RefusalRevertMessage, TypedRevertMessage } from './TypedRevertMessage';
 import { keyAction } from '../grid/keys';
@@ -39,6 +40,12 @@ import { findScheduleTemplate, scheduleTemplates } from '../schedule/templates';
 import type { JobDocument } from '../jobs/revision';
 import { chooseEstimateSort, contractOrder, editProposalRow, estimateAddKey, estimateColumns, estimateNarrow, estimatePhoneColumns, estimatePhoneValue, estimateSheetRows, estimateShowOptions, estimateSortOptions, keepPendingItems, lineIdOfKey, lineKey, type EstimateSheetRow, type EstimateShow, type EstimateSort, type ProposalField, type ProposalSheetRow } from './estimate-sheet';
 import { ProposalPane, ProposalPlans } from './ProposalPane';
+
+/** The line's own markup as text, with every decimal place an exact line rate has, or '' when it follows the default. */
+function lineOwnMarkup(row: { lineMarkupBps: number | null; lineMarkupMicroPercent?: number }): string {
+  if (row.lineMarkupMicroPercent !== undefined) return formatMarkupMicroPercent(row.lineMarkupMicroPercent);
+  return row.lineMarkupBps === null ? '' : formatMarkup(row.lineMarkupBps);
+}
 
 function money(cents: number | null, status?: string) {
   if (status === 'out_of_range') return <span>Out of range</span>;
@@ -460,7 +467,7 @@ export function EstimateScreen({
     if (column === 'item') return { kind: 'renameLine', id: lineId, name: text };
     const field = column === 'unit' ? { unit: text }
       : column === 'unitCost' ? { unitCostCents: parseEstimateUnitCost(text) }
-        : { markupBps: parseEstimatePercent(text) };
+        : parseEstimateLineMarkup(text);
     return { kind: 'putLine', entry: { lineId, ...field } };
   }
 
@@ -1068,7 +1075,7 @@ export function EstimateScreen({
     const editMessages = ['item', 'unit', 'unitCost', 'markup', 'tax'].map((column) => fieldMessage(row.key, column));
     const actions = rowActions(row, 'sheet');
     const unitCost = line.unitCostCents === null ? '' : formatCents(line.unitCostCents);
-    const markup = row.lineMarkupBps === null ? '' : formatMarkup(row.lineMarkupBps);
+    const markup = lineOwnMarkup(row);
     const effectiveMarkup = formatMarkup(row.defaultMarkupBps);
     // A manual cost typed in the pane and not applied, or refused, shows on its own row too, whichever line the pane
     // is on: the mark on the Helper cell, and the message with Revert under the item name.
@@ -1117,7 +1124,7 @@ export function EstimateScreen({
         unitCost: <div className="cell cell-money">{amountLocked ? money(line.unitCostCents) : editField(row, 'unitCost', `${line.name} unit cost`, unitCost)}</div>,
         cost: <div className="cell cell-money">{money(line.projection.usedCostCents)}</div>,
         markup: line.ownerSupplied ? undefined : <div className="cell cell-money">{amountLocked
-          ? <span className={row.lineMarkupBps === null ? 'helper-word' : undefined}>{markup || effectiveMarkup}</span>
+          ? <span className={markup === '' ? 'helper-word' : undefined}>{markup || effectiveMarkup}</span>
           : editField(row, 'markup', `${line.name} markup`, markup, effectiveMarkup)}</div>,
         tax: line.ownerSupplied ? undefined : <div className="cell estimate-tax-cell"><EstimateTaxTick row={row.key} label={`${line.name} Tax`} checked={line.taxable}
           locked={amountLocked} toggle={() => saveTaxTick(row.key, [line.lineId], !line.taxable)} /></div>,
@@ -1271,11 +1278,11 @@ export function EstimateScreen({
                 {paneField(paneLine, 'unit', 'Unit', paneLine.line.unit)}
                 {paneField(paneLine, 'unitCost', 'Unit cost', paneLine.line.unitCostCents === null ? '' : formatCents(paneLine.line.unitCostCents))}
                 {!paneLine.line.ownerSupplied && <>
-                  {paneField(paneLine, 'markup', 'Markup', paneLine.lineMarkupBps === null ? '' : formatMarkup(paneLine.lineMarkupBps), formatMarkup(paneLine.defaultMarkupBps))}
-                  <button type="button" className="button" aria-pressed={paneLine.lineMarkupBps === null} onClick={() => {
+                  {paneField(paneLine, 'markup', 'Markup', lineOwnMarkup(paneLine), formatMarkup(paneLine.defaultMarkupBps))}
+                  <button type="button" className="button" aria-pressed={lineOwnMarkup(paneLine) === ''} onClick={() => {
                     const key = fieldKey(paneLine.key, 'markup');
                     try {
-                      if (paneLine.lineMarkupBps !== null) saveEdit(fieldEdit(paneLine, 'markup', ''));
+                      if (lineOwnMarkup(paneLine) !== '') saveEdit(fieldEdit(paneLine, 'markup', ''));
                       setField(key);
                     } catch (error) { setField(key, { text: '', error: estimateEditMessage(error) }); }
                   }}>Follow the default</button>

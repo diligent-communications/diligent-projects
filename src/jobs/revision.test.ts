@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import { deriveDraft, freezeTemplate, readEstimateDraft, renameEstimateCategory, renameEstimateItem, renameEstimateLine, setManualCost, setQuantity, type EstimateTemplate } from '../estimate/model.ts';
+import { deriveDraft, freezeTemplate, putLine, readEstimateDraft, renameEstimateCategory, renameEstimateItem, renameEstimateLine, setManualCost, setQuantity, type EstimateTemplate } from '../estimate/model.ts';
 import { readFileSync } from 'node:fs';
 import {
   adoptOrConflict,
@@ -56,6 +56,20 @@ test('estimate conflict text names an item change, a category rename and a line 
     [`Category: this tab has "${category.code} — ${category.name}", the other copy has "${category.code} — Revised category".`]);
   assert.deepEqual(snapshotDifferences(before, { ...before, draft: renameEstimateLine(draft, line.lineId, 'Revised line') }),
     [`Line: this tab has "${item.code} — ${line.name}", the other copy has "${item.code} — Revised line".`]);
+});
+
+test('estimate conflict text names an exact line markup with every decimal place it has', () => {
+  const before = snapshot('SYN-RECOVERY', 10);
+  const draft = readEstimateDraft(before.draft!);
+  const line = draft.lines.find(({ itemId }) => itemId === 'framing')!;
+  const name = `${draft.items.find(({ itemId }) => itemId === 'framing')!.code} — ${line.name}`;
+  const exact = { ...before, draft: putLine(draft, { lineId: line.lineId, markupMicroPercent: 12_345_678 }) };
+  const whole = `${(line.markupBps ?? draft.defaultMarkupBps) / 100}%`;
+  assert.deepEqual(snapshotDifferences(before, exact), [`${name} markup: this tab has "${line.markupBps === null ? 'follows the default' : whole}", the other copy has "12.345678%".`]);
+  assert.deepEqual(snapshotDifferences(exact, { ...before, draft: putLine(draft, { lineId: line.lineId, markupMicroPercent: 12_345_679 }) }),
+    [`${name} markup: this tab has "12.345678%", the other copy has "12.345679%".`]);
+  assert.deepEqual(snapshotDifferences(before, { ...before, draft: putLine(draft, { lineId: line.lineId, markupBps: 1234 }) }),
+    [`${name} markup: this tab has "${line.markupBps === null ? 'follows the default' : whole}", the other copy has "12.34%".`]);
 });
 
 test('one accepted edit replays the same revision and a stale write keeps the local draft', () => {

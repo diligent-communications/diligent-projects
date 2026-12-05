@@ -1,4 +1,4 @@
-import { formatCents, formatMarkup, formatQuantity, readEstimateDraft, type EstimateDraft, type LineLink, type StructuredEstimate } from '../estimate/model.ts';
+import { formatCents, formatMarkup, formatMarkupMicroPercent, formatQuantity, readEstimateDraft, type EstimateDraft, type LineLink, type StructuredEstimate } from '../estimate/model.ts';
 import type { EstimateProposal, ProposalCostRow, ProposalRow } from '../estimate/proposal.ts';
 import type { Packet } from './packet.ts';
 
@@ -93,6 +93,12 @@ export type TabNotice = {
   baseRevision?: number | null;
   snapshot: JobSnapshot;
 };
+
+/** A line's own markup as the difference list names it; an exact line rate shows every decimal place it has. */
+function lineMarkupLabel(line: StructuredEstimate['lines'][number]): string {
+  if (line.markupMicroPercent !== undefined) return formatMarkupMicroPercent(line.markupMicroPercent);
+  return line.markupBps === null ? 'follows the default' : `${line.markupBps / 100}%`;
+}
 
 export function tabNoticeFor(stored: LocalRecord): TabNotice {
   return { localRevision: stored.localRevision, baseRevision: stored.baseRevision, snapshot: structuredClone(stored.snapshot) };
@@ -564,9 +570,8 @@ export function snapshotDifferences(local: JobSnapshot, other: JobSnapshot): str
       lines.push(describesChange(`${name} unit cost`, left.unitCostCents === null ? 'unknown' : formatCents(left.unitCostCents),
         right.unitCostCents === null ? 'unknown' : formatCents(right.unitCostCents)));
     }
-    if (left && right && left.markupBps !== right.markupBps) {
-      lines.push(describesChange(`${name} markup`, left.markupBps === null ? 'follows the default' : `${left.markupBps / 100}%`,
-        right.markupBps === null ? 'follows the default' : `${right.markupBps / 100}%`));
+    if (left && right && lineMarkupLabel(left) !== lineMarkupLabel(right)) {
+      lines.push(describesChange(`${name} markup`, lineMarkupLabel(left), lineMarkupLabel(right)));
     }
     if (left && right && left.taxable !== right.taxable) {
       lines.push(describesChange(`${name} Tax`, left.taxable ? 'ticked' : 'unticked', right.taxable ? 'ticked' : 'unticked'));

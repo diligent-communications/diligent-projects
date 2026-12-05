@@ -48,7 +48,7 @@ export type EstimateSheetRow =
   | ({ kind: 'item'; key: string; className: string; itemId: string; categoryId: string; code: string; name: string; lineCount: number;
     grouped?: boolean; allowance?: boolean; specification?: string | null; expanded: boolean; forcedOpen?: boolean; pricePending: boolean; helperLabel: string; manualCount: number; taxableLineCount: number; lineIds: string[]; contractorLineIds: string[]; ownerSupplied: boolean } & SheetAmounts)
   | { kind: 'line'; key: string; className: string; line: LineTableRow; itemId: string; overridden: boolean;
-    lineMarkupBps: number | null; defaultMarkupBps: number }
+    lineMarkupBps: number | null; lineMarkupMicroPercent?: number; defaultMarkupBps: number }
   | ({ kind: 'total'; key: 'total'; className: 'row-total'; label: string; complete: boolean } & SheetAmounts)
   | { kind: 'project-cost'; key: string; label: string; costCents: number | null; className: 'row-total' }
   | { kind: 'proposal-estimate-owner'; key: string; label: string; costCents: number | null; className: 'proposal-row' }
@@ -210,8 +210,10 @@ export function estimateSheetRows(rows: readonly EstimateTableRow[], draft: Stru
       if (!row.expanded) continue;
       for (const line of lines) {
         const overridden = line.projection.link === 'overridden';
+        const { markupBps, markupMicroPercent } = draftLine.get(line.lineId)!;
         sheet.push({ kind: 'line', key: lineKey(line.lineId), className: overridden ? 'estimate-line tone-red' : 'estimate-line', line,
-          itemId: row.itemId, overridden, lineMarkupBps: draftLine.get(line.lineId)!.markupBps, defaultMarkupBps: draft.defaultMarkupBps });
+          itemId: row.itemId, overridden, lineMarkupBps: markupBps, ...(markupMicroPercent === undefined ? {} : { lineMarkupMicroPercent: markupMicroPercent }),
+          defaultMarkupBps: draft.defaultMarkupBps });
       }
       appendAdd('line', row.itemId);
     }
