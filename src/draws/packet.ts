@@ -17,7 +17,7 @@ import {
 import { groupedTaxablePart, splitBilledGrossCents } from './line-tax.ts';
 import {
   checkedAdd, checkedSum, checkIssueDate, drawItemFields, DrawsError, formatMoney, localBusinessDate,
-  type Actor, type DrawBook, type DrawInvoiceLine, type DrawPacketSnapshot, type DrawPacketVersion, type PacketChangeOrder, type PacketCost,
+  type Actor, type DrawBook, type DrawInvoiceLine, type DrawItemFields, type DrawPacketSnapshot, type DrawPacketVersion, type PacketChangeOrder, type PacketCost,
   type DrawAuthorization, type FinalBilling, type PacketCostPlusLine, type PacketGroup, type ScheduleValueRow,
 } from './model.ts';
 import { freezeDrawPaper, scheduleScope, scheduleValues } from './packet-values.ts';
@@ -190,22 +190,30 @@ export function formatVariance(cents: number): string {
   return sign + formatMoney(Math.abs(cents));
 }
 
-/** Use the same label for the Schedule of Values row and its invoice line. */
+/** Identify the order in the Schedule of Values and draft packet. */
 export function packetChangeOrderLabel(order: Pick<PacketChangeOrder, 'number' | 'description'>): string {
   return `CO ${order.number} · ${order.description}`;
 }
 
+function issuedInvoiceDescription(line: DrawItemFields & { label: string }, grouped = false): string {
+  if (!line.itemCode || !line.itemName) return line.label;
+  return `${line.itemCode} - ${line.itemName} — ${grouped ? line.itemName : line.label}`;
+}
+
 function invoiceLinesForPacket(packet: Pick<DrawPacketView, 'groups' | 'contingency' | 'taxRateBps'> &
-    Pick<PacketVersion2, 'costPlus' | 'changeOrders'>, book: DrawBook): DrawInvoiceLine[] {
+    Pick<PacketVersion2, 'costPlus' | 'changeOrders'>, book: DrawBook, issued: boolean): DrawInvoiceLine[] {
   const { groups, costPlus, changeOrders, contingency, taxRateBps } = packet;
   const groupedRows = new Map(book.lines.filter((line) => line.group).map((line) => [line.lineId, line]));
   const rows = [
     ...groups.flatMap((group) => group.lines.map((line) => {
       const source = groupedRows.get(line.lineId);
-      return { ...line, description: line.label, taxableGross: source ? groupedTaxablePart(source, line.priorCents, line.currentCents) : undefined };
+      return { ...line, description: issued ? issuedInvoiceDescription(line, !!source) : line.label,
+        taxableGross: source ? groupedTaxablePart(source, line.priorCents, line.currentCents) : undefined };
     })),
-    ...(costPlus ?? []).map((line) => ({ ...line, description: line.label })),
-    ...changeOrders.map((order) => ({ ...order, lineId: order.changeOrderId, description: packetChangeOrderLabel(order) })),
+    ...(costPlus ?? []).map((line) => ({ ...line, description: issued ? issuedInvoiceDescription(line) : line.label })),
+    ...changeOrders.map((order) => ({
+      ...order, lineId: order.changeOrderId, description: issued ? order.description : packetChangeOrderLabel(order),
+    })),
     ...contingency.rows.map((row) => ({ ...row, lineId: `contingency:${row.rowId}`, currentCents: row.amountCents })),
   ];
   return rows.filter((row) => row.currentCents > 0).map((row) => {
@@ -434,7 +442,7 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
       balanceCents: contractCents - contractBilledCents,
     },
   };
-  if (totals.invoiceCharges) packet.invoiceLines = invoiceLinesForPacket(packet, book);
+  if (totals.invoiceCharges) packet.invoiceLines = invoiceLinesForPacket(packet, book, Boolean(meta.issueDate));
   return packet;
 }
 
