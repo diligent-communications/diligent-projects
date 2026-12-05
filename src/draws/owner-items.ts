@@ -51,13 +51,9 @@ export function ownerItemHostDays(book: DrawBook): Record<string, string> {
   return days;
 }
 
-/** The host business days from a `draws.get_book` answer; none when the read failed or the server predates them. */
-export function ownerItemDaysFromAnswer(
-  answer: { ok: true; result: unknown } | { ok: false },
-): Readonly<Record<string, string>> {
-  if (!answer.ok) return {};
-  const days = (answer.result as { data?: { ownerItemDays?: unknown } } | null)?.data?.ownerItemDays;
-  if (!days || typeof days !== 'object') return {};
+/** Only well-formed `YYYY-MM-DD` days survive a read answer or the device copy; anything else is no host day. */
+export function hostDaysFrom(days: unknown): Readonly<Record<string, string>> {
+  if (!days || typeof days !== 'object' || Array.isArray(days)) return {};
   return Object.fromEntries(Object.entries(days).filter(([, day]) => typeof day === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(day)));
 }
 

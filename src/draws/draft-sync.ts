@@ -98,7 +98,7 @@ export function drawsDraftTransport(fetcher?: typeof fetch): DrawsTransport {
       const { name, input } = reloadRequestFor(jobId);
       const state = stateFromReadAnswer(await callDrawsOperation(name, input, fetcher));
       if (!state || state.revision === null || !Number.isSafeInteger(state.revision)) throw new Error('The saved Draw book could not be read.');
-      return { book: state.book, revision: state.revision, invoices: state.invoices ?? {} };
+      return { book: state.book, revision: state.revision, invoices: state.invoices ?? {}, ownerItemDays: state.ownerItemDays };
     },
   };
 }

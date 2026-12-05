@@ -2,6 +2,10 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { createDrawsDraftStorage } from './draft-storage.ts';
+import { syntheticDrawBook } from './fixtures.ts';
+import { readDrawsStanding } from './http-transport.ts';
+import { changeLogDay } from './owner-items.ts';
 
 const ownerItems = new URL('./owner-items.ts', import.meta.url).href;
 // Synthetic Cedar's change saved four minutes after midnight UTC, a summer change saved at 07:30 UTC, and an unreadable time.
@@ -32,7 +36,8 @@ test('the host derives each owner-item change day on its own calendar, with the 
 
 test('every viewer shows the host day of the same saved instant, and an unknown time keeps its saved text', () => {
   const answer = { ok: true, result: { data: { ownerItemDays: hostDays('America/Los_Angeles') } } };
-  const shown = (zone: string, read: unknown) => inZone(zone, `const days = owner.ownerItemDaysFromAnswer(${JSON.stringify(read)});
+  const shown = (zone: string, read: unknown) => inZone(zone, `const read = ${JSON.stringify(read)};
+const days = read.ok ? owner.hostDaysFrom(read.result.data.ownerItemDays) : {};
 console.log(JSON.stringify({
   shown: saved.map(({ requestId, at }) => owner.changeLogDay(requestId, at, days)),
   viewerDay: new Date(saved[0].at).toLocaleDateString('en-CA'),
@@ -54,4 +59,43 @@ test('the owner-item change log renders the host day and keeps it out of the sav
   assert.doesNotMatch(source, /toLocale(Date)?String|displayDate/);
   const server = readFileSync(new URL('../../server/draws-operations.ts', import.meta.url), 'utf8');
   assert.match(server, /ownerItemDays: ownerItemHostDays\(record\.book\)/);
+});
+
+test('the device copy keeps the host day of a synced change through offline use, reopening and reconnecting', async () => {
+  const backing = new Map<string, string>();
+  const device = { getItem: (key: string) => backing.get(key) ?? null, setItem: (key: string, value: string) => void backing.set(key, value),
+    removeItem: (key: string) => void backing.delete(key) };
+  const book = syntheticDrawBook();
+  const { requestId, at } = saved[0]!;
+  const server = (data: Record<string, unknown>) => async () =>
+    Response.json({ ok: true, operation: 'draws.get_book', result: { revision: 3, data: { book, invoices: {}, ...data } } });
+  const offline = async (): Promise<Response> => { throw new Error('offline'); };
+  const shown = async (fetcher: typeof fetch) => {
+    const standing = await readDrawsStanding(book.jobId, fetcher, createDrawsDraftStorage(device));
+    assert.equal(standing.kind, 'accepted');
+    if (standing.kind !== 'accepted') return null;
+    return { source: standing.source, day: changeLogDay(requestId, at, standing.state.ownerItemDays ?? {}) };
+  };
+  const host = server({ ownerItemDays: { [requestId]: '2026-12-04' } });
+
+  assert.deepEqual(await shown(host), { source: 'server', day: '2026-12-04' });
+  // Offline, and offline again after the page is reopened over the same device storage.
+  assert.deepEqual(await shown(offline), { source: 'device', day: '2026-12-04' });
+  assert.deepEqual(await shown(offline), { source: 'device', day: '2026-12-04' });
+  const kept = JSON.parse(backing.values().next().value!) as { record: { base: { book: unknown; ownerItemDays: unknown } } };
+  assert.deepEqual(kept.record.base.ownerItemDays, { [requestId]: '2026-12-04' });
+  assert.equal(JSON.stringify(kept.record.base.book), JSON.stringify(book), 'the saved book itself is unchanged');
+  assert.deepEqual(await shown(host), { source: 'server', day: '2026-12-04' });
+
+  // A server that predates the host day replaces the read facts, so the saved text's date shows until a newer read.
+  assert.deepEqual(await shown(server({})), { source: 'server', day: '2026-12-05' });
+  assert.deepEqual(await shown(offline), { source: 'device', day: '2026-12-05' });
+  assert.deepEqual(await shown(host), { source: 'server', day: '2026-12-04' });
+});
+
+test('the Draws workspace hands the device copy’s host days to the change log', () => {
+  const workspace = readFileSync(new URL('./DrawsWorkspace.tsx', import.meta.url), 'utf8');
+  assert.match(workspace, /ownerItemDays=\{record\.base\.ownerItemDays\}/);
+  const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8');
+  assert.match(screen, /<OwnerItemChangeLog[^>]*hostDays=\{ownerItemDays \?\? \{\}\}/);
 });

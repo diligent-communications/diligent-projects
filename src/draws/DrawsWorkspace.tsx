@@ -216,7 +216,7 @@ function OwnedDrawsWorkspace({ jobId, base, source, initialDrawId }: WorkspacePr
     const latest = recordRef.current;
     const revision = answer.revision ?? (answer.ok ? null : answer.serverRevision);
     if (controller.current === sync && answer.book && revision != null) {
-      setRecord(adoptNewerServer(latest, { book: answer.book, revision, invoices: latest.base.invoices }));
+      setRecord(adoptNewerServer(latest, { book: answer.book, revision, invoices: latest.base.invoices, ownerItemDays: latest.base.ownerItemDays }));
     }
     return answer;
   };
@@ -226,7 +226,7 @@ function OwnedDrawsWorkspace({ jobId, base, source, initialDrawId }: WorkspacePr
     const saved = await hooks.onReload();
     if (!saved || saved.revision === null || controller.current !== sync) return null;
     const current = recordRef.current;
-    const savedBase = { book: saved.book, revision: saved.revision, invoices: saved.invoices ?? {} };
+    const savedBase = { book: saved.book, revision: saved.revision, invoices: saved.invoices ?? {}, ownerItemDays: saved.ownerItemDays };
     const next = current.saveState === 'refused' && savedBase.revision !== current.base.revision
       ? current : adoptNewerServer(current, savedBase);
     setRecord(next);
@@ -241,6 +241,7 @@ function OwnedDrawsWorkspace({ jobId, base, source, initialDrawId }: WorkspacePr
     book={book}
     baseRevision={record.base.revision}
     invoices={record.base.invoices}
+    ownerItemDays={record.base.ownerItemDays}
     billing={billing}
     initialDrawId={initialDrawId}
     onCommand={onCommand}

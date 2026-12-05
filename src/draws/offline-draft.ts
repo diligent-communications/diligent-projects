@@ -12,7 +12,11 @@ const offlineKinds = [
 ] as const;
 
 export type OfflineDrawCommand = Extract<DrawCommand, { type: typeof offlineKinds[number] }>;
-export type DrawsBase = { book: DrawBook; revision: number; invoices: Record<string, DrawInvoiceFact> };
+/**
+ * The last saved book read, with the read facts that came with it: each issued Draw's invoice and, when the server
+ * gives them, the host business day of each owner-item change (`ownerItemDays`). Both are read data, never part of the book.
+ */
+export type DrawsBase = { book: DrawBook; revision: number; invoices: Record<string, DrawInvoiceFact>; ownerItemDays?: Readonly<Record<string, string>> };
 export type QueuedCommand = { requestId: string; command: OfflineDrawCommand; sentBaseRevision: number | null };
 export type DrawsSend = { jobId: string; requestId: string; command: OfflineDrawCommand; baseRevision: number };
 export type LocalDraws = {
@@ -155,8 +159,9 @@ export function adoptNewerServer(record: LocalDraws, server: DrawsBase): LocalDr
     if (canRunOnline(record)) return { ...record, base: server };
     // Billing can void or finish an invoice without advancing Draws. The invoice facts belong to the
     // same base book, so refresh them without changing that book, the queue, or its send state.
-    if (JSON.stringify(server.invoices) === JSON.stringify(record.base.invoices)) return record;
-    return { ...record, base: { ...record.base, invoices: server.invoices } };
+    if (JSON.stringify(server.invoices) === JSON.stringify(record.base.invoices)
+      && JSON.stringify(server.ownerItemDays) === JSON.stringify(record.base.ownerItemDays)) return record;
+    return { ...record, base: { ...record.base, invoices: server.invoices, ownerItemDays: server.ownerItemDays } };
   }
   if (server.revision <= (record.conflict?.serverRevision ?? record.base.revision)) return record;
   // A newer read alone cannot tell whether the in-flight request was one of the writes.
@@ -170,7 +175,10 @@ export function adoptNewerServer(record: LocalDraws, server: DrawsBase): LocalDr
 
 function conflictBase(record: LocalDraws): DrawsBase | null {
   const conflict = record.conflict;
-  return conflict && { book: conflict.serverBook, revision: conflict.serverRevision, invoices: conflict.serverInvoices };
+  // A change's host day never changes, so the days already read stay with the newer book; a change first seen in it
+  // has none until the next read.
+  return conflict && { book: conflict.serverBook, revision: conflict.serverRevision, invoices: conflict.serverInvoices,
+    ownerItemDays: record.base.ownerItemDays };
 }
 
 export function keepDeviceEdits(record: LocalDraws, newId: NewId = newRequestId): LocalDraws {

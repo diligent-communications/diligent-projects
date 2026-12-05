@@ -4,7 +4,7 @@ import { billDocumentFromReadAnswer, bytesToBase64, newRequestId } from './clien
 import { readChosenFile, showDocument } from './draws-documents.ts';
 import { callDrawsOperation } from './http-transport.ts';
 import { checkedSum, formatMoney, type DrawBook, type OwnerContractAmounts, type OwnerItemAdjustment } from './model.ts';
-import { changeLogDay, operativeContractLabel, ownerContractLabel, ownerItemDaysFromAnswer } from './owner-items.ts';
+import { changeLogDay, operativeContractLabel, ownerContractLabel } from './owner-items.ts';
 import { sha256HexBytes } from './packet.ts';
 
 type AdjustmentTarget = { lineId: string; action: OwnerItemAdjustment['action'] };
@@ -74,22 +74,13 @@ export function OwnerItemReview({ jobId, lineId, action, onClose, onSaved }: Adj
   </FormDialog>;
 }
 
-export function OwnerItemChangeLog({ book, revision, canAttach, onReload }: {
-  book: DrawBook; revision: number; canAttach: boolean; onReload: () => Promise<unknown>;
+export function OwnerItemChangeLog({ book, revision, hostDays, canAttach, onReload }: {
+  book: DrawBook; revision: number; hostDays: Readonly<Record<string, string>>; canAttach: boolean; onReload: () => Promise<unknown>;
 }) {
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState('');
   const [unsure, setUnsure] = useState<Record<string, unknown> | null>(null);
-  const [hostDays, setHostDays] = useState<Readonly<Record<string, string>>>({});
   const items = book.ownerItemAdjustments ?? [];
-  useEffect(() => {
-    if (!items.length) return;
-    let active = true;
-    void callDrawsOperation('draws.get_book', { jobId: book.jobId }).then((answer) => {
-      if (active) setHostDays(ownerItemDaysFromAnswer(answer));
-    });
-    return () => { active = false; };
-  }, [book.jobId, revision, items.length]);
   if (!items.length) return null;
 
   async function attach(input: Record<string, unknown>) {
