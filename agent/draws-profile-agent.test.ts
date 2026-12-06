@@ -821,9 +821,14 @@ test('a long drain that outlives its command stops writing, keeps the unanswered
   const receipt = await fx.result(fx.cli, check.requestId);
   const stopped = fx.stored(jobId);
   console.log(`READBACK long-expired ${JSON.stringify({ receipt, saveState: stopped.saveState, left: stopped.queue.length, sends, revision: (await fx.saved(jobId)).revision })}`);
-  assert.equal(receipt.status, 'outcome_unknown');
-  // The drain lost its ownership at the deadline, so the choice answers without naming writes. Check now names them.
-  assert.deepEqual([receipt.saves, receipt.settled], [undefined, undefined]);
+  // The drain lost its ownership at the deadline, so the choice is unknown. It still names every write it sent that
+  // the server committed: the three it saw answered and the fourth whose answer came too late. The device still
+  // holds the fourth, so nothing here reads as saved.
+  assert.deepEqual(receipt, {
+    requestId: check.requestId, requestedBy, status: 'outcome_unknown', appliedOnDevice: true,
+    saves: await savesOf(fx, jobId, requestIds.slice(0, 4)),
+  });
+  assert.deepEqual(receipt.saves?.map(({ revision }) => revision), [1, 2, 3, 4].map((step) => before.revision + step));
   assert.equal(sends, 4, 'nothing is sent once the command has expired');
   assert.equal((await fx.saved(jobId)).revision, before.revision + 4, 'the fourth request was saved by the API');
   assert.deepEqual([stopped.saveState, stopped.queue.length, stopped.queue[0]!.requestId], ['sending', 5, requestIds[3]]);
@@ -841,6 +846,78 @@ test('a long drain that outlives its command stops writing, keeps the unanswered
   });
   assert.deepEqual(await sentOnce(fx, jobId, requestIds), requestIds.map(() => 1));
   assert.deepEqual([fx.stored(jobId).saveState, fx.stored(jobId).queue.length], ['synced', 0]);
+  await shell.page.close();
+});
+
+test('Drop this edit and Check now whose saved-book read fails keep every edit behind it and answer unknown, not applied', async (t) => {
+  const fx = await fixture(t);
+  const jobId = 'SYN-DRAWS-DROP-NO-READ';
+  await fx.seed(jobId);
+  await fx.write(fx.cli, jobId, 'draws.create_draft', { drawId: 'other-draft' });
+  assert.ok(fx.storage.save(localFromServer(jobId, await fx.saved(jobId))));
+  fx.queue(jobId, [{ type: 'create_draft', drawId: 'same-draft' }, ...longQueue('other-draft', 3, 'Unread')]);
+  await fx.write(fx.mcp, jobId, 'draws.create_draft', { drawId: 'same-draft' });
+  assert.equal((await fx.syncOnce(jobId)).saveState, 'conflict');
+  let sends = 0;
+  let readFails = false;
+  const unread: DrawsTransport = {
+    ...fx.appTransport,
+    read: async (id) => {
+      if (readFails) throw new TypeError('Failed to fetch');
+      return fx.appTransport.read(id);
+    },
+    send: async (request) => {
+      sends += 1;
+      return fx.appTransport.send(request);
+    },
+  };
+  const shell = fx.tab({ transport: unread });
+  await shell.page.tick();
+  const send = fx.request(await fx.read(fx.mcp, jobId), 'send_my_edits', `${jobId}-send`);
+  ok(await fx.mcp('device_edits.act', send));
+  await settle(shell.page);
+  assert.equal((await fx.result(fx.cli, send.requestId)).cause?.code, 'draw_exists');
+  await shell.page.tick();
+  const head = await fx.read(fx.cli, jobId);
+  const behind = head.value.queue.slice(1).map(({ requestId }) => requestId);
+  const savedBefore = await fx.saved(jobId);
+  const sentBefore = sends;
+
+  // The read before the first send fails, so the drain never starts: nothing is sent and every edit stays queued.
+  readFails = true;
+  const drop = fx.request(head, 'drop_edit', `${jobId}-drop`);
+  ok(await fx.cli('device_edits.act', drop));
+  await settle(shell.page);
+  assert.deepEqual(await fx.result(fx.mcp, drop.requestId), {
+    requestId: drop.requestId, requestedBy, status: 'outcome_unknown', appliedOnDevice: true,
+  });
+  assert.equal(sends, sentBefore);
+  assert.equal((await fx.saved(jobId)).revision, savedBefore.revision);
+  assert.deepEqual(fx.stored(jobId).queue.map(({ requestId }) => requestId), behind);
+  assert.ok(!fx.stored(jobId).queue.some((edit) => edit.command.type === 'create_draft'), 'the dropped edit stays dropped');
+
+  // Check now meets the same failed read: still unknown, still nothing sent, the queue kept.
+  await shell.page.tick();
+  const check = fx.request(await fx.read(fx.mcp, jobId), 'check_now', `${jobId}-check`);
+  ok(await fx.mcp('device_edits.act', check));
+  await settle(shell.page);
+  assert.deepEqual(await fx.result(fx.cli, check.requestId), {
+    requestId: check.requestId, requestedBy, status: 'outcome_unknown', appliedOnDevice: true,
+  });
+  assert.equal(sends, sentBefore);
+  assert.deepEqual(fx.stored(jobId).queue.map(({ requestId }) => requestId), behind);
+
+  // Readable again: the next Check now sends each kept edit once and names them.
+  readFails = false;
+  await shell.page.tick();
+  const again = fx.request(await fx.read(fx.cli, jobId), 'check_now', `${jobId}-check-again`);
+  ok(await fx.cli('device_edits.act', again));
+  await settle(shell.page);
+  assert.deepEqual(await fx.result(fx.mcp, again.requestId), {
+    requestId: again.requestId, requestedBy, status: 'saved', revision: savedBefore.revision + behind.length,
+    saves: await savesOf(fx, jobId, behind),
+  });
+  assert.deepEqual(await sentOnce(fx, jobId, behind), behind.map(() => 1));
   await shell.page.close();
 });
 

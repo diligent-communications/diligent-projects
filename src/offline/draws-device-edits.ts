@@ -151,33 +151,56 @@ export function createDrawsDeviceActions(options: {
     return [...found.values()].sort((a, b) => a.revision - b.revision);
   }
 
+  /** `saves` and `settled` for a receipt, from the committed writes of `sent`. */
+  function named(saves: readonly DeviceSave[], first?: string) {
+    const settled = saves.find(({ requestId }) => requestId === first);
+    return { ...(saves.length > 0 ? { saves: [...saves] } : {}), ...(settled ? { settled } : {}) };
+  }
+
   /**
    * The receipt for a choice whose writes are `sent` (oldest first). `saves` names only those writes, never edits
    * queued without the choice or a later save by someone else. `saved` means every one of them committed and the
    * device holds none of them; its revision stays the confirmed revision the device reached. `first`, when given, is
    * the unanswered request the choice was made to settle: `settled` names it once it is known to have committed.
-   * Writes still queued and never sent leave the choice applied on the device, not saved.
+   * `unsent` answers when every write is still queued and never sent: a screen choice whose writes wait on the
+   * screen's own retry is applied on the device, but a choice that drained the queue and could not start is not.
    */
   async function receipt(
     sent: readonly string[], live: () => boolean, conflict: () => DeviceOutcome, first?: string,
+    unsent: DeviceOutcome = appliedOnDevice,
   ): Promise<DeviceOutcome> {
     if (sent.length === 0) return appliedOnDevice;
     const latest = await settle(sent, live);
     const held = latest.queue.filter(({ requestId }) => sent.includes(requestId));
-    const unsent = held.every(({ sentBaseRevision }) => sentBaseRevision === null);
-    if (held.length === sent.length && unsent && !latest.refusal && !latest.conflict) {
-      return matchesDevice(latest) ? appliedOnDevice : unknownAfterApply;
+    const neverSent = held.every(({ sentBaseRevision }) => sentBaseRevision === null);
+    if (held.length === sent.length && neverSent && !latest.refusal && !latest.conflict) {
+      return matchesDevice(latest) ? unsent : unknownAfterApply;
     }
-    const saves = await committed(sent);
-    if (saves === null) return unknownAfterApply;
-    const settled = saves.find(({ requestId }) => requestId === first);
-    const named = { ...(saves.length > 0 ? { saves } : {}), ...(settled ? { settled } : {}) };
     const refusal = latest.refusal && sent.includes(latest.refusal.requestId) ? latest.refusal : null;
-    if (refusal) return { ...deviceRefusal(refusal.code, refusal.message), ...named };
-    if (latest.conflict && held.length > 0) return { ...conflict(), ...named };
-    if (!matchesDevice(latest)) return { ...unknownAfterApply, ...named };
-    if (held.length === 0 && saves.length === sent.length) return { status: 'saved', revision: latest.base.revision, ...named };
-    return held.length > 0 && unsent ? { ...appliedOnDevice, ...named } : { ...unknownAfterApply, ...named };
+    const saves = await committed(sent);
+    // A refusal is the save's own answer: it holds even when the history that would name earlier writes is unreadable.
+    if (refusal) return { ...deviceRefusal(refusal.code, refusal.message), ...named(saves ?? [], first) };
+    if (saves === null) return unknownAfterApply;
+    const names = named(saves, first);
+    if (latest.conflict && held.length > 0) return { ...conflict(), ...names };
+    // The draft as it is now must be the one in durable storage. An edit made while history was read is the person's
+    // own, persisted by the screen, and is not this choice's write.
+    if (!matchesDevice(options.get())) return { ...unknownAfterApply, ...names };
+    if (held.length === 0 && saves.length === sent.length) return { status: 'saved', revision: latest.base.revision, ...names };
+    return held.length > 0 && neverSent ? { ...unsent, ...names } : { ...unknownAfterApply, ...names };
+  }
+
+  /**
+   * Run a drain of the choice's writes. If it ends abnormally, for example when the background owner loses the draft
+   * at the command's deadline, the choice is unknown, but the writes it already committed are still named.
+   */
+  async function drain(run: Promise<void>, sent: readonly string[], first?: string): Promise<DeviceOutcome | null> {
+    try {
+      await run;
+      return null;
+    } catch {
+      return { ...unknownAfterApply, ...named(await committed(sent) ?? [], first) };
+    }
   }
 
   async function chooseQueue(
@@ -197,8 +220,7 @@ export function createDrawsDeviceActions(options: {
       if (tail.length === 0) return appliedOnDevice;
       const controller = options.controller();
       if (!controller) return unknownAfterApply;
-      await controller.checkNow();
-      return receipt(tail, live, () => unknownAfterApply);
+      return await drain(controller.checkNow(), tail) ?? receipt(tail, live, () => unknownAfterApply, undefined, unknownAfterApply);
     }
 
     const controller = options.controller();
@@ -215,12 +237,16 @@ export function createDrawsDeviceActions(options: {
     }
     const check = controller.checkNow(checkOptions);
     applied?.();
-    await check;
-    if (!applied) return appliedOnDevice;
+    if (!applied) {
+      await check;
+      return appliedOnDevice;
+    }
     // Check now settles the request whose answer was lost, then sends what waited behind it.
     const head = pending.queue[0];
     const first = action === 'check_now' && head && head.sentBaseRevision !== null ? head.requestId : undefined;
-    return receipt(ids(pending), live, () => action === 'check_now' ? appliedOnDevice : changed(), first);
+    const sent = ids(pending);
+    return await drain(check, sent, first)
+      ?? receipt(sent, live, () => action === 'check_now' ? appliedOnDevice : changed(), first, unknownAfterApply);
   }
 
   function chooseHuman(record: LocalDraws, action: DrawsQueueChoice, live: () => boolean) {

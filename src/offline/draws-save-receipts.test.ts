@@ -45,23 +45,34 @@ async function setup(t: TestContext) {
   };
   writeElsewhere({ type: 'create_draft', drawId: '1' });
 
-  const fault: { write?: 'offline'; history?: 'offline' } = {};
+  /** `read` fails the saved-book read; `duringHistory` runs while a history read is in flight. */
+  const fault: { write?: 'offline'; history?: 'offline'; read?: 'offline'; duringHistory?: () => void } = {};
   const calls: string[] = [];
   const transport = drawsDraftTransport(async (url, init) => {
     const name = String(url).split('/').at(-1)!;
     calls.push(name);
     const { input, actor } = JSON.parse(String(init?.body)) as { input: Record<string, unknown>; actor: Actor };
     if (name === 'draws.history' && fault.history) throw new Error('the history read dropped');
+    if (name === 'draws.history' && fault.duringHistory) {
+      const during = fault.duringHistory;
+      fault.duringHistory = undefined;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      during();
+    }
+    if (name === 'draws.get_book' && fault.read) throw new Error('the saved book could not be read');
     if (name !== 'draws.get_book' && name !== 'draws.history' && fault.write) throw new Error('the write connection dropped');
     return Response.json(runOperation(store, name, input, actor));
   });
   let local: LocalDraws = localFromServer(jobId, await transport.read(jobId));
+  // Durable storage follows each write until `unstored`, after which it keeps the last copy it held.
+  let stored: LocalDraws | null = null;
   const access = { get: () => local, set: (record: LocalDraws) => { local = record; } };
+  const unstored = () => { stored = JSON.parse(JSON.stringify(local)) as LocalDraws; stored!.queue = stored!.queue.slice(0, -1); };
   const controller = createDrawsSyncController(jobId, access, transport);
   t.after(() => controller.dispose());
   const actions = createDrawsDeviceActions({
     jobId, ...access,
-    peek: () => JSON.parse(JSON.stringify(local)) as LocalDraws,
+    peek: () => stored ?? JSON.parse(JSON.stringify(local)) as LocalDraws,
     durable: () => true,
     controller: () => controller,
     transport,
@@ -85,7 +96,7 @@ async function setup(t: TestContext) {
   };
   const history = () => result<{ data: Array<{ requestId: string; revision: number }> }>('draws.history').data
     .map(({ requestId, revision }) => ({ requestId, revision }));
-  return { access, actions, choose, queue, fault, calls, history, writeElsewhere, controller, revision: () => local.base.revision };
+  return { access, actions, choose, queue, fault, calls, history, writeElsewhere, controller, unstored, revision: () => local.base.revision };
 }
 
 /** Recalculate on the open screen: queues the percent edit, as the field commit does. */
@@ -173,4 +184,78 @@ test('Revert queues nothing and answers applied on the device with no save and n
   assert.deepEqual([outcome, applied, reverted], [{ status: 'applied_on_device' }, true, true]);
   assert.equal(fx.history().length, before);
   assert.ok(!fx.calls.includes('draws.history'));
+});
+
+test('an unrelated edit made while history is read neither unsettles a confirmed write nor is named', async (t) => {
+  const fx = await setup(t);
+  const before = fx.revision();
+  const ids: string[] = [];
+  recalculate(fx, ids);
+  const [field] = (await fx.actions.adapter.scan())!.actions.filter(({ action }) => action.startsWith('recalculate_percent_'));
+  // The history reply is slow; meanwhile the person edits a note, which the screen persists at once.
+  let unrelatedId = '';
+  fx.fault.duringHistory = () => { unrelatedId = fx.queue(note('edited while the receipt was read')); };
+  const { outcome } = await fx.choose(field!.action);
+  assert.ok(unrelatedId);
+  assert.deepEqual(fx.access.get().queue.map(({ requestId }) => requestId), [unrelatedId]);
+  assert.deepEqual(outcome, { status: 'saved', revision: before + 1, saves: [{ requestId: ids[0]!, revision: before + 1 }] });
+});
+
+test('a draft the page could not keep is still unknown after a confirmed write', async (t) => {
+  const fx = await setup(t);
+  const ids: string[] = [];
+  recalculate(fx, ids);
+  const [field] = (await fx.actions.adapter.scan())!.actions.filter(({ action }) => action.startsWith('recalculate_percent_'));
+  // The in-memory draft moves on while history is read, but durable storage never holds it.
+  fx.fault.duringHistory = () => { fx.queue(note('never stored')); fx.unstored(); };
+  const { outcome } = await fx.choose(field!.action);
+  assert.equal(outcome.status, 'outcome_unknown');
+});
+
+/** Remove the device's draw elsewhere, so its queued edits come back as a conflict and then a refusal. */
+async function refusedByRemoval(fx: Awaited<ReturnType<typeof setup>>, edits: number) {
+  const queued = [fx.queue(note('first edit')), fx.queue(percent(2500))].slice(0, edits);
+  fx.writeElsewhere({ type: 'remove_draft', drawId: '1' });
+  await fx.controller.checkNow();
+  assert.equal(fx.access.get().saveState, 'conflict');
+  return queued;
+}
+
+test('a refusal and its cause hold when the history read after it fails', async (t) => {
+  const fx = await setup(t);
+  await refusedByRemoval(fx, 1);
+  fx.fault.history = 'offline';
+  const { outcome, applied } = await fx.choose('send_my_edits');
+  assert.equal(applied, true);
+  // Send my edits queues the device's edits again under new request IDs; the first is refused.
+  assert.equal(fx.access.get().refusal?.requestId, fx.access.get().queue[0]?.requestId);
+  assert.deepEqual(outcome, { status: 'refused', cause: { code: 'unknown_draw', message: fx.access.get().refusal!.message } });
+});
+
+test('Check now whose saved-book read fails before any send keeps its queue and is not reported applied', async (t) => {
+  const fx = await setup(t);
+  const queued = [fx.queue(note('first')), fx.queue(percent(2500))];
+  fx.fault.read = 'offline';
+  fx.calls.length = 0;
+  const { outcome, applied } = await fx.choose('check_now');
+  assert.equal(applied, true);
+  assert.deepEqual(outcome, { status: 'outcome_unknown', appliedOnDevice: true });
+  assert.deepEqual(fx.access.get().queue.map(({ requestId }) => requestId), queued);
+  assert.ok(!fx.calls.some((name) => name !== 'draws.get_book'), 'nothing was sent');
+});
+
+test('Drop this edit whose drain cannot start keeps the edits behind it and is not reported applied', async (t) => {
+  const fx = await setup(t);
+  await refusedByRemoval(fx, 2);
+  const kept = await fx.choose('send_my_edits');
+  assert.equal(kept.outcome.status, 'refused');
+  const [refusedId, behindId] = fx.access.get().queue.map(({ requestId }) => requestId);
+  assert.deepEqual([fx.access.get().refusal?.requestId, fx.access.get().queue.length], [refusedId, 2]);
+  fx.fault.read = 'offline';
+  fx.calls.length = 0;
+  const { outcome, applied } = await fx.choose('drop_edit');
+  assert.equal(applied, true);
+  assert.deepEqual(outcome, { status: 'outcome_unknown', appliedOnDevice: true });
+  assert.deepEqual(fx.access.get().queue.map(({ requestId }) => requestId), [behindId]);
+  assert.ok(!fx.calls.some((name) => name !== 'draws.get_book'), 'nothing was sent');
 });
