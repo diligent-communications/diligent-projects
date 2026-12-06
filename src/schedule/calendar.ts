@@ -148,11 +148,12 @@ export function weekdayEntries(document: ScheduleDocument, date: IsoDate) {
   });
 }
 
+/** Marks only the actual local day as today, so a Saturday or Sunday marks no weekday cell. */
 export function weekdayCalendarMonth(document: ScheduleDocument, month: string, today: IsoDate) {
-  const view = calendarMonth(document, month, calendarWeekday(today));
+  const view = calendarMonth(document, month, today);
   const lastSunday = view.weeks.at(-1)![6]!;
   const extraWeek = lastSunday.inMonth
-    ? calendarMonth(document, view.nextMonth, calendarWeekday(today)).weeks.slice(0, 1)
+    ? calendarMonth(document, view.nextMonth, today).weeks.slice(0, 1)
     : [];
   return {
     ...view,

@@ -6,11 +6,15 @@ import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { createJobStore } from '../../server/job-store.ts';
 import { runOperation } from '../../server/operations.ts';
-import { operationRequestFor, type CommandResult } from './client.ts';
+import { operationRequestFor, type CommandResult, type DrawInvoiceFact } from './client.ts';
 import type { DrawCommand } from './commands.ts';
 import { customerDrawSources, type RecordCustomerDraw } from './customer-draws.ts';
 import { drawsDraftTransport, syncDrawsOnce } from './draft-sync.ts';
 import { drawsSaveText } from './offline-draft.ts';
+import { createDrawsDraftStorage } from './draft-storage.ts';
+import { readDrawsStanding } from './http-transport.ts';
+import { changeLogDay } from './owner-items.ts';
+import { createDrawsDeviceActions } from '../offline/draws-device-edits.ts';
 import { contingencyLedger, drawTotals, entryCents, findDraw } from './engine.ts';
 import type { Actor, DrawBook } from './model.ts';
 import {
@@ -57,6 +61,8 @@ async function setup(t: TestContext, ...draftIds: string[]) {
 
   const sent: { name: string; input: Record<string, unknown>; actor: Actor }[] = [];
   const fault: { write?: 'offline' | 'lose' | 'damaged'; read?: 'offline' } = {};
+  // Read facts the host adds to each Draw book read: issued Draws' invoices and owner-item changes' host business days.
+  const readFacts: { invoices?: Record<string, DrawInvoiceFact>; ownerItemDays?: Record<string, string> } = {};
   const transport = drawsDraftTransport(async (url, init) => {
     const name = String(url).split('/').at(-1)!;
     const { input, actor } = JSON.parse(String(init?.body)) as { input: Record<string, unknown>; actor: Actor };
@@ -69,6 +75,10 @@ async function setup(t: TestContext, ...draftIds: string[]) {
     }
     const answer = runOperation(store, name, input, actor);
     if (name !== 'draws.get_book' && fault.write === 'lose') throw new Error('the write reply was lost');
+    if (name === 'draws.get_book' && answer.ok && Object.keys(readFacts).length) {
+      const result = answer.result as { data: Record<string, unknown> };
+      return Response.json({ ...answer, result: { ...result, data: { ...result.data, ...readFacts } } });
+    }
     return Response.json(answer);
   });
   let local = localFromServer(jobId, await transport.read(jobId));
@@ -84,7 +94,7 @@ async function setup(t: TestContext, ...draftIds: string[]) {
     assert.equal(result.code, code);
     assert.equal(result.record, local);
   }
-  return { access, add, checkLocalRefusal, transport, sent, fault, editServer, newId, getResult,
+  return { access, add, checkLocalRefusal, transport, sent, fault, readFacts, editServer, newId, getResult,
     step: () => syncDrawsOnce(access, transport, options), saved: () => transport.read(jobId) };
 }
 
@@ -445,4 +455,119 @@ test('a held Draws file (423 draws_save_busy) keeps the edit and retries the sam
   assert.equal(after.revision, before.revision + 1, 'saved once');
   assert.equal(cents(after.book, '1'), 80_000);
   assert.equal(access.get().saveState, 'synced');
+});
+
+// Synthetic owner-item changes saved minutes after midnight UTC. A Pacific host's business day is the 4th, the saved text's the 5th.
+const known = { requestId: 'known-owner-change', at: '2026-12-05T00:04:26.427Z' };
+const competing = { requestId: 'competing-owner-change', at: '2026-12-05T00:10:00.000Z' };
+const invoiceFacts: Record<string, DrawInvoiceFact> = {
+  issued: { invoiceId: 'invoice-1', number: 'SYN-1', status: 'issued', replacedByNumber: null },
+};
+
+/** The device copy as a reopened page reads it with no connection, and the day its change log shows for `change`. */
+async function reopenedOffline(record: LocalDraws, change: { requestId: string; at: string }) {
+  const backing = new Map<string, string>();
+  createDrawsDraftStorage({ getItem: (key) => backing.get(key) ?? null, setItem: (key, value) => void backing.set(key, value),
+    removeItem: (key) => void backing.delete(key) }).save(record);
+  const reopened = createDrawsDraftStorage({ getItem: (key) => backing.get(key) ?? null, setItem: (key, value) => void backing.set(key, value),
+    removeItem: (key) => void backing.delete(key) });
+  const standing = await readDrawsStanding(record.jobId, async () => { throw new Error('offline'); }, reopened);
+  assert.equal(standing.kind, 'accepted');
+  if (standing.kind !== 'accepted') return null;
+  return { source: standing.source, day: changeLogDay(change.requestId, change.at, standing.state.ownerItemDays ?? {}) };
+}
+
+test('a routine queued edit that saves keeps the host days already read, online and after an offline reopen', async (t) => {
+  const { access, add, readFacts, step, saved } = await setup(t, '1');
+  readFacts.invoices = invoiceFacts;
+  readFacts.ownerItemDays = { [known.requestId]: '2026-12-04' };
+  access.set(localFromServer(jobId, await saved()));
+  const before = access.get().base;
+  add(note('1', 5));
+  const edit = access.get().queue[0]!;
+  assert.equal(await step(), 'sent');
+
+  const after = access.get();
+  const server = await saved();
+  assert.equal(after.saveState, 'synced');
+  assert.deepEqual(after.queue, []);
+  assert.equal(after.base.revision, before.revision + 1);
+  assert.equal(server.revision, after.base.revision);
+  assert.deepEqual(after.base.book, server.book, 'the saved edit and its receipt are the server’s');
+  assert.equal(findDraw(after.base.book, '1').entries.find((entry) => entry.lineId === doors)?.note, '5');
+  assert.equal(edit.command.type, 'set_line_note');
+  assert.deepEqual(after.base.invoices, invoiceFacts, 'the invoice facts are unchanged');
+  assert.deepEqual(after.base.ownerItemDays, { [known.requestId]: '2026-12-04' }, 'no follow-up read is needed to keep the host day');
+  assert.deepEqual(await reopenedOffline(after, known), { source: 'device', day: '2026-12-04' });
+});
+
+async function competingOwnerChange(t: TestContext) {
+  const harness = await setup(t, '1');
+  const { access, add, readFacts, step, saved, editServer } = harness;
+  readFacts.invoices = invoiceFacts;
+  readFacts.ownerItemDays = { [known.requestId]: '2026-12-04' };
+  access.set(localFromServer(jobId, await saved()));
+  // This device queues a note while another device saves a newer book with an owner-item change of its own.
+  add(note('1', 7));
+  const competitor = editServer(amount('1', 100_000)).revision;
+  readFacts.ownerItemDays = { [known.requestId]: '2026-12-04', [competing.requestId]: '2026-12-04' };
+  assert.equal(await step(), 'checked');
+  const conflicted = access.get();
+  assert.equal(conflicted.saveState, 'conflict');
+  assert.equal(conflicted.conflict?.serverRevision, competitor);
+  // The page is reopened before a choice: the conflict comes back from the device copy with its read facts.
+  const backing = new Map<string, string>();
+  const device = { getItem: (key: string) => backing.get(key) ?? null, setItem: (key: string, value: string) => void backing.set(key, value),
+    removeItem: (key: string) => void backing.delete(key) };
+  createDrawsDraftStorage(device).save(conflicted);
+  const loaded = createDrawsDraftStorage(device).load(jobId);
+  assert.equal(loaded.status, 'loaded');
+  if (loaded.status !== 'loaded') assert.fail('the conflict did not reload');
+  access.set(loaded.record);
+  const actions = createDrawsDeviceActions({
+    jobId, get: access.get, set: access.set, peek: () => null, durable: () => true,
+    controller: () => ({ checkNow: async () => { await step(); } }),
+    transport: harness.transport, lock: async (_subject, run) => run(),
+  });
+  return { ...harness, competitor, choose: (action: 'use_saved_copy' | 'send_my_edits') => actions.chooseHuman(access.get(), action, () => true) };
+}
+
+test('Use saved copy keeps the host days read with the competing book, including a change first seen there', async (t) => {
+  const { access, competitor, choose, saved, sent } = await competingOwnerChange(t);
+  const writes = sent.length;
+  await choose('use_saved_copy');
+  const used = access.get();
+  const server = await saved();
+  assert.equal(used.saveState, 'synced');
+  assert.deepEqual(used.queue, []);
+  assert.equal(used.base.revision, competitor);
+  assert.deepEqual(used.base.book, server.book);
+  assert.deepEqual(used.base.invoices, invoiceFacts);
+  assert.deepEqual(used.base.ownerItemDays, { [known.requestId]: '2026-12-04', [competing.requestId]: '2026-12-04' });
+  assert.equal(sent.length, writes, 'using the saved copy sends nothing');
+  assert.deepEqual(await reopenedOffline(used, competing), { source: 'device', day: '2026-12-04' });
+  assert.deepEqual(await reopenedOffline(used, known), { source: 'device', day: '2026-12-04' });
+});
+
+test('Send my edits keeps the competing read’s host days through the resend and an offline reopen', async (t) => {
+  const { access, competitor, choose, saved, step } = await competingOwnerChange(t);
+  await choose('send_my_edits');
+  // The button requeues the edit on the saved copy; the controller's usual kick then sends it.
+  const queued = access.get();
+  assert.equal(queued.saveState, 'local');
+  assert.equal(queued.base.revision, competitor);
+  assert.deepEqual(queued.base.ownerItemDays, { [known.requestId]: '2026-12-04', [competing.requestId]: '2026-12-04' });
+  assert.deepEqual(await reopenedOffline(queued, competing), { source: 'device', day: '2026-12-04' });
+  assert.equal(await step(), 'sent');
+  const resent = access.get();
+  const server = await saved();
+  assert.equal(resent.saveState, 'synced');
+  assert.deepEqual(resent.queue, []);
+  assert.equal(resent.base.revision, competitor + 1);
+  assert.deepEqual(resent.base.book, server.book);
+  assert.equal(findDraw(server.book, '1').entries.find((entry) => entry.lineId === doors)?.note, '7');
+  assert.equal(cents(server.book, '1'), 100_000, 'the competing save is kept');
+  assert.deepEqual(resent.base.invoices, invoiceFacts);
+  assert.deepEqual(resent.base.ownerItemDays, { [known.requestId]: '2026-12-04', [competing.requestId]: '2026-12-04' });
+  assert.deepEqual(await reopenedOffline(resent, competing), { source: 'device', day: '2026-12-04' });
 });

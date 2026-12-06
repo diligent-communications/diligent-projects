@@ -50,6 +50,11 @@
   min-height: var(--base-size-44);
 }
 
+/* A heading whose facts wrap gets one more subtitle line; the grid's own measured height stays the floor. */
+.sheet-grid[data-subtitle-wraps] .tabulator-header :is(.tabulator-headers, .tabulator-col, .tabulator-col-content) {
+  min-height: calc(var(--base-size-44) + var(--base-size-12));
+}
+
 .sheet-grid .sheet-column-subtitle {
   display: block;
   overflow: hidden;
@@ -58,6 +63,10 @@
   font-weight: var(--base-text-weight-normal);
   line-height: var(--base-text-lineHeight-tight);
   text-overflow: ellipsis;
+  white-space: normal;
+}
+
+.sheet-grid .sheet-column-subtitle-part {
   white-space: nowrap;
 }
 

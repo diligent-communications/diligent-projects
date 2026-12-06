@@ -24,7 +24,7 @@ import { errorMessage } from '../src/draws/model.ts';
 import { changeOrdersCategoryId, checkedAdd, drawItemFields, DrawsError, drawsIdPattern, formatMoney, isDrawsId, localBusinessDate, maxBillDocumentBytes, maxChangeOrderScopeLength, maxLineNoteLength, messageForCode, type AcceptedEstimatePacket, type Actor, type BillDocument, type DrawAuthorization, type DrawBook, type DrawGroup, type DrawPricing, type DrawLine, type OwnerItemAdjustment } from '../src/draws/model.ts';
 import { buildDraftPacketPreview, reprintPacket, sha256Hex, sha256HexBytes, verifyPacket } from '../src/draws/packet.ts';
 import { checkedContractDocument } from '../src/draws/contract.ts';
-import { applyOwnerItemAdjustment, ownerContractAmounts } from '../src/draws/owner-items.ts';
+import { applyOwnerItemAdjustment, ownerContractAmounts, ownerItemHostDays } from '../src/draws/owner-items.ts';
 import { drawJobSummary, lineFinish, wholeJobFigures } from '../src/draws/sheet-figures.ts';
 import { lookupBills, preflightBill, suggestMatches, unresolvedBills } from '../src/draws/vendor-bills.ts';
 import { effectiveMarkup, emptyAllowanceItems, estimateProjectCost, estimateRows, formatCents, groupedEstimateAmounts, maxUnlockReasonLength, projectLine, readEstimateDraft, type StructuredEstimate } from '../src/estimate/model.ts';
@@ -1691,12 +1691,12 @@ export const drawsOperations: readonly OperationDefinition[] = [
   readOperation(
     'draws.get_book',
     'Read the Draw book',
-    'Read the Draw book, including each Cost-Plus cost entry and its counted gross, markup, Tax choice and rate when priced, accepted line items and category codes when saved, its revision, the job summary (contractCents, billedCents and leftCents), the Contingency balance, each change order with billedCents and leftToBillCents, and the invoice of each issued Draw. An invoice status of missing can be finished with draws.finish_invoice. A job whose estimate is not accepted is refused with estimate_not_accepted.',
+    'Read the Draw book, including the host business day of each owner-item change (ownerItemDays, derived, not stored), each Cost-Plus cost entry and its counted gross, markup, Tax choice and rate when priced, accepted line items and category codes when saved, its revision, the job summary (contractCents, billedCents and leftCents), the Contingency balance, each change order with billedCents and leftToBillCents, and the invoice of each issued Draw. An invoice status of missing can be finished with draws.finish_invoice. A job whose estimate is not accepted is refused with estimate_not_accepted.',
     "Draws (with each issued Draw's invoice number and status); Billing: Reopen Draw N reads its revision",
     {},
     (record, _input, context) => ({
       book: bookView(record.book),
-      ...(record.book.ownerItemAdjustments?.length ? { ownerContract: ownerContractAmounts(record.book) } : {}),
+      ...(record.book.ownerItemAdjustments?.length ? { ownerContract: ownerContractAmounts(record.book), ownerItemDays: ownerItemHostDays(record.book) } : {}),
       costEntries: costPlusEntries(record.book),
       summary: drawJobSummary(record.book),
       customerDrawSources: context.lineTransferOwner ? customerDrawSources(record.book) : [],

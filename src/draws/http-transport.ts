@@ -47,7 +47,7 @@ export async function readDrawsStanding(jobId: string, fetcher?: typeof fetch, s
   if (answer.ok) {
     const state = stateFromReadAnswer(answer);
     if (state?.book.jobId === jobId && state.revision !== null) {
-      const base = { book: state.book, revision: state.revision, invoices: state.invoices ?? {} };
+      const base = { book: state.book, revision: state.revision, invoices: state.invoices ?? {}, ownerItemDays: state.ownerItemDays };
       if (loaded.status !== 'loaded') storage.save(localFromServer(jobId, base));
       else if (canRunOnline(loaded.record)) {
         const next = adoptNewerServer(loaded.record, base);

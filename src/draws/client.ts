@@ -1,3 +1,4 @@
+import { hostDaysFrom } from './owner-items.ts';
 import { applyDrawCommand, type DrawCommand } from './commands.ts';
 import { DrawsError, errorMessage, hasMessage, messageForCode, type Actor, type DrawBook } from './model.ts';
 import type { ChangeOrder } from './model.ts';
@@ -54,7 +55,7 @@ export type DrawInvoiceFact = { invoiceId: string; number: string | null; status
  * What the screen shows: the book and its revision, and (from `draws.get_book`) each issued Draw's invoice facts.
  * A write answer carries no invoice facts; the facts last read are kept until the next read.
  */
-export type ScreenState = { book: DrawBook; revision: number | null; invoices?: Record<string, DrawInvoiceFact> };
+export type ScreenState = { book: DrawBook; revision: number | null; invoices?: Record<string, DrawInvoiceFact>; ownerItemDays?: Readonly<Record<string, string>> };
 
 export type CommandOutcome = {
   state: ScreenState;
@@ -757,9 +758,10 @@ export function reloadRequestFor(jobId: string): { name: string; input: Record<s
 
 export function stateFromReadAnswer(answer: OperationAnswerLike): ScreenState | null {
   if (!answer.ok) return null;
-  const result = answer.result as { revision?: unknown; data?: { book?: DrawBook; invoices?: Record<string, DrawInvoiceFact> } } | null;
+  const result = answer.result as { revision?: unknown; data?: { book?: DrawBook; invoices?: Record<string, DrawInvoiceFact>; ownerItemDays?: unknown } } | null;
   if (!result?.data?.book || typeof result.revision !== 'number') return null;
-  return { book: result.data.book, revision: result.revision, invoices: result.data.invoices ?? {} };
+  const state: ScreenState = { book: result.data.book, revision: result.revision, invoices: result.data.invoices ?? {} };
+  return result.data.ownerItemDays === undefined ? state : { ...state, ownerItemDays: hostDaysFrom(result.data.ownerItemDays) };
 }
 
 type OperationAnswerLike =

@@ -9,7 +9,7 @@ import test, { type TestContext } from 'node:test';
 import { deriveDraft, projectLine, putItem, readEstimateDraft, renameEstimateLine, setQuantity, type EstimateTemplate } from '../src/estimate/model.ts';
 import { proposalContent, putProposalRow, removeProposalRow, setProposalPlans, setProposalScheduleTemplate } from '../src/estimate/proposal.ts';
 import { groupedEstimateRowId, pinSavedRevision, type Packet } from '../src/jobs/packet.ts';
-import type { DrawBook } from '../src/draws/model.ts';
+import { localBusinessDate, type DrawBook } from '../src/draws/model.ts';
 import { buildDraftPacketPreview } from '../src/draws/packet.ts';
 import { drawPaper } from '../src/documents/draw-paper.ts';
 import { drawsStoreFor } from './draws-store.ts';
@@ -623,6 +623,10 @@ test('accepted owner adjustment clears $25 once, returns exactly $250, and prese
   assert.deepEqual(record(), before);
   const saved = ok(call('draws.adjust_owner_item', marked));
   const book = record().book;
+  // The change log's host business day is derived on every read and never written to the book.
+  assert.deepEqual((ok(call('draws.get_book')).data as { ownerItemDays: unknown }).ownerItemDays,
+    { mark: localBusinessDate('2026-01-02T03:04:05.000Z') });
+  assert.equal('ownerItemDays' in book, false);
   assert.equal(saved.revision, before.revision + 1);
   const receipt = book.ownerItemAdjustments![0]!;
   assert.deepEqual(receipt.cleared, [

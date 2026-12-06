@@ -2,11 +2,18 @@ import { browserDeviceStorage, createDeviceStorage, type KeyValueStorage } from 
 import type { DrawCommand } from './commands.ts';
 import { assertBookComputable } from './engine.ts';
 import { recoverAfterReload, shownBook, worksOffline, type DrawsBase, type LocalDraws } from './offline-draft.ts';
+import { hostDaysFrom } from './owner-items.ts';
 
 const prefix = 'diligent.draws.draft.v1:';
 const saveStates = ['synced', 'local', 'sending', 'uncertain', 'conflict', 'refused'];
 const isObject = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 const isRevision = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+
+/** Read facts are optional: keep only well-formed host days, exactly as the network decoder does. */
+function withHostDays<T extends object>(value: T, key: string): T {
+  const days = (value as Record<string, unknown>)[key];
+  return days === undefined ? value : { ...value, [key]: hostDaysFrom(days) };
+}
 
 function validBook(jobId: string, book: unknown): boolean {
   if (!isObject(book) || book.jobId !== jobId || !Array.isArray(book.categories) || !Array.isArray(book.lines)
@@ -41,7 +48,8 @@ const format = {
     } else if (refusal !== null) return null;
     try {
       shownBook(record as LocalDraws);
-      return record as LocalDraws;
+      return { ...record, base: withHostDays(base, 'ownerItemDays'),
+        conflict: conflict && withHostDays(conflict, 'serverOwnerItemDays') } as LocalDraws;
     } catch {
       return null;
     }

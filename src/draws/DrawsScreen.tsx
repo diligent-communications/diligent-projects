@@ -92,6 +92,8 @@ type Props = {
   onReadChangeOrderDocument?: (changeOrderId: string, expectedSha256: string) => Promise<BillDocumentBytes | null>;
   /** Invoice facts for each issued Draw, from the same `draws.get_book` read as `book`. */
   invoices?: Record<string, DrawInvoiceFact>;
+  /** The host business day of each owner-item change, from the same read (kept with the device copy). */
+  ownerItemDays?: Readonly<Record<string, string>>;
   /** Billing reads for the Bill to choice and the Invoice tab. Without them (standalone) issue has no Bill to and the tab shows the packet. */
   billing?: DrawsBillingReads;
   /** The Draw to open first (a link from its invoice); otherwise the newest Draw. */
@@ -179,7 +181,7 @@ export function DrawsScreen(props: Props) {
   return <DrawsScreenForJob key={startBook.jobId} {...props} />;
 }
 
-function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = null, actor = { kind: 'person' }, owner = true, onCommand, onReload, onFinishInvoice, onReadBillDocument, onReadChangeOrderDocument, invoices: controlledInvoices, billing, initialDrawId = null, device, issueDisabledReason, queuedCustomerPurchase }: Props) {
+function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = null, actor = { kind: 'person' }, owner = true, onCommand, onReload, onFinishInvoice, onReadBillDocument, onReadChangeOrderDocument, invoices: controlledInvoices, ownerItemDays, billing, initialDrawId = null, device, issueDisabledReason, queuedCustomerPurchase }: Props) {
   const startBook = controlledBook ?? initialBook;
   if (!startBook) throw new Error('DrawsScreen needs a book or an initialBook.');
   const [state, setState] = useState<ScreenState>({ book: startBook, revision: controlledBook ? baseRevision : null, invoices: controlledInvoices });
@@ -910,7 +912,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
             </li>)}
           </ul>
         </section>}
-        {view === 'sheet' && <OwnerItemChangeLog book={book} revision={state.revision ?? 0}
+        {view === 'sheet' && <OwnerItemChangeLog book={book} revision={state.revision ?? 0} hostDays={ownerItemDays ?? {}}
           canAttach={owner && serverMode && state.revision !== null && !busy && !issueDisabledReason}
           onReload={reloadNow} />}
         {!draw ? (

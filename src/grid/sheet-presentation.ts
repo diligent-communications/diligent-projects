@@ -56,6 +56,21 @@ function moneyWidth(root: HTMLElement, selector: string, cell: HTMLElement, canv
 
 const BAND_TITLE = ':is(.row-band-category, .row-band-sub) .band-title';
 
+/** Each " · " part stays whole, so a heading wraps between facts and never inside an invoice number. */
+function subtitleLine(document: Document, subtitle: string) {
+  const line = document.createElement('span');
+  line.className = 'sheet-column-subtitle';
+  const parts = subtitle.split(' · ');
+  parts.forEach((text, index) => {
+    const part = document.createElement('span');
+    part.className = 'sheet-column-subtitle-part';
+    part.textContent = index < parts.length - 1 ? `${text} ·` : text;
+    line.append(part);
+    if (index < parts.length - 1) line.append(' ');
+  });
+  return line;
+}
+
 /** Decorate the DOM the pinned grid owns. Its own layout controls can replace the headers and rows. */
 export function watchSheetPresentation(root: HTMLElement, columns: readonly SheetColumn[]) {
   const byField = new Map(columns.filter((column) => column.subtitle || column.className).map((column) => [`_b_${column.key}`, column]));
@@ -68,12 +83,14 @@ export function watchSheetPresentation(root: HTMLElement, columns: readonly Shee
         for (const name of column.className?.split(/\s+/).filter(Boolean) ?? []) element.classList.add(name);
         const title = element.querySelector('.tabulator-col-title');
         if (title && column.subtitle && !title.querySelector('.sheet-column-subtitle')) {
-          const line = root.ownerDocument.createElement('span');
-          line.className = 'sheet-column-subtitle';
-          line.textContent = column.subtitle;
-          title.append(line);
+          title.append(subtitleLine(root.ownerDocument, column.subtitle));
         }
       }
+      // A long heading such as "Final · Issued · SYB-3043" takes a second line instead of being cut off.
+      const parts = [...root.querySelectorAll<HTMLElement>('.sheet-column-subtitle')]
+        .map((line) => line.querySelectorAll<HTMLElement>('.sheet-column-subtitle-part'))
+        .filter((line) => line.length > 1);
+      root.toggleAttribute('data-subtitle-wraps', parts.some((line) => line[line.length - 1]!.offsetTop > line[0]!.offsetTop));
     }
     fitBandTitles();
   }

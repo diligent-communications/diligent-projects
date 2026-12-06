@@ -588,7 +588,12 @@
 }
 
 @media (min-width: 601px) {
-  .estimate-screen .sheet-grid [data-grid-host] .row-item .tabulator-cell:has(.estimate-code) {
+  .estimate-screen .sheet-grid [data-grid-host] :is(.row-item .tabulator-cell:has(.estimate-code), .estimate-add .tabulator-cell.dg-col-code) {
+    padding-inline: var(--base-size-4);
+  }
+
+  /* "Mixed" reads in full in a locked item's Tax cell. */
+  .estimate-screen .sheet-grid [data-grid-host] .tabulator-cell.dg-col-tax {
     padding-inline: var(--base-size-4);
   }
 
@@ -612,8 +617,22 @@
     padding-inline-end: 0;
   }
 
+  /* An exact rate such as 9999.999999% shows every digit at rest. */
+  .estimate-screen .sheet-grid .dg-col-markup .cell-edit input {
+    padding-inline-start: var(--base-size-2);
+  }
+
   .estimate-screen .sheet-grid :is(.dg-col-item, .dg-col-unit) .cell-edit input {
     padding-inline-start: 0;
+  }
+
+  /* A working unit such as "allowance" reads in full. */
+  .estimate-screen .sheet-grid [data-grid-host] .tabulator-cell.dg-col-unit {
+    padding-inline-end: var(--base-size-4);
+  }
+
+  .estimate-screen .sheet-grid .dg-col-unit .cell-edit input {
+    padding-inline-end: 0;
   }
 
   .estimate-screen .row-item .helper-word {

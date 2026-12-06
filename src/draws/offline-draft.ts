@@ -12,7 +12,11 @@ const offlineKinds = [
 ] as const;
 
 export type OfflineDrawCommand = Extract<DrawCommand, { type: typeof offlineKinds[number] }>;
-export type DrawsBase = { book: DrawBook; revision: number; invoices: Record<string, DrawInvoiceFact> };
+/**
+ * The last saved book read, with the read facts that came with it: each issued Draw's invoice and, when the server
+ * gives them, the host business day of each owner-item change (`ownerItemDays`). Both are read data, never part of the book.
+ */
+export type DrawsBase = { book: DrawBook; revision: number; invoices: Record<string, DrawInvoiceFact>; ownerItemDays?: Readonly<Record<string, string>> };
 export type QueuedCommand = { requestId: string; command: OfflineDrawCommand; sentBaseRevision: number | null };
 export type DrawsSend = { jobId: string; requestId: string; command: OfflineDrawCommand; baseRevision: number };
 export type LocalDraws = {
@@ -20,7 +24,8 @@ export type LocalDraws = {
   base: DrawsBase;
   queue: readonly QueuedCommand[];
   saveState: 'synced' | 'local' | 'sending' | 'uncertain' | 'conflict' | 'refused';
-  conflict: { serverRevision: number; serverBook: DrawBook; serverInvoices: DrawsBase['invoices'] } | null;
+  /** The competing saved book with the read facts that came with it. */
+  conflict: { serverRevision: number; serverBook: DrawBook; serverInvoices: DrawsBase['invoices']; serverOwnerItemDays?: DrawsBase['ownerItemDays'] } | null;
   refusal: { requestId: string; code: string; message: string } | null;
   retryScheduled: boolean;
   sendingAt: number | null;
@@ -126,9 +131,11 @@ function isSending(record: LocalDraws, requestId: string): boolean {
   return record.saveState === 'sending' && record.queue[0]?.requestId === requestId;
 }
 
-export function applyAccepted(record: LocalDraws, requestId: string, base: DrawsBase): LocalDraws {
-  if (!isSending(record, requestId) || base.book.jobId !== record.jobId || base.revision <= record.base.revision) return record;
+/** A write answer carries the book and revision alone, so the read facts last confirmed stay with the new base. */
+export function applyAccepted(record: LocalDraws, requestId: string, accepted: Pick<DrawsBase, 'book' | 'revision'>): LocalDraws {
+  if (!isSending(record, requestId) || accepted.book.jobId !== record.jobId || accepted.revision <= record.base.revision) return record;
   const queue = record.queue.slice(1);
+  const base = { ...record.base, book: accepted.book, revision: accepted.revision };
   return { ...localFromServer(record.jobId, base), queue, saveState: queue.length ? 'local' : 'synced' };
 }
 
@@ -155,8 +162,9 @@ export function adoptNewerServer(record: LocalDraws, server: DrawsBase): LocalDr
     if (canRunOnline(record)) return { ...record, base: server };
     // Billing can void or finish an invoice without advancing Draws. The invoice facts belong to the
     // same base book, so refresh them without changing that book, the queue, or its send state.
-    if (JSON.stringify(server.invoices) === JSON.stringify(record.base.invoices)) return record;
-    return { ...record, base: { ...record.base, invoices: server.invoices } };
+    if (JSON.stringify(server.invoices) === JSON.stringify(record.base.invoices)
+      && JSON.stringify(server.ownerItemDays) === JSON.stringify(record.base.ownerItemDays)) return record;
+    return { ...record, base: { ...record.base, invoices: server.invoices, ownerItemDays: server.ownerItemDays } };
   }
   if (server.revision <= (record.conflict?.serverRevision ?? record.base.revision)) return record;
   // A newer read alone cannot tell whether the in-flight request was one of the writes.
@@ -164,13 +172,16 @@ export function adoptNewerServer(record: LocalDraws, server: DrawsBase): LocalDr
   if (canRunOnline(record)) return localFromServer(record.jobId, server);
   return {
     ...record, saveState: 'conflict', refusal: null, retryScheduled: false, sendingAt: null,
-    conflict: { serverRevision: server.revision, serverBook: server.book, serverInvoices: server.invoices },
+    conflict: { serverRevision: server.revision, serverBook: server.book, serverInvoices: server.invoices, serverOwnerItemDays: server.ownerItemDays },
   };
 }
 
 function conflictBase(record: LocalDraws): DrawsBase | null {
   const conflict = record.conflict;
-  return conflict && { book: conflict.serverBook, revision: conflict.serverRevision, invoices: conflict.serverInvoices };
+  // The days read with the competing book. A server or device copy that predates them keeps the days already read:
+  // a change's host day never changes, and a change first seen in the newer book has none until the next read.
+  return conflict && { book: conflict.serverBook, revision: conflict.serverRevision, invoices: conflict.serverInvoices,
+    ownerItemDays: conflict.serverOwnerItemDays ?? record.base.ownerItemDays };
 }
 
 export function keepDeviceEdits(record: LocalDraws, newId: NewId = newRequestId): LocalDraws {

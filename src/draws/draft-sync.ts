@@ -47,7 +47,7 @@ export async function syncDrawsOnce(
 
   if (answer.ok && answer.requestId === request.requestId && answer.book.jobId === request.jobId
       && typeof answer.revision === 'number' && Number.isSafeInteger(answer.revision) && answer.revision > request.baseRevision) {
-    const accepted = applyAccepted(latest, request.requestId, { book: answer.book, revision: answer.revision, invoices: latest.base.invoices });
+    const accepted = applyAccepted(latest, request.requestId, { book: answer.book, revision: answer.revision });
     if ((answer.latestRevision ?? answer.revision) > answer.revision) {
       const next: LocalDraws = canRunOnline(accepted) ? accepted : { ...accepted, saveState: 'conflict' };
       access.set(next);
@@ -98,7 +98,7 @@ export function drawsDraftTransport(fetcher?: typeof fetch): DrawsTransport {
       const { name, input } = reloadRequestFor(jobId);
       const state = stateFromReadAnswer(await callDrawsOperation(name, input, fetcher));
       if (!state || state.revision === null || !Number.isSafeInteger(state.revision)) throw new Error('The saved Draw book could not be read.');
-      return { book: state.book, revision: state.revision, invoices: state.invoices ?? {} };
+      return { book: state.book, revision: state.revision, invoices: state.invoices ?? {}, ownerItemDays: state.ownerItemDays };
     },
   };
 }
