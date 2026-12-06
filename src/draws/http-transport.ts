@@ -84,6 +84,8 @@ export async function acceptEstimate(jobId: string, requestId: string, contingen
   return { ok: true, book: result.book, revision: result.revision };
 }
 
+export type AcceptanceEntry = { estimateRevision: number; packetDigest: string; acceptedAt: string; siteLabel: string | null };
+
 export type EstimateLockStatus = {
   locked: boolean;
   canSetOwnerItems?: boolean;
@@ -95,6 +97,8 @@ export type EstimateLockStatus = {
   acceptedDraft: EstimateDraft | null;
   acceptedProjectCostCents?: number | null;
   packet: Packet | null;
+  /** Every accepted packet, oldest first. Absent when the host does not report it. */
+  acceptances?: AcceptanceEntry[];
   proposalPaper?: { sha256: string; previewSha256: string } | null;
   contractPaper?: { sha256: string; previewSha256: string } | null;
   contractProjectName?: string | null;

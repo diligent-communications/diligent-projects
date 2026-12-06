@@ -10,6 +10,8 @@ import type { ShownPaper } from './record-signed-state.ts';
 export type EstimatePaperPreviewFile = PaperFile & {
   preview: ProposalPaperDocument;
   revision: number;
+  /** Set when the read named an exact accepted packet. */
+  packetDigest?: string;
   accepted: boolean;
   currentAcceptance: boolean;
 };
@@ -36,7 +38,7 @@ export type ContractPaperResult =
   | { ok: false; code: string; message: string };
 
 async function readProposalPaper(
-  input: { jobId: string; revision?: number; preview: true },
+  input: { jobId: string; revision?: number; packetDigest?: string; preview: true },
   fetcher?: typeof fetch,
 ): Promise<WorkingProposalPaperResult> {
   const answer = await callDrawsOperation('paper.estimate', input, fetcher);
@@ -79,6 +81,16 @@ export async function readAcceptedProposalPaper(
   fetcher?: typeof fetch,
 ): Promise<WorkingProposalPaperResult> {
   return readProposalPaper({ jobId, revision, preview: true }, fetcher);
+}
+
+/** Read the kept proposal of one exact earlier or current acceptance. An unknown digest is refused, never answered with another acceptance. */
+export async function readAcceptedProposalPaperByDigest(
+  jobId: string,
+  revision: number,
+  packetDigest: string,
+  fetcher?: typeof fetch,
+): Promise<WorkingProposalPaperResult> {
+  return readProposalPaper({ jobId, revision, packetDigest, preview: true }, fetcher);
 }
 
 /** Read a verified kept contract PDF + preview, or an unkept draft preview with setup readiness, from `paper.contract`. */

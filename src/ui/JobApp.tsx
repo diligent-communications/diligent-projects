@@ -24,6 +24,7 @@ import { callDrawsOperation, readDrawsStanding, type DrawsStanding } from '../dr
 import { EstimateUnlockSettings } from './EstimateUnlockSettings';
 import { useEstimateLock } from './estimate-lock-read';
 import type { PacketView } from './PacketPreview';
+import { HistoricalPapers } from './HistoricalPapers';
 import { PreviewScreen } from './PreviewScreen';
 import { jobColumns, jobNarrow, jobRows } from './jobs-list';
 import { NewJobDialog, emptyJobDetails, type JobCreateInput } from './NewJobDialog';
@@ -858,11 +859,13 @@ function JobWorkspace({ jobId, route, jobCount, jobStage, initialRecord, writerI
           </div>
         </section>
       ) : null}
-      {onPreview ? (
+      {route.name === 'preview' && route.accepted ? (
+        <HistoricalPapers jobId={jobId} selection={route.accepted} view={packetView} onViewChange={setPacketView} />
+      ) : onPreview ? (
         <PreviewScreen record={record} unsavedEdit={unsavedEdit} loadRefreshSettled={loadRefreshSettled}
           refreshSavedCopy={refreshSavedCopy} isCurrent={isCurrentPreviewRecord} onPin={commit}
           view={packetView} onViewChange={setPacketView} />
-      ) : <div className={onEstimate ? 'estimate-app estimate-shell' : 'estimate-app'}>
+      ) :<div className={onEstimate ? 'estimate-app estimate-shell' : 'estimate-app'}>
         {onEstimate ? (
           screenDraft ? <TypedRevertChoices.Provider value={devicePage ? deviceChoices.registerRevert : null}><EstimateScreen draft={screenDraft} amountLocked={amountLocked} drawBook={drawsStanding?.kind === 'accepted' ? drawsStanding.state.book : undefined} onChange={updateDraft} pending={pendingEdits} onPendingChange={setPendingEdits} documents={record.snapshot.documents} onCustomerFurnishedEdit={updateCustomerFurnished}
             acceptedProjectCostCents={estimateLock?.acceptedProjectCostCents}
