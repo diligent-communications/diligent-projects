@@ -1,6 +1,6 @@
 import type { DrawInvoiceFact } from './client.ts';
 import { applyDrawCommand, needsSavedConfirmation, type DrawCommand } from './commands.ts';
-import { DrawsError, errorMessage, formatMoney, formatRate, taxChoiceText, type DrawBook } from './model.ts';
+import { DrawsError, errorMessage, formatLineMarkup, formatMoney, formatRate, taxChoiceText, type DrawBook } from './model.ts';
 
 const offlineKinds = [
   'create_draft', 'remove_draft', 'mark_draw_final', 'set_tax_rate', 'set_line_amount', 'apply_suggestion',
@@ -255,7 +255,7 @@ export function drawsDifferences(device: DrawBook, saved: DrawBook): string[] {
     compare(`${label}: Approved`, formatMoney(left.approvedCents), formatMoney(right.approvedCents));
     compare(`${label}: Manual cost`, formatMoney(left.manualCostCents), formatMoney(right.manualCostCents));
     compare(`${label}: Cost override`, formatMoney(left.overrideCostCents), formatMoney(right.overrideCostCents));
-    compare(`${label}: Markup`, formatRate(left.markupBps), formatRate(right.markupBps));
+    compare(`${label}: Markup`, formatLineMarkup(left), formatLineMarkup(right));
     compare(`${label}:`, left.done ? 'Done' : 'Open', right.done ? 'Done' : 'Open');
   }
   const lines = new Map([...device.lines, ...saved.lines].map((line) => [line.lineId, line.label]));

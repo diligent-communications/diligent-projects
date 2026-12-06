@@ -1,7 +1,6 @@
-// An exact line markup (`markupMicroPercent`, up to six decimal places of a percent) is supported on the working
-// Estimate only: the one-save import, line edits, the app's sync, reads and the preview carry it unchanged, and every
-// route into the Draw book (acceptance, Cost-Plus terms, re-acceptance after unlock) refuses it by name with nothing
-// written. Synthetic data only.
+// An exact line markup (`markupMicroPercent`, up to six decimal places of a percent) on the working Estimate: the
+// one-save import, line edits, the app's sync, reads and the preview carry it unchanged. Fixed-Price acceptance keeps it
+// (see exact-rate-acceptance.test.ts); Cost-Plus terms refuse it by name with nothing written. Synthetic data only.
 
 import assert from 'node:assert/strict';
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
@@ -217,29 +216,32 @@ test('the app sync carries the exact rate and refuses a copy that would store it
   assert.equal(Object.hasOwn(s.line('syn-fine'), 'markupMicroPercent'), false);
 }));
 
-test('acceptance, Cost-Plus and re-acceptance refuse exact-rate lines by name and write nothing', () => withStore((store) => {
+test('Cost-Plus terms refuse exact-rate lines by name and write nothing; Fixed-Price acceptance and re-acceptance keep them', () => withStore((store) => {
   const s = session(store);
-  const named = refusedWithoutWrite(store, () => s.call('estimate.accept', { jobId, requestId: 'accept-fine', contingencyCents: 0 }), 'estimate_markup_draft_only',
+  const named = refusedWithoutWrite(store, () => s.call('estimate.accept', { jobId, requestId: 'accept-cost-plus', pricing: 'cost_plus', contingencyCents: 0 }), 'cost_plus_markup_exact',
     /^Lines syn-fine, syn-tiny have markups with more than two decimal places/);
   assert.deepEqual(named?.details?.lineIds, ['syn-fine', 'syn-tiny']);
-  refusedWithoutWrite(store, () => s.call('estimate.accept', { jobId, requestId: 'accept-cost-plus', pricing: 'cost_plus', contingencyCents: 0 }), 'estimate_markup_draft_only');
-  refusedWithoutWrite(store, () => s.call('estimate.accept', { jobId, requestId: 'accept-named', costPlus: { lineIds: ['syn-whole'] }, contingencyCents: 0 }), 'estimate_markup_draft_only');
+  refusedWithoutWrite(store, () => s.call('estimate.accept', { jobId, requestId: 'accept-named', costPlus: { lineIds: ['syn-whole', 'syn-tiny'] }, contingencyCents: 0 }), 'cost_plus_markup_exact',
+    /^Line syn-tiny has a markup with more than two decimal places/);
   refusedWithoutWrite(store, () => s.call('draws.get_book', { jobId }), 'estimate_not_accepted');
 
-  // With whole rates the same estimate is accepted as before; after unlocking, a new exact rate blocks re-acceptance.
-  ok(s.edit('estimate.put_line', { lineId: 'syn-fine', markupBps: 1235 }));
-  ok(s.edit('estimate.put_line', { lineId: 'syn-tiny', markupBps: null }));
-  const accepted = ok(s.call('estimate.accept', { jobId, requestId: 'accept-whole', contingencyCents: 0 }));
-  const book = accepted.book as { lines: Array<{ lineId: string; markupBps: number | null; approvedCents: number }> };
-  assert.deepEqual(book.lines.map(({ lineId, markupBps }) => [lineId, markupBps]), [['syn-fine', 1235], ['syn-tiny', 1000], ['syn-whole', 1235], ['syn-zero', 0], ['syn-default', 1000]]);
-  refusedWithoutWrite(store, () => s.edit('estimate.put_line', { lineId: 'syn-fine', markupMicroPercent: fine }), 'estimate_locked');
+  // Fixed-Price acceptance keeps the exact rates and the estimate's own line amounts.
+  const accepted = ok(s.call('estimate.accept', { jobId, requestId: 'accept-fine', contingencyCents: 0 }));
+  const book = accepted.book as { lines: Array<{ lineId: string; markupBps: number | null; markupMicroPercent?: number; approvedCents: number }> };
+  assert.deepEqual(book.lines.map(({ lineId, markupBps, markupMicroPercent }) => [lineId, markupBps, markupMicroPercent ?? null]),
+    [['syn-fine', null, fine], ['syn-tiny', null, tiny], ['syn-whole', 1235, null], ['syn-zero', 0, null], ['syn-default', 1000, null]]);
+  assert.equal(book.lines.reduce((sum, line) => sum + line.approvedCents, 0), 269_303);
+  refusedWithoutWrite(store, () => s.edit('estimate.put_line', { lineId: 'syn-whole', markupMicroPercent: fine }), 'estimate_locked');
+
+  // After unlocking, a new exact rate on a whole-rate line is accepted again at its exact amount.
   ok(s.call('estimate.unlock', { jobId, baseRevision: accepted.revision, requestId: 'unlock', reason: 'Synthetic rate correction' }));
-  ok(s.edit('estimate.put_line', { lineId: 'syn-fine', markupMicroPercent: fine }));
-  const bookBefore = ok(s.call('draws.get_book', { jobId }));
-  refusedWithoutWrite(store, () => s.call('estimate.accept', { jobId, requestId: 'reaccept-fine' }), 'estimate_markup_draft_only', /^Line syn-fine has a markup with more than two decimal places/);
-  assert.deepEqual(ok(s.call('draws.get_book', { jobId })), bookBefore);
-  // The working preview still shows the calculated amount.
+  ok(s.edit('estimate.put_line', { lineId: 'syn-tiny', markupBps: null }));
+  ok(s.edit('estimate.put_line', { lineId: 'syn-whole', markupMicroPercent: fine }));
+  ok(s.call('estimate.accept', { jobId, requestId: 'reaccept-fine' }));
   const total = (s.read().amounts as Row).totalCents as number;
+  const reaccepted = (ok(s.call('draws.get_book', { jobId })).data as Row).book as typeof book;
+  assert.equal(reaccepted.lines.reduce((sum, line) => sum + line.approvedCents, 0), total);
   assert.equal((ok(s.call('preview.read', { jobId })).packet as Row).contractorChargeCents, total);
-  assert.equal(total, 269_303 - 9999 + 10_999);
+  // 99.99 at the 10% default is 109.99; 1,000.00 at 12.345678% is 1,123.46 plus 115.15 tax, 0.04 + 0.01 below 12.35%.
+  assert.equal(total, 269_303 - 9999 + 10_999 - 4 - 1);
 }));

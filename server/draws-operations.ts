@@ -27,7 +27,7 @@ import { checkedContractDocument } from '../src/draws/contract.ts';
 import { applyOwnerItemAdjustment, ownerContractAmounts, ownerItemHostDays } from '../src/draws/owner-items.ts';
 import { drawJobSummary, lineFinish, wholeJobFigures } from '../src/draws/sheet-figures.ts';
 import { lookupBills, preflightBill, suggestMatches, unresolvedBills } from '../src/draws/vendor-bills.ts';
-import { effectiveMarkup, emptyAllowanceItems, estimateProjectCost, estimateRows, formatCents, groupedEstimateAmounts, maxUnlockReasonLength, projectLine, readEstimateDraft, type StructuredEstimate } from '../src/estimate/model.ts';
+import { acceptedLineMarkup, emptyAllowanceItems, estimateProjectCost, estimateRows, formatCents, groupedEstimateAmounts, maxUnlockReasonLength, projectLine, readEstimateDraft, type StructuredEstimate } from '../src/estimate/model.ts';
 import { canonicalJson } from '../src/jobs/revision.ts';
 import { buildPacket, estimatePacketDigest, groupedEstimateEntries, ownerEstimateItems, type Packet } from '../src/jobs/packet.ts';
 import { documentProblem, schedulePhaseTasks, scheduleTaskStatus, type IsoDate, type ScheduleTask } from '../src/schedule/model.ts';
@@ -111,7 +111,7 @@ const drawsRefusals: Record<string, number> = {
   change_order_row_fixed: 409,
   estimate_not_accepted: 409,
   estimate_incomplete: 409,
-  estimate_markup_draft_only: 409,
+  cost_plus_markup_exact: 409,
   estimate_already_unlocked: 409,
   estimate_revision_changed: 409,
   estimate_line_billed: 409,
@@ -197,7 +197,7 @@ function strictList(value: unknown, field: string, allowed: readonly string[]) {
 
 const bookFields = ['jobId', 'pricing', 'customerLabel', 'jobLabel', 'categories', 'lines', 'contingency', 'draws', 'bills', 'taxRateBps', 'amountsIncludeTax'] as const;
 const categoryFields = ['categoryId', 'name'] as const;
-const lineFields = ['lineId', 'pricing', 'categoryId', 'label', 'approvedCents', 'markupBps', 'manualCostCents', 'overrideCostCents', 'done', 'costCode', 'taxable'] as const;
+const lineFields = ['lineId', 'pricing', 'categoryId', 'label', 'approvedCents', 'markupBps', 'markupMicroPercent', 'manualCostCents', 'overrideCostCents', 'done', 'costCode', 'taxable'] as const;
 const contingencyFields = ['label', 'fundedCents'] as const;
 const rowFields = ['rowId', 'description', 'amountCents', 'attributedLineId', 'costCode', 'taxable'] as const;
 const billFields = ['billId', 'vendorLabel', 'billNumber', 'description', 'amountCents', 'costCode', 'documentSha256', 'document'] as const;
@@ -843,12 +843,15 @@ function bookFromEstimate(job: Pick<StoredJob, 'snapshot'>, contingencyCents: nu
   if (!draft || draft.lines.length === 0) {
     throw new DrawsRefusal('estimate_incomplete', `Job ${jobId} has no estimate to accept yet. Start the estimate first.`, { jobId });
   }
-  // A markup finer than a whole basis point is kept on the working estimate only. The Draw book, its Cost-Plus terms
-  // and everything that reuses accepted lines keep whole basis points, so acceptance refuses it rather than rounding it.
-  const exactRateLines = draft.lines.filter((line) => line.markupMicroPercent !== undefined).map(({ lineId }) => lineId);
-  if (exactRateLines.length > 0) {
-    const named = exactRateLines.length === 1 ? `Line ${exactRateLines[0]} has a markup` : `Lines ${exactRateLines.join(', ')} have markups`;
-    throw new DrawsRefusal('estimate_markup_draft_only', `${named} with more than two decimal places, which only a working estimate keeps. Use at most two decimal places before accepting. Nothing was saved.`, { lineIds: exactRateLines });
+  // A markup finer than a whole basis point is accepted on Fixed-Price terms exactly as the estimate holds it. Cost-Plus
+  // terms price each new cost at the line's rate and print it on the contract in whole basis points, so a Cost-Plus
+  // line with a finer rate is refused by name rather than rounded.
+  const exactCostPlus = draft.lines
+    .filter((line) => line.markupMicroPercent !== undefined && (pricing === 'cost_plus' || costPlusIds.has(line.lineId)))
+    .map(({ lineId }) => lineId);
+  if (exactCostPlus.length > 0) {
+    const named = exactCostPlus.length === 1 ? `Line ${exactCostPlus[0]} has a markup` : `Lines ${exactCostPlus.join(', ')} have markups`;
+    throw new DrawsRefusal('cost_plus_markup_exact', `${named} with more than two decimal places, which Cost-Plus terms cannot keep. Keep ${exactCostPlus.length === 1 ? 'it' : 'them'} on Fixed-Price terms, or use at most two decimal places. Nothing was saved.`, { lineIds: exactCostPlus });
   }
   const customerLabel = snapshot.customerName.trim();
   const jobLabel = snapshot.siteLabel.trim();
@@ -926,7 +929,7 @@ function bookFromEstimate(job: Pick<StoredJob, 'snapshot'>, contingencyCents: nu
     return [{
       ...common, lineId: line.lineId, label: line.name, pricing: costPlusIds.has(line.lineId) ? 'cost_plus' as const : pricing,
       costCode: itemsByLine.get(line.lineId)?.code || null, taxable: line.taxable, approvedCents: amounts.totalCents!,
-      markupBps: effectiveMarkup(line, draft.defaultMarkupBps),
+      ...acceptedLineMarkup(line, draft.defaultMarkupBps),
     }];
   });
   const book = parseNewBook({
@@ -1168,8 +1171,9 @@ function ownerAcceptanceJob<T extends Pick<StoredJob, 'snapshot'>>(jobs: JobStor
         const previous = frozen.get(line.lineId);
         if (!previous) return line;
         const { unit, quantityThousandths, unitCostCents, manualCostCents, link, taxable } = previous;
-        return { ...line, unit, quantityThousandths, unitCostCents, manualCostCents, link, taxable,
-          markupBps: previous.markupBps ?? first.defaultMarkupBps };
+        const { markupMicroPercent: _current, ...rest } = line;
+        // The first dormant basis's rate, exact when it was exact; an exact rate is never replaced by the default.
+        return { ...rest, unit, quantityThousandths, unitCostCents, manualCostCents, link, taxable, ...acceptedLineMarkup(previous, first.defaultMarkupBps) };
       }) };
     }
   }

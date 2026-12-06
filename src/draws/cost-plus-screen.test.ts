@@ -87,3 +87,22 @@ test('Cost-Plus helper shows recorded cost, rounded markup, billable and an immu
   assert.doesNotMatch(html, /Markup %<input/);
   assert.match(html, /Bill suggested \$0\.06/);
 });
+
+test('a Fixed-Price helper shows an exact accepted markup with every decimal place, never as not chosen', async () => {
+  const { DrawHelperPanel } = await vite.ssrLoadModule('/src/draws/DrawHelperPanel.tsx') as typeof import('./DrawHelperPanel.tsx');
+  const { DraftContext } = await vite.ssrLoadModule('/src/draws/useDraft.ts') as typeof import('./useDraft.ts');
+  const book = syntheticDrawBook();
+  Object.assign(book.lines[0]!, { markupBps: null, markupMicroPercent: 12_345_678, manualCostCents: 100_000 });
+  book.draws = [{ drawId: 'draw-1', status: 'draft', taxRateBps: 0, entries: [], contingencyRows: [], issue: null }];
+  const noop = () => {};
+  const render = (row: ReturnType<typeof drawHelperRows>[number]) => renderToStaticMarkup(createElement(DraftContext.Provider, {
+    value: { drafts: {}, setDraft: noop, updateDraft: noop },
+  }, createElement(DrawHelperPanel, { row, locked: false, onManualCost: noop, onOverride: noop, onMarkup: noop, onUseSuggestion: noop })));
+  const html = render(drawHelperRows(book, 'draw-1')[0]!);
+  assert.match(html, /Markup %<input[^>]*placeholder="12\.345678%"/);
+  // 1,000.00 × 1.12345678 = 1,123.46: the target is priced at the exact rate.
+  assert.match(html, /Target<\/dt><dd><span[^>]*>\$1,123\.46/);
+  Object.assign(book.lines[0]!, { markupBps: null, markupMicroPercent: undefined });
+  delete (book.lines[0] as { markupMicroPercent?: number }).markupMicroPercent;
+  assert.match(render(drawHelperRows(book, 'draw-1')[0]!), /Markup %<input[^>]*placeholder="—"/);
+});
