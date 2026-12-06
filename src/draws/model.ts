@@ -6,6 +6,7 @@
  */
 
 import type { KeptDrawPaper } from '../documents/paper.ts';
+import { formatMarkupMicroPercent } from '../estimate/model.ts';
 import type { PreparedDrawInvoice } from '../billing/model.ts';
 
 /** Who made a change. Same shape as the shared operation catalog: a kind and an optional display label. */
@@ -46,6 +47,12 @@ export type DrawLine = DrawItemFields & {
   approvedCents: number;
   /** From the accepted estimate on Cost-Plus lines. Missing markup means new costs cannot be priced. */
   markupBps: number | null;
+  /**
+   * A fixed-price line's exact accepted rate in millionths of a percent, kept as the estimate held it when it is finer
+   * than a basis point; `markupBps` is then null. Absent on every other line. Only Draw targets read it: the accepted
+   * amount in `approvedCents` is the source of truth for billing and was already calculated at this rate.
+   */
+  markupMicroPercent?: number;
   /** Cost entered by hand (not from a vendor bill). Missing is not zero. */
   manualCostCents: number | null;
   /** Cost-Plus hand costs in the order counted. Their costs sum to manualCostCents. */
@@ -602,6 +609,20 @@ export function formatMoney(cents: number | null): string {
   return `${sign}$${dollars.toLocaleString('en-US')}.${String(abs % 100).padStart(2, '0')}`;
 }
 
+/**
+ * A line's exact accepted rate, or undefined when its rate is a whole `markupBps` or not chosen. A whole rate saved
+ * beside it (only an earlier build could do that) is the later entry and wins.
+ */
+export function exactLineMarkup(line: { markupBps: number | null; markupMicroPercent?: number }): number | undefined {
+  return line.markupBps === null ? line.markupMicroPercent : undefined;
+}
+
+/** A line's markup as people read it: an exact rate with every decimal place it has, otherwise the whole rate. */
+export function formatLineMarkup(line: { markupBps: number | null; markupMicroPercent?: number }): string {
+  const exact = exactLineMarkup(line);
+  return exact === undefined ? formatRate(line.markupBps) : formatMarkupMicroPercent(exact);
+}
+
 export function formatRate(bps: number | null): string {
   if (bps == null) return 'Not chosen';
   const whole = Math.trunc(bps / 100);
@@ -776,7 +797,7 @@ const messages: Record<string, string> = {
   invalid_id: 'An ID has characters IDs do not allow.',
   book_exists: 'This job already has a Draw book.',
   estimate_not_accepted: 'This job is still a Prospect. Accept its estimate before creating Draws.',
-  estimate_markup_draft_only: 'A line markup with more than two decimal places is kept on the working estimate only. Set it to at most two decimal places before accepting. Nothing was saved.',
+  cost_plus_markup_exact: 'Cost-Plus terms keep markups with at most two decimal places. Keep a line with a finer markup on Fixed-Price terms, or set its markup to at most two decimal places. Nothing was saved.',
   estimate_incomplete: 'The estimate is not ready to accept. Every line needs an amount, and the job needs a customer and site.',
   estimate_reserved_id: 'Change orders has a reserved ID. Change the estimate line or category ID before accepting.',
   estimate_revision_changed: 'The saved estimate changed. Reload it before accepting.',

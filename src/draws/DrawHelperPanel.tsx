@@ -3,7 +3,7 @@ import type { ReactNode } from 'react';
 import { textState, type PendingState } from './client.ts';
 import type { DrawHelperRow } from './engine.ts';
 import { statusWord } from './draws-sheet.ts';
-import { formatMoney, formatRate, parseMoney, parsePercent } from './model.ts';
+import { formatLineMarkup, formatMoney, formatRate, parseMoney, parsePercent } from './model.ts';
 import { useDraftField, type DraftField } from './useDraft.ts';
 
 /** A commit handler may report a refusal (message) so the field shows it beside itself. */
@@ -176,7 +176,8 @@ export function DrawHelperPanel({ row, locked, busy = false, lineFields, lineNot
           value={row.overrideCostCents}
           onCommit={(cents) => onOverride(row.lineId, cents)}
         />
-        {costPlus ? null : <PercentField draftKey={`markup:-:${row.lineId}`} label="Markup %" value={row.markupBps} onCommit={(bps) => onMarkup(row.lineId, bps)} />}
+        {costPlus ? null : <PercentField draftKey={`markup:-:${row.lineId}`} label="Markup %" value={row.markupBps} onCommit={(bps) => onMarkup(row.lineId, bps)}
+          shown={row.markupMicroPercent === undefined ? undefined : formatLineMarkup(row)} />}
       </div>
     </div>
   );
@@ -217,7 +218,8 @@ export function MoneyField({ label, value, draftKey, onCommit }: { label: string
   );
 }
 
-export function PercentField({ label, value, draftKey, onCommit }: { label: string; value: number | null; draftKey: string; onCommit: Commit<number | null> }) {
+/** `shown` is the saved rate's text when it is not a whole basis-point value, such as an exact accepted markup. */
+export function PercentField({ label, value, draftKey, onCommit, shown }: { label: string; value: number | null; draftKey: string; onCommit: Commit<number | null>; shown?: string }) {
   const field = useDraftField(draftKey, percentText(value), (text) => readState(text, value, (typed) => parsePercent(typed, 1_000_000)));
   const commit = () => field.commit({ parse: (typed) => parsePercent(typed, 1_000_000), saved: value, toText: percentText, send: (bps) => onCommit(bps) });
   return (
@@ -226,7 +228,7 @@ export function PercentField({ label, value, draftKey, onCommit }: { label: stri
       <input
         inputMode="decimal"
         value={field.text}
-        placeholder={value == null ? '—' : formatRate(value)}
+        placeholder={value == null ? shown ?? '—' : formatRate(value)}
         onChange={(event) => field.type(event.target.value)}
         onKeyDown={(event) => {
           if (event.key === 'Enter') void commit();
