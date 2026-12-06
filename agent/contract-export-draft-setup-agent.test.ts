@@ -360,3 +360,44 @@ test('a value valid for Settings but too wide for the agency widget keeps the DR
   }
   assert.deepEqual(snapshot(directory), ready, 'the customer-ready refusals keep nothing');
 });
+
+test('a saved Settings value the agency field cannot print (nonbreaking hyphen) keeps the DRAFT preview and the named refusal; the original-form Keep still rejects it before writing', async (t) => {
+  const { directory, jobId, call, keep, cli, mcp } = await harness(t, { wording: false, form: true });
+  const settings = ok<{ revision: number }>(call('billing.get_settings'));
+  // U+2011 is accepted by Settings and is outside the agency field's Times-Roman WinAnsi set.
+  ok(call('billing.update_settings', { baseRevision: settings.revision, requestId: 'hyphen', business: { contractorRegistrationNumber: 'SYNTH\u2011REG\u2011123' } }));
+  const before = snapshot(directory);
+
+  const refused = refusal(call('paper.contract', { jobId }));
+  assert.equal(refused.code, 'paper_not_kept');
+  assert.deepEqual((refused.details as { missing: string[] }).missing, [termsIssue, defectIssue]);
+  assert.deepEqual(refusal((await mcp({})).answer).details, refused.details);
+
+  const draft = ok<Read>(call('paper.contract', { jobId, preview: true }));
+  assert.equal(draft.preview?.mark, 'DRAFT');
+  const pages = readPages(Buffer.from(draft.bytesBase64, 'base64'));
+  assert.equal(pages.length, 5);
+  assert.ok(shown(pages[3]!.content).includes('DRAFT PLACEHOLDER - NOT THE AGENCY FORM'));
+  assert.equal(pages.some((page) => page.content.includes('/OF0 Do')), false);
+  assert.equal(ok<Read>(JSON.parse((await cli('--preview', 'true')).stdout) as OperationAnswer).sha256, draft.sha256);
+  assert.equal(ok<Read>((await mcp({ preview: true })).answer).sha256, draft.sha256);
+  const { ContractPaperPreview } = await vite.ssrLoadModule('/src/documents/ContractPaperPreview.tsx') as typeof import('../src/documents/ContractPaperPreview.tsx');
+  assert.match(renderToStaticMarkup(createElement(ContractPaperPreview, { paper: draft.preview!, logoUrl: null })), /DRAFT PLACEHOLDER - NOT THE AGENCY FORM/);
+  assert.equal(refusal(keep('keep-hyphen-draft')).code, 'contract_not_ready');
+  assert.deepEqual(snapshot(directory), before, 'no refusal or preview wrote anything');
+
+  // Wording complete: the original would be printed, so the unsupported character is refused by name before anything is written.
+  const { terms, defectNotice } = syntheticContractWording;
+  const wording = ok<{ revision: number }>(call('documents.wording_status'));
+  ok(call('documents.load_wording', { baseRevision: wording.revision, requestId: 'hyphen-wording', pack: {
+    schema: 'wording-pack/v1', source: 'Synthetic legal pack', sample: false,
+    papers: { 'contract.terms': { body: terms.body }, 'contract.defect_notice': { title: defectNotice.title, citation: defectNotice.citation, body: defectNotice.body } },
+  } }));
+  const ready = snapshot(directory);
+  for (const answer of [call('paper.contract', { jobId, preview: true }), keep('keep-hyphen-ready')]) {
+    const error = refusal(answer);
+    assert.equal(error.code, 'contract_text_unsupported');
+    assert.deepEqual(error.details, { field: 'Registration Number', codePoint: 0x2011, unicode: 'U+2011' });
+  }
+  assert.deepEqual(snapshot(directory), ready, 'the original-form refusals keep and write nothing');
+});

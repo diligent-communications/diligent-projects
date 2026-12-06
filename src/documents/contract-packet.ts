@@ -789,13 +789,14 @@ export function composeContractPacket(input: ContractPacketInput): ContractPacke
       // The original prints its own dollar sign before both bond or deposit blanks, so the amount is filled without one.
       bondOrDeposit: business.contractorBondOrDepositCents == null ? '' : formatMoney(business.contractorBondOrDepositCents).replace('$', ''),
     });
-    try {
-      placeNoticeFormText(noticeToCustomerForm, noticeForm);
-    } catch (error) {
-      // A value the agency widget cannot hold is refused when the original would be printed. A DRAFT or SAMPLE packet
-      // prints a placeholder instead and never draws the original, so it stays available and the readiness lists what is missing.
-      if (!(error instanceof NoticeFormValueTooLong)) throw error;
-      if (readiness.customerReady) {
+    // The agency widget is measured only when the original would be printed. A DRAFT or SAMPLE packet prints a labelled
+    // placeholder and never draws the original, so no value is measured against its fonts or widths and the readiness
+    // lists what is missing. A customer-ready packet still refuses a value the widget cannot hold or print.
+    if (readiness.customerReady) {
+      try {
+        placeNoticeFormText(noticeToCustomerForm, noticeForm);
+      } catch (error) {
+        if (!(error instanceof NoticeFormValueTooLong)) throw error;
         throw new ContractCompositionError('notice_form_value_too_long', error.message, { form: noticeToCustomerForm.formNumber, field: error.field });
       }
     }
