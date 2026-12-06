@@ -78,7 +78,8 @@ export function createWordingStore(directory: string, legacySettings: () => Pick
     stage.published();
   }
 
-  function read(at: string): Database {
+  /** The stored database, or the one wording.json would be set up as from legacy Settings. Writes nothing. */
+  function load(at: string): { database: Database; stored: boolean } {
     if (existsSync(path)) {
       let database: Database;
       try {
@@ -89,7 +90,7 @@ export function createWordingStore(directory: string, legacySettings: () => Pick
       if (database?.schema !== 'wording-store/v1' || !Number.isSafeInteger(database.revision) ||
           !database.papers || !database.lists || !database.requests || !Array.isArray(database.history) ||
           typeof database.waiverOnEveryDraw !== 'boolean') throw new Error('store_damaged');
-      return database;
+      return { database, stored: true };
     }
 
     const { waivers, contract } = legacySettings();
@@ -110,6 +111,12 @@ export function createWordingStore(directory: string, legacySettings: () => Pick
       schema: 'wording-store/v1', revision: 1, papers, lists: {}, requests: {}, history,
       waiverOnEveryDraw: Boolean(papers['waiver.conditional_progress'] || papers['waiver.conditional_final']),
     };
+    return { database, stored: false };
+  }
+
+  function read(at: string): Database {
+    const { database, stored } = load(at);
+    if (stored) return database;
     // Setting up the missing wording.json: only its final rename, held by Windows past the shared retry's last attempt,
     // becomes the named refusal. wording.json was not created and this stage stays with its record for the listener's
     // passes, so the next read sets it up under a new stage. The rename error stays as the cause; the answer names no path.
@@ -121,6 +128,8 @@ export function createWordingStore(directory: string, legacySettings: () => Pick
 
   return {
     read,
+    /** The same wording as `read`, without ever setting up wording.json: a reader that must write nothing uses this. */
+    peek: (at: string): Database => load(at).database,
     write(request: Request, change: (contents: Contents) => Partial<Record<WordingId, PaperEntry | ListEntry>>) {
       const database = read(request.at);
       const earlier = Object.hasOwn(database.requests, request.requestId) ? database.requests[request.requestId] : undefined;
