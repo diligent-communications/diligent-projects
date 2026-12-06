@@ -301,3 +301,62 @@ test('complete setup keeps the normal no-kept outcome, the original agency page 
   assert.ok(existsSync(join(directory, 'paper', kept.sha256, 'file.pdf')));
   assert.equal(sha(readFileSync(join(directory, 'paper', kept.sha256, 'file.pdf'))), kept.sha256);
 });
+
+test('a refused plain export writes no wording or business store file even when wording.json was never set up', async (t) => {
+  const { directory, jobId, call, cli, mcp } = await harness(t, { wording: false, form: false });
+  // An install whose wording.json has not been set up yet: only legacy Settings in billing.json can supply wording.
+  rmSync(join(directory, 'wording.json'), { force: true });
+  assert.equal(existsSync(join(directory, 'wording.json')), false);
+  const before = snapshot(directory);
+  const out = join(directory, 'scratch-contract.pdf');
+
+  const http = refusal(call('paper.contract', { jobId }));
+  assert.equal(http.code, 'paper_not_kept');
+  assert.equal((http.details as { missing: string[] }).missing[0], formIssue, 'the form is still named first');
+  assert.equal((await cli('--out', out)).code, 1);
+  assert.equal((await mcp({})).isError, true);
+  assert.equal(existsSync(out), false);
+  assert.equal(existsSync(join(directory, 'wording.json')), false, 'the refusal never sets wording.json up');
+  assert.deepEqual(snapshot(directory), before, 'every file of the store is unchanged');
+});
+
+test('a value valid for Settings but too wide for the agency widget keeps the DRAFT preview and the refusal diagnosis; the customer-ready original still refuses it', async (t) => {
+  const { directory, jobId, call, keep, cli, mcp } = await harness(t, { wording: false, form: true });
+  const settings = ok<{ revision: number }>(call('billing.get_settings'));
+  // 40 capital Ws fit Settings (80 characters) and are wider than the agency field even at its smallest size.
+  ok(call('billing.update_settings', { baseRevision: settings.revision, requestId: 'wide', business: { contractorRegistrationNumber: 'W'.repeat(40) } }));
+  const before = snapshot(directory);
+
+  const refused = refusal(call('paper.contract', { jobId }));
+  assert.equal(refused.code, 'paper_not_kept');
+  assert.deepEqual((refused.details as { missing: string[] }).missing, [termsIssue, defectIssue]);
+  assert.deepEqual(refusal((await mcp({})).answer).details, refused.details);
+
+  const draft = ok<Read>(call('paper.contract', { jobId, preview: true }));
+  assert.equal(draft.preview?.mark, 'DRAFT');
+  const pages = readPages(Buffer.from(draft.bytesBase64, 'base64'));
+  assert.equal(pages.length, 5);
+  assert.ok(shown(pages[3]!.content).includes('DRAFT PLACEHOLDER - NOT THE AGENCY FORM'));
+  assert.equal(pages.some((page) => page.content.includes('/OF0 Do')), false);
+  assert.equal(ok<Read>(JSON.parse((await cli('--preview', 'true')).stdout) as OperationAnswer).sha256, draft.sha256);
+  assert.equal(ok<Read>((await mcp({ preview: true })).answer).sha256, draft.sha256);
+  const { ContractPaperPreview } = await vite.ssrLoadModule('/src/documents/ContractPaperPreview.tsx') as typeof import('../src/documents/ContractPaperPreview.tsx');
+  assert.match(renderToStaticMarkup(createElement(ContractPaperPreview, { paper: draft.preview!, logoUrl: null })), /DRAFT PLACEHOLDER - NOT THE AGENCY FORM/);
+  assert.equal(refusal(keep('keep-wide-draft')).code, 'contract_not_ready');
+  assert.deepEqual(snapshot(directory), before, 'no refusal or preview wrote anything');
+
+  // Wording complete: the packet is customer-ready and would print the original, so the fit is refused by name and nothing is kept.
+  const { terms, defectNotice } = syntheticContractWording;
+  const wording = ok<{ revision: number }>(call('documents.wording_status'));
+  ok(call('documents.load_wording', { baseRevision: wording.revision, requestId: 'wide-wording', pack: {
+    schema: 'wording-pack/v1', source: 'Synthetic legal pack', sample: false,
+    papers: { 'contract.terms': { body: terms.body }, 'contract.defect_notice': { title: defectNotice.title, citation: defectNotice.citation, body: defectNotice.body } },
+  } }));
+  const ready = snapshot(directory);
+  for (const answer of [call('paper.contract', { jobId, preview: true }), keep('keep-wide-ready')]) {
+    const error = refusal(answer);
+    assert.equal(error.code, 'notice_form_value_too_long');
+    assert.deepEqual(error.details, { form: 'F625-030-000', field: 'Registration Number' });
+  }
+  assert.deepEqual(snapshot(directory), ready, 'the customer-ready refusals keep nothing');
+});

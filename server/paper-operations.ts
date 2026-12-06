@@ -479,10 +479,13 @@ export type ContractComposeOptions = {
   additionalOwnerName?: string;
   includeAdditionalOwner?: boolean;
   requireCustomerReady: boolean;
+  /** Read only: never set up wording.json, and read the proposal from its stage while publication is pending. */
+  readOnly?: boolean;
 };
 
-function loadedContractWording(store: JobStore, now: string): ContractPaperWording {
-  const papers = billingStoreFor(store).wording.read(now).papers;
+function loadedContractWording(store: JobStore, now: string, readOnly = false): ContractPaperWording {
+  const wording = billingStoreFor(store).wording;
+  const papers = (readOnly ? wording.peek(now) : wording.read(now)).papers;
   const terms = papers['contract.terms'];
   const defect = papers['contract.defect_notice'];
   const customer = papers['contract.customer_notice'];
@@ -530,10 +533,13 @@ export function composeAcceptedContract(
     });
   }
   const files = paperStore(store.directory);
-  files.read(entry.proposalPaper.sha256);
-  const proposalPreview = files.readProposalPreview(entry.proposalPaper);
+  // A read-only caller sees a verified proposal that is still staged; it never publishes the stage.
+  if (!options.readOnly) files.read(entry.proposalPaper.sha256);
+  const proposalPreview = options.readOnly
+    ? files.readProposalPreviewStagedOrCanonical(entry.proposalPaper)
+    : files.readProposalPreview(entry.proposalPaper);
   const { business, logo } = paperProfile(store);
-  const wording = loadedContractWording(store, now);
+  const wording = loadedContractWording(store, now, options.readOnly);
   const noticeForm = approvedFormState(store.directory, noticeToCustomerForm);
   try {
     const composed = composeContractPacket({
@@ -573,7 +579,7 @@ export function composeAcceptedContract(
 function missingContractSetup(store: JobStore, jobId: string, entry: AcceptedEstimatePacket, now: string): string[] {
   if (!entry.proposalPaper) return [];
   try {
-    const { composed } = composeAcceptedContract(store, jobId, entry, now, { requireCustomerReady: false });
+    const { composed } = composeAcceptedContract(store, jobId, entry, now, { requireCustomerReady: false, readOnly: true });
     const form = approvedFormIssue(noticeToCustomerForm, approvedFormState(store.directory, noticeToCustomerForm));
     const { issues } = composed.readiness;
     return form && issues.includes(form) ? [form, ...issues.filter((issue) => issue !== form)] : [...issues];
