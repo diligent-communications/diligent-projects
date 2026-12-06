@@ -141,6 +141,27 @@ export async function unpairDevice(options: { storage: KeyValueStorage; fetcher?
   return true;
 }
 
+type PairingTarget = Pick<Window, 'addEventListener' | 'removeEventListener'> & {
+  location: Pick<Location, 'hash' | 'pathname' | 'search' | 'origin'>;
+  history: Pick<History, 'replaceState' | 'state'>;
+};
+
+/**
+ * Take a pairing link's handoff when the page opens on one, and again whenever the address changes to one in an open
+ * tab (a hash change does not reload the page), then exchange it. Start this before the app's own address listener so
+ * the handoff leaves the address before anything else reads it. Returns the stop and the latest exchange.
+ */
+export function startPairingLinks(target: PairingTarget, storage: KeyValueStorage, fetcher?: typeof fetch) {
+  let latest: Promise<boolean> | null = null;
+  const take = () => {
+    const handoff = takePairingHandoff(target.location, target.history);
+    if (handoff !== null) latest = completeDevicePairing(handoff, { origin: target.location.origin, storage, fetcher });
+  };
+  take();
+  target.addEventListener('hashchange', take);
+  return { stop: () => target.removeEventListener('hashchange', take), settled: () => latest };
+}
+
 /** Watch the stored pairing, in this tab and others of the profile. Returns the stop. */
 export function watchDevicePairing(onChange: () => void) {
   const storageChanged = (event: StorageEvent) => {

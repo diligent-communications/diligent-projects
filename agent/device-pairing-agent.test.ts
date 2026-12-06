@@ -13,7 +13,7 @@ import { createJobStore } from '../server/job-store.ts';
 import { handleApi } from '../server/local-api.ts';
 import { findOperation, type OperationAnswer } from '../server/operations.ts';
 import { createDeviceBridgeClient, type DeviceAdapter } from '../src/offline/device-edits-bridge.ts';
-import { completeDevicePairing, readDevicePairing, takePairingHandoff, unpairDevice } from '../src/offline/device-pairing.ts';
+import { completeDevicePairing, readDevicePairing, startPairingLinks, takePairingHandoff, unpairDevice } from '../src/offline/device-pairing.ts';
 import { mintPairingHandoff, pageFetch, pairTestProfile } from '../src/offline/device-pairing-fixture.ts';
 import { createScheduleDeviceActions } from '../src/offline/schedule-device-edits.ts';
 import { httpScheduleTransport } from '../src/schedule/http-transport.ts';
@@ -300,6 +300,23 @@ test('a pairing link is minted only by a local program, spent once on the loopba
   assert.equal(await completeDevicePairing('', { origin: fx.api, storage, fetcher: pageFetch(fx.api) }), false);
   assert.equal(await completeDevicePairing('C'.repeat(43), { origin: 'https://projects.example.test', storage, fetcher: pageFetch(fx.api) }), false);
   assert.equal(readDevicePairing(storage), null);
+
+  // A link opened in a tab already on the app only changes the hash: the handoff still leaves the address at once and
+  // pairs the profile, and the app's own hash listener, added after, sees only Agent access.
+  const tab = Object.assign(new EventTarget(), {
+    location: { hash: '#/job/SYN-JOB-1/schedule', pathname: '/', search: '', origin: fx.api },
+    history: { state: null, replaceState: (_state: unknown, _title: string, url?: string | URL | null) => { tab.location.hash = new URL(String(url), fx.api).hash; } },
+  });
+  const links = startPairingLinks(tab, storage, pageFetch(fx.api));
+  assert.equal(links.settled(), null, 'an ordinary address takes nothing');
+  const seen: string[] = [];
+  tab.addEventListener('hashchange', () => seen.push(tab.location.hash));
+  tab.location.hash = `#pair=${await mintPairingHandoff(fx.api)}`;
+  tab.dispatchEvent(new Event('hashchange'));
+  assert.deepEqual(seen, ['#/settings/agents']);
+  assert.equal(await links.settled(), true);
+  assert.ok(readDevicePairing(storage));
+  links.stop();
 });
 
 test('a grant works only for its own profile, origin and installation, and a page session cannot be taken over', async (t) => {
