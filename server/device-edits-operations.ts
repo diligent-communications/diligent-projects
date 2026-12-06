@@ -51,7 +51,7 @@ const operations: OperationDefinition[] = [
   {
     ...read, appRoutes: [],
     name: 'device_edits.result', tool: 'device_edits_result', title: 'Read a device action result',
-    description: 'Read a device choice receipt by request ID. Waiting and claimed mean the device action is unfinished. Saved names a confirmed revision.',
+    description: 'Read a device choice receipt by request ID. Waiting and claimed mean the device action is unfinished; claimed with appliedOnDevice true means the page applied it and is still finishing. Saved names a confirmed revision. A Draws receipt may name the writes the choice committed in saves (request ID and revision), and the unanswered request Check now settled in settled; applied_on_device without saves confirms no save.',
     app: 'The device action and status footer',
     input: {
       properties: { receiptId: { type: 'string', pattern: idPattern, description: 'The request ID returned by device_edits.act.' } },

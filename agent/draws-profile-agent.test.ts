@@ -251,7 +251,10 @@ async function fixture(t: TestContext) {
     assert.ok(offer, `${action} in ${JSON.stringify(mirror.actions)}`);
     return { subject: mirror.subject, version: mirror.version, action, token: offer.token, requestId };
   };
-  const result = async (call: Call, receiptId: string) => ok<{ status: string; revision?: number; cause?: { code: string } }>(await call('device_edits.result', { receiptId }));
+  const result = async (call: Call, receiptId: string) => ok<{
+    status: string; revision?: number; cause?: { code: string }; appliedOnDevice?: boolean;
+    saves?: Array<{ requestId: string; revision: number }>; settled?: { requestId: string; revision: number };
+  }>(await call('device_edits.result', { receiptId }));
   const stored = (jobId: string) => {
     const record = peekDrawsDraft(jobId, profile.backing);
     assert.ok(record && record !== 'unknown');
@@ -331,7 +334,10 @@ test('a stored Draws conflict on another screen is listed fresh and settled once
     await settle(shell.page);
     const saved = await fx.saved(jobId);
     assert.deepEqual(await fx.result(other, input.requestId), send
-      ? { requestId: input.requestId, requestedBy, status: 'saved', revision: saved.revision }
+      ? {
+        requestId: input.requestId, requestedBy, status: 'saved', revision: saved.revision,
+        saves: await savesAfter(fx, jobId, conflict.conflict!.serverRevision),
+      }
       : { requestId: input.requestId, requestedBy, status: 'applied_on_device' });
     assert.equal(saved.revision, send ? conflict.conflict!.serverRevision + 2 : conflict.conflict!.serverRevision);
     assert.equal(hasDraw(saved.book, 'saved-elsewhere'), true);
@@ -387,8 +393,12 @@ test('a refused head is dropped from another screen and the edits behind it are 
   const drop = fx.request(head, 'drop_edit', `${jobId}-drop`);
   ok(await fx.cli('device_edits.act', drop));
   await settle(shell.page);
-  assert.deepEqual(await fx.result(fx.mcp, drop.requestId), { requestId: drop.requestId, requestedBy, status: 'applied_on_device' });
   const saved = await fx.saved(jobId);
+  const dropSaves = await savesAfter(fx, jobId, savedBefore.revision);
+  assert.deepEqual(await fx.result(fx.mcp, drop.requestId), {
+    requestId: drop.requestId, requestedBy, status: 'saved', revision: saved.revision, saves: dropSaves,
+  });
+  assert.ok(dropSaves.every(({ requestId }) => head.value.queue.slice(1).some((edit) => edit.requestId === requestId)), 'only edits behind the dropped one');
   assert.equal(saved.revision, savedBefore.revision + 1, 'the independent edit was saved once');
   assert.equal(note(saved.book, 'other-draft', otherLineId), 'Keep this independent edit');
   assert.equal(note(saved.book, 'same-draft'), undefined, 'the dependent edit went with the dropped create');
@@ -478,7 +488,9 @@ test('a Draws screen left mid-save hands its send to the shell, which settles it
   const receipt = await fx.result(fx.cli, check.requestId);
   const saved = await fx.saved(jobId);
   console.log(`READBACK shell-check ${JSON.stringify({ receipt, revision: saved.revision })}`);
-  assert.deepEqual(receipt, { requestId: check.requestId, requestedBy, status: 'saved', revision: before.revision + 1 });
+  const left = { requestId: `${jobId}-page-edit`, revision: before.revision + 1 };
+  // The send the screen left unanswered is the one Check now settled.
+  assert.deepEqual(receipt, { requestId: check.requestId, requestedBy, status: 'saved', revision: before.revision + 1, saves: [left], settled: left });
   assert.equal(hasDraw(saved.book, 'left-draft'), true, 'the person\'s input was saved');
 
   // The held request from the closed screen arrives last: the API replays it, and nothing is written twice.
@@ -533,7 +545,10 @@ test('closed and unreadable profiles: last seen is read-only, a send left by a c
   ok(await fx.mcp('device_edits.act', check));
   await settle(restarted.page);
   const saved = await fx.saved(jobId);
-  assert.deepEqual(await fx.result(fx.cli, check.requestId), { requestId: check.requestId, requestedBy, status: 'saved', revision: saved.revision });
+  const settled = { requestId: sent.requestId, revision: saved.revision };
+  assert.deepEqual(await fx.result(fx.cli, check.requestId), {
+    requestId: check.requestId, requestedBy, status: 'saved', revision: saved.revision, saves: [settled], settled,
+  });
   assert.equal((await fx.history(jobId)).filter(({ requestId }) => requestId === sent.requestId).length, 1);
   assert.deepEqual([fx.stored(jobId).saveState, fx.stored(jobId).base.revision], ['synced', saved.revision]);
   assert.ok(fx.profile.values.has('diligent.draws.draft.v1:SYN-DRAWS-DAMAGED'), 'the unreadable draft is left in place');
@@ -545,6 +560,18 @@ test('closed and unreadable profiles: last seen is read-only, a send left by a c
 const longQueue = (drawId: string, count: number, tag: string): OfflineDrawCommand[] => Array.from({ length: count }, (_, index) => ({
   type: 'set_line_note', drawId, lineId: index % 2 === 0 ? lineId : otherLineId, note: `${tag} note ${index + 1}`,
 }));
+
+/** The saves a receipt names for these request IDs: as the history wrote them, in revision order. */
+async function savesOf(fx: Fixture, jobId: string, requestIds: string[]) {
+  return (await fx.history(jobId)).filter(({ requestId }) => requestIds.includes(requestId))
+    .map(({ requestId, revision }) => ({ requestId, revision })).sort((a, b) => a.revision - b.revision);
+}
+
+/** The saves written after `revision`. */
+async function savesAfter(fx: Fixture, jobId: string, revision: number) {
+  return (await fx.history(jobId)).filter((entry) => entry.revision > revision)
+    .map(({ requestId, revision: written }) => ({ requestId, revision: written }));
+}
 
 /** The saved history entries for these request IDs, counted per ID. */
 async function sentOnce(fx: Fixture, jobId: string, requestIds: string[]) {
@@ -582,7 +609,9 @@ test('Drop this edit from another screen sends every one of eight edits behind t
   const stored = fx.stored(jobId);
   const saved = await fx.saved(jobId);
   console.log(`READBACK long-drop ${JSON.stringify({ receipt, saveState: stored.saveState, left: stored.queue.length, revisionBefore: savedBefore.revision, revision: saved.revision, sentOnce: await sentOnce(fx, jobId, rebased) })}`);
-  assert.deepEqual(receipt, { requestId: drop.requestId, requestedBy, status: 'applied_on_device' });
+  const dropSaves = await savesAfter(fx, jobId, savedBefore.revision);
+  assert.deepEqual(receipt, { requestId: drop.requestId, requestedBy, status: 'saved', revision: saved.revision, saves: dropSaves });
+  assert.deepEqual(dropSaves.map(({ requestId }) => requestId), rebased, 'the eight edits behind the dropped one, in order');
   assert.deepEqual([stored.saveState, stored.queue.length, stored.base.revision], ['synced', 0, saved.revision], 'nothing waits to be sent');
   assert.equal(saved.revision, savedBefore.revision + 8);
   assert.deepEqual(await sentOnce(fx, jobId, rebased), rebased.map(() => 1), 'each edit was saved once');
@@ -618,7 +647,9 @@ test('Send my edits from another screen saves all eight conflicted edits once an
   const saved = await fx.saved(jobId);
   const sent = (await fx.history(jobId)).filter(({ revision }) => revision > competing).map(({ requestId }) => requestId);
   console.log(`READBACK long-send ${JSON.stringify({ receipt, saveState: stored.saveState, left: stored.queue.length, competing, revision: saved.revision, sent: sent.length })}`);
-  assert.deepEqual(receipt, { requestId: send.requestId, requestedBy, status: 'saved', revision: competing + 8 });
+  assert.deepEqual(receipt, {
+    requestId: send.requestId, requestedBy, status: 'saved', revision: competing + 8, saves: await savesAfter(fx, jobId, competing),
+  });
   assert.deepEqual([stored.saveState, stored.queue.length, stored.base.revision], ['synced', 0, competing + 8]);
   assert.equal(new Set(sent).size, 8, 'eight distinct requests, each saved once');
   assert.ok(sent.every((requestId) => !mirror.value.queue.some((edit) => edit.requestId === requestId)), 'fresh request IDs on the compared book');
@@ -647,7 +678,11 @@ test('Check now from another screen sends a queue of eight unsent edits with the
   const receipt = await fx.result(fx.cli, check.requestId);
   const stored = fx.stored(jobId);
   console.log(`READBACK long-check ${JSON.stringify({ receipt, saveState: stored.saveState, left: stored.queue.length, sentOnce: await sentOnce(fx, jobId, requestIds) })}`);
-  assert.deepEqual(receipt, { requestId: check.requestId, requestedBy, status: 'saved', revision: savedBefore.revision + 8 });
+  // Nothing had been sent before Check now, so no unanswered request is named as settled.
+  assert.deepEqual(receipt, {
+    requestId: check.requestId, requestedBy, status: 'saved', revision: savedBefore.revision + 8,
+    saves: requestIds.map((requestId, index) => ({ requestId, revision: savedBefore.revision + index + 1 })),
+  });
   assert.deepEqual([stored.saveState, stored.queue.length], ['synced', 0]);
   assert.deepEqual(await sentOnce(fx, jobId, requestIds), requestIds.map(() => 1));
   await shell.page.close();
@@ -674,6 +709,8 @@ test('a real refusal in the middle of a long Send my edits stops there, answers 
   const stopped = fx.stored(jobId);
   console.log(`READBACK long-refused ${JSON.stringify({ receipt, saveState: stopped.saveState, left: stopped.queue.length, revision: (await fx.saved(jobId)).revision })}`);
   assert.equal(receipt.cause?.code, 'draw_exists');
+  assert.deepEqual(receipt.saves, await savesAfter(fx, jobId, competing), 'the refusal names the three writes saved before it');
+  assert.equal(receipt.saves?.length, 3);
   assert.equal((await fx.saved(jobId)).revision, competing + 3, 'the three edits before the refusal were saved, nothing after it');
   assert.deepEqual([stopped.saveState, stopped.queue.length, stopped.queue[0]!.command.type], ['refused', 5, 'create_draft']);
 
@@ -685,8 +722,11 @@ test('a real refusal in the middle of a long Send my edits stops there, answers 
   const drop = fx.request(head, 'drop_edit', `${jobId}-drop`);
   ok(await fx.cli('device_edits.act', drop));
   await settle(shell.page);
-  assert.deepEqual(await fx.result(fx.mcp, drop.requestId), { requestId: drop.requestId, requestedBy, status: 'applied_on_device' });
   const saved = await fx.saved(jobId);
+  assert.deepEqual(await fx.result(fx.mcp, drop.requestId), {
+    requestId: drop.requestId, requestedBy, status: 'saved', revision: competing + 7, saves: await savesOf(fx, jobId, behind),
+  });
+  assert.deepEqual((await savesOf(fx, jobId, behind)).map(({ revision }) => revision), [4, 5, 6, 7].map((n) => competing + n));
   assert.equal(saved.revision, competing + 7);
   assert.deepEqual(await sentOnce(fx, jobId, behind), [1, 1, 1, 1]);
   assert.deepEqual([fx.stored(jobId).saveState, fx.stored(jobId).queue.length], ['synced', 0]);
@@ -723,7 +763,12 @@ test('a failed request in the middle of a long Check now stops the drain with no
   const receipt = await fx.result(fx.cli, check.requestId);
   const stopped = fx.stored(jobId);
   console.log(`READBACK long-failed ${JSON.stringify({ receipt, saveState: stopped.saveState, left: stopped.queue.length, sends, revision: (await fx.saved(jobId)).revision })}`);
-  assert.deepEqual(receipt, { requestId: check.requestId, requestedBy, status: 'outcome_unknown', appliedOnDevice: true });
+  // The three that committed are named; the lost fourth leaves the choice's outcome unknown.
+  assert.deepEqual(receipt, {
+    requestId: check.requestId, requestedBy, status: 'outcome_unknown', appliedOnDevice: true,
+    saves: await savesOf(fx, jobId, requestIds.slice(0, 3)),
+  });
+  assert.equal(receipt.saves?.length, 3);
   assert.equal((await fx.saved(jobId)).revision, before.revision + 3);
   assert.deepEqual([stopped.saveState, stopped.queue.length, stopped.queue[0]!.requestId], ['uncertain', 5, requestIds[3]]);
   // No surprise retry: the controller's retry timer ended with the choice.
@@ -737,7 +782,11 @@ test('a failed request in the middle of a long Check now stops the drain with no
   const again = fx.request(await fx.read(fx.cli, jobId), 'check_now', `${jobId}-check-again`);
   ok(await fx.cli('device_edits.act', again));
   await settle(shell.page);
-  assert.deepEqual(await fx.result(fx.mcp, again.requestId), { requestId: again.requestId, requestedBy, status: 'saved', revision: before.revision + 8 });
+  // The lost request committed on its replay: it is named as settled, apart from the final revision.
+  assert.deepEqual(await fx.result(fx.mcp, again.requestId), {
+    requestId: again.requestId, requestedBy, status: 'saved', revision: before.revision + 8,
+    saves: await savesOf(fx, jobId, requestIds.slice(3)), settled: { requestId: requestIds[3], revision: before.revision + 4 },
+  });
   assert.deepEqual(await sentOnce(fx, jobId, requestIds), requestIds.map(() => 1));
   assert.deepEqual([fx.stored(jobId).saveState, fx.stored(jobId).queue.length], ['synced', 0]);
   await shell.page.close();
@@ -772,7 +821,14 @@ test('a long drain that outlives its command stops writing, keeps the unanswered
   const receipt = await fx.result(fx.cli, check.requestId);
   const stopped = fx.stored(jobId);
   console.log(`READBACK long-expired ${JSON.stringify({ receipt, saveState: stopped.saveState, left: stopped.queue.length, sends, revision: (await fx.saved(jobId)).revision })}`);
-  assert.equal(receipt.status, 'outcome_unknown');
+  // The drain lost its ownership at the deadline, so the choice is unknown. It still names every write it sent that
+  // the server committed: the three it saw answered and the fourth whose answer came too late. The device still
+  // holds the fourth, so nothing here reads as saved.
+  assert.deepEqual(receipt, {
+    requestId: check.requestId, requestedBy, status: 'outcome_unknown', appliedOnDevice: true,
+    saves: await savesOf(fx, jobId, requestIds.slice(0, 4)),
+  });
+  assert.deepEqual(receipt.saves?.map(({ revision }) => revision), [1, 2, 3, 4].map((step) => before.revision + step));
   assert.equal(sends, 4, 'nothing is sent once the command has expired');
   assert.equal((await fx.saved(jobId)).revision, before.revision + 4, 'the fourth request was saved by the API');
   assert.deepEqual([stopped.saveState, stopped.queue.length, stopped.queue[0]!.requestId], ['sending', 5, requestIds[3]]);
@@ -783,9 +839,169 @@ test('a long drain that outlives its command stops writing, keeps the unanswered
   const again = fx.request(await fx.read(fx.cli, jobId), 'check_now', `${jobId}-check-again`);
   ok(await fx.cli('device_edits.act', again));
   await settle(shell.page);
-  assert.deepEqual(await fx.result(fx.mcp, again.requestId), { requestId: again.requestId, requestedBy, status: 'saved', revision: before.revision + 8 });
+  // The originating unanswered request and its revision, separate from the final revision the later saves reached.
+  assert.deepEqual(await fx.result(fx.mcp, again.requestId), {
+    requestId: again.requestId, requestedBy, status: 'saved', revision: before.revision + 8,
+    saves: await savesOf(fx, jobId, requestIds.slice(3)), settled: { requestId: requestIds[3], revision: before.revision + 4 },
+  });
   assert.deepEqual(await sentOnce(fx, jobId, requestIds), requestIds.map(() => 1));
   assert.deepEqual([fx.stored(jobId).saveState, fx.stored(jobId).queue.length], ['synced', 0]);
+  await shell.page.close();
+});
+
+test('a history lookup that never answers after the deadline does not keep the screen out, and cannot change the draft later', async (t) => {
+  const fx = await fixture(t);
+  const jobId = 'SYN-DRAWS-LONG-NO-HISTORY';
+  await fx.seed(jobId);
+  await fx.write(fx.cli, jobId, 'draws.create_draft', { drawId: 'base-draft' });
+  assert.ok(fx.storage.save(localFromServer(jobId, await fx.saved(jobId))));
+  const queued = fx.queue(jobId, longQueue('base-draft', 8, 'Withheld'));
+  const requestIds = queued.queue.map(({ requestId }) => requestId);
+  const before = await fx.saved(jobId);
+  // As in the deadline case, the fourth answer arrives after the command's deadline. Every history read after that is
+  // withheld until the test releases it, as when the API stops answering that read.
+  let sends = 0;
+  let slowOn = 4;
+  let withhold = false;
+  let historyReads = 0;
+  let heldDuringLookup: boolean | null = null;
+  const withheld: Array<() => void> = [];
+  const slow: DrawsTransport = {
+    ...fx.appTransport,
+    send: async (request) => {
+      sends += 1;
+      const answer = await fx.appTransport.send(request);
+      if (sends === slowOn) {
+        t.mock.timers.tick(15_000);
+        withhold = true;
+      }
+      return answer;
+    },
+    history: async (id) => {
+      historyReads += 1;
+      if (!withhold) return fx.appTransport.history(id);
+      heldDuringLookup = fx.locks.running.has(`draws/${id}`);
+      await new Promise<void>((resolve) => { withheld.push(resolve); });
+      return fx.appTransport.history(id);
+    },
+  };
+  const shell = fx.tab({ transport: slow });
+  await shell.page.tick();
+  const subject = `draws/${jobId}`;
+  assert.ok((await fx.read(fx.mcp, jobId)).subject.endsWith(`/${subject}`));
+  const check = fx.request(await fx.read(fx.mcp, jobId), 'check_now', `${jobId}-check`);
+  ok(await fx.mcp('device_edits.act', check));
+  // The choice answers and lets go of the draft within the lookup's bound, while the history read is still withheld.
+  const started = performance.now();
+  const answered = await Promise.race([
+    settle(shell.page).then(() => true),
+    new Promise<false>((resolve) => { setTimeout(() => resolve(false), 15_000); }),
+  ]);
+  const heldMs = performance.now() - started;
+  assert.equal(answered, true, 'the background choice answered while its history read was withheld');
+  assert.ok(heldMs < 10_000, `the draft was released after ${Math.round(heldMs)} ms`);
+  assert.equal(withheld.length, 1, 'the history read was still outstanding');
+  assert.equal(heldDuringLookup, true, 'the lookup ran while the background owner held the draft');
+  assert.equal(fx.locks.running.has(subject), false, 'the background owner no longer holds the draft');
+
+  // Nothing unconfirmed is claimed: with no history, no write is named. The pending fourth is left as it was.
+  const receipt = await fx.result(fx.cli, check.requestId);
+  assert.deepEqual(receipt, { requestId: check.requestId, requestedBy, status: 'outcome_unknown', appliedOnDevice: true });
+  const stopped = fx.stored(jobId);
+  assert.deepEqual([stopped.saveState, stopped.queue.length, stopped.queue[0]!.requestId], ['sending', 5, requestIds[3]]);
+  assert.equal(sends, 4);
+
+  // The person opens Draws: the screen takes the draft over and settles the fourth with its own request ID, then the rest.
+  slowOn = 0;
+  withhold = false;
+  const screenTab = fx.tab();
+  const screen = fx.mountScreen(t, screenTab.adapters, jobId);
+  assert.equal(screen.get().queue[0]!.requestId, requestIds[3]);
+  await screen.controller.checkNow({ takeOverSending: true });
+  assert.deepEqual([screen.get().saveState, screen.get().queue.length, screen.get().base.revision], ['synced', 0, before.revision + 8]);
+  assert.deepEqual(await sentOnce(fx, jobId, requestIds), requestIds.map(() => 1));
+
+  // The withheld read finally answers. It changes neither the draft nor the receipt.
+  const after = JSON.stringify(fx.stored(jobId));
+  withheld.splice(0).forEach((release) => release());
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(JSON.stringify(fx.stored(jobId)), after);
+  assert.deepEqual(await fx.result(fx.mcp, check.requestId), receipt);
+  assert.ok(historyReads >= 1);
+  screen.unmount();
+  await screenTab.page.close();
+  await shell.page.close();
+});
+
+test('Drop this edit and Check now whose saved-book read fails keep every edit behind it and answer unknown, not applied', async (t) => {
+  const fx = await fixture(t);
+  const jobId = 'SYN-DRAWS-DROP-NO-READ';
+  await fx.seed(jobId);
+  await fx.write(fx.cli, jobId, 'draws.create_draft', { drawId: 'other-draft' });
+  assert.ok(fx.storage.save(localFromServer(jobId, await fx.saved(jobId))));
+  fx.queue(jobId, [{ type: 'create_draft', drawId: 'same-draft' }, ...longQueue('other-draft', 3, 'Unread')]);
+  await fx.write(fx.mcp, jobId, 'draws.create_draft', { drawId: 'same-draft' });
+  assert.equal((await fx.syncOnce(jobId)).saveState, 'conflict');
+  let sends = 0;
+  let readFails = false;
+  const unread: DrawsTransport = {
+    ...fx.appTransport,
+    read: async (id) => {
+      if (readFails) throw new TypeError('Failed to fetch');
+      return fx.appTransport.read(id);
+    },
+    send: async (request) => {
+      sends += 1;
+      return fx.appTransport.send(request);
+    },
+  };
+  const shell = fx.tab({ transport: unread });
+  await shell.page.tick();
+  const send = fx.request(await fx.read(fx.mcp, jobId), 'send_my_edits', `${jobId}-send`);
+  ok(await fx.mcp('device_edits.act', send));
+  await settle(shell.page);
+  assert.equal((await fx.result(fx.cli, send.requestId)).cause?.code, 'draw_exists');
+  await shell.page.tick();
+  const head = await fx.read(fx.cli, jobId);
+  const behind = head.value.queue.slice(1).map(({ requestId }) => requestId);
+  const savedBefore = await fx.saved(jobId);
+  const sentBefore = sends;
+
+  // The read before the first send fails, so the drain never starts: nothing is sent and every edit stays queued.
+  readFails = true;
+  const drop = fx.request(head, 'drop_edit', `${jobId}-drop`);
+  ok(await fx.cli('device_edits.act', drop));
+  await settle(shell.page);
+  assert.deepEqual(await fx.result(fx.mcp, drop.requestId), {
+    requestId: drop.requestId, requestedBy, status: 'outcome_unknown', appliedOnDevice: true,
+  });
+  assert.equal(sends, sentBefore);
+  assert.equal((await fx.saved(jobId)).revision, savedBefore.revision);
+  assert.deepEqual(fx.stored(jobId).queue.map(({ requestId }) => requestId), behind);
+  assert.ok(!fx.stored(jobId).queue.some((edit) => edit.command.type === 'create_draft'), 'the dropped edit stays dropped');
+
+  // Check now meets the same failed read: still unknown, still nothing sent, the queue kept.
+  await shell.page.tick();
+  const check = fx.request(await fx.read(fx.mcp, jobId), 'check_now', `${jobId}-check`);
+  ok(await fx.mcp('device_edits.act', check));
+  await settle(shell.page);
+  assert.deepEqual(await fx.result(fx.cli, check.requestId), {
+    requestId: check.requestId, requestedBy, status: 'outcome_unknown', appliedOnDevice: true,
+  });
+  assert.equal(sends, sentBefore);
+  assert.deepEqual(fx.stored(jobId).queue.map(({ requestId }) => requestId), behind);
+
+  // Readable again: the next Check now sends each kept edit once and names them.
+  readFails = false;
+  await shell.page.tick();
+  const again = fx.request(await fx.read(fx.cli, jobId), 'check_now', `${jobId}-check-again`);
+  ok(await fx.cli('device_edits.act', again));
+  await settle(shell.page);
+  assert.deepEqual(await fx.result(fx.mcp, again.requestId), {
+    requestId: again.requestId, requestedBy, status: 'saved', revision: savedBefore.revision + behind.length,
+    saves: await savesOf(fx, jobId, behind),
+  });
+  assert.deepEqual(await sentOnce(fx, jobId, behind), behind.map(() => 1));
   await shell.page.close();
 });
 
@@ -827,7 +1043,11 @@ test('Drop this edit answers outcome unknown when a request behind it fails, and
   const receipt = await fx.result(fx.mcp, drop.requestId);
   const stopped = fx.stored(jobId);
   console.log(`READBACK long-drop-failed ${JSON.stringify({ receipt, saveState: stopped.saveState, left: stopped.queue.length, revision: (await fx.saved(jobId)).revision })}`);
-  assert.deepEqual(receipt, { requestId: drop.requestId, requestedBy, status: 'outcome_unknown', appliedOnDevice: true });
+  assert.deepEqual(receipt, {
+    requestId: drop.requestId, requestedBy, status: 'outcome_unknown', appliedOnDevice: true,
+    saves: await savesOf(fx, jobId, behind.slice(0, 2)),
+  });
+  assert.equal(receipt.saves?.length, 2);
   assert.equal((await fx.saved(jobId)).revision, savedBefore.revision + 2);
   assert.deepEqual([stopped.saveState, stopped.queue.length, stopped.queue[0]!.requestId], ['uncertain', 6, behind[2]]);
   assert.ok(!stopped.queue.some((edit) => edit.command.type === 'create_draft'), 'the dropped edit stays dropped');
@@ -836,7 +1056,10 @@ test('Drop this edit answers outcome unknown when a request behind it fails, and
   const check = fx.request(await fx.read(fx.mcp, jobId), 'check_now', `${jobId}-check`);
   ok(await fx.mcp('device_edits.act', check));
   await settle(shell.page);
-  assert.deepEqual(await fx.result(fx.cli, check.requestId), { requestId: check.requestId, requestedBy, status: 'saved', revision: savedBefore.revision + 8 });
+  assert.deepEqual(await fx.result(fx.cli, check.requestId), {
+    requestId: check.requestId, requestedBy, status: 'saved', revision: savedBefore.revision + 8,
+    saves: await savesOf(fx, jobId, behind.slice(2)), settled: { requestId: behind[2]!, revision: savedBefore.revision + 3 },
+  });
   assert.deepEqual(await sentOnce(fx, jobId, behind), behind.map(() => 1));
   await shell.page.close();
 });

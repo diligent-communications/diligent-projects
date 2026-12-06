@@ -303,7 +303,9 @@ test('a final mailbox receipt that stays held is delivered again only within the
   assert.deepEqual(saved.history.map(({ revision }) => revision), [1, 2, 3]);
   assert.equal(excavation(saved.document), 'Device excavation');
   const resultInput = { receiptId: input.requestId };
-  assert.equal(ok(await fx.mcp('device_edits.result', resultInput)).status, 'applied_on_device');
+  // Applied on the device, but the finish was never recorded: the receipt stays unfinished, never the final status.
+  const { status, appliedOnDevice } = ok<{ status: string; appliedOnDevice?: boolean }>(await fx.mcp('device_edits.result', resultInput));
+  assert.deepEqual({ status, appliedOnDevice }, { status: 'claimed', appliedOnDevice: true });
   // An unrecorded finish leaves the session's subject as it was; the claimed choice still holds the subject, so no other
   // choice can be accepted on it while its outcome is outstanding.
   const mirror = ok<DraftRead>(await fx.mcp('device_edits.read', { subject: input.subject }));

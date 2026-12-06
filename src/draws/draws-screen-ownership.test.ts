@@ -315,7 +315,10 @@ test('a Draws screen opened in another tab waits while a background choice holds
   await settle();
   const saved = await fx.transport.read(jobId);
   readback('choice-outcome', outcome);
-  assert.deepEqual(outcome, { status: 'saved', revision: before.revision + 2 });
+  assert.deepEqual(outcome, {
+    status: 'saved', revision: before.revision + 2,
+    saves: requestIds.map((requestId, index) => ({ requestId, revision: before.revision + index + 1 })),
+  });
   assert.deepEqual(backgroundSends.map(({ requestId }) => requestId), requestIds);
   assert.equal(fx.screenWrites.length, 0, 'the screen sent nothing for the chosen save');
   const history = (call(fx.store, 'draws.history', { jobId }) as { data: Array<{ requestId: string; revision: number }> }).data;

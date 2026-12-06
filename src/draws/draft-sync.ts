@@ -11,7 +11,12 @@ export type DrawsTransport = {
   send: (request: DrawsSend) => Promise<CommandResult>;
   /** A failed read rejects, leaving the last confirmed copy on the device. */
   read: (jobId: string) => Promise<DrawsBase>;
+  /** The job's committed Draws writes as request ID and revision, from the saved history. A failed read rejects. */
+  history: (jobId: string) => Promise<DrawsWrite[]>;
 };
+
+/** One committed Draws write from the saved history. */
+export type DrawsWrite = { requestId: string; revision: number };
 
 type Access = { get: () => LocalDraws; set: (record: LocalDraws) => void };
 type SyncStep = 'idle' | 'sent' | 'checked' | 'unknown' | 'unreachable';
@@ -99,6 +104,15 @@ export function drawsDraftTransport(fetcher?: typeof fetch): DrawsTransport {
       const state = stateFromReadAnswer(await callDrawsOperation(name, input, fetcher));
       if (!state || state.revision === null || !Number.isSafeInteger(state.revision)) throw new Error('The saved Draw book could not be read.');
       return { book: state.book, revision: state.revision, invoices: state.invoices ?? {}, ownerItemDays: state.ownerItemDays };
+    },
+    async history(jobId) {
+      const answer = await callDrawsOperation('draws.history', { jobId }, fetcher);
+      const data = answer.ok ? (answer.result as { data?: unknown } | null)?.data : undefined;
+      if (!Array.isArray(data)) throw new Error('The saved Draws history could not be read.');
+      return data.flatMap((entry: unknown) => {
+        const { requestId, revision } = (entry ?? {}) as { requestId?: unknown; revision?: unknown };
+        return typeof requestId === 'string' && typeof revision === 'number' && Number.isSafeInteger(revision) ? [{ requestId, revision }] : [];
+      });
     },
   };
 }

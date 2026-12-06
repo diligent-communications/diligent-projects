@@ -44,7 +44,16 @@ type Mirror = {
     cells: Array<{ action: string; drawId: string; lineId: string; text: string; ceilingCents: number; priorBilledCents: number; message: string }>;
   };
 };
-type Receipt = { status: string; revision?: number; cause?: { code: string; message: string } };
+type Save = { requestId: string; revision: number };
+type Receipt = {
+  status: string; revision?: number; cause?: { code: string; message: string }; appliedOnDevice?: boolean;
+  saves?: Save[]; settled?: Save;
+};
+
+/** The receipt's outcome without its request ID and requester. */
+function outcome({ requestId: _id, requestedBy: _by, ...rest }: Receipt & { requestId?: string; requestedBy?: unknown }) {
+  return rest;
+}
 
 function ok<T = Record<string, unknown>>(answer: OperationAnswer) {
   if (!answer.ok) assert.fail(`${answer.operation} refused: ${answer.error.code} ${answer.error.message}`);
@@ -160,6 +169,8 @@ async function fixture(t: TestContext) {
     set: (record: LocalDraws) => { state = record; assert.ok(storage.save(record)); },
   };
   const controller = {
+    // The mounted screen kicks its controller when a choice changes the draft.
+    kick() { void controller.checkNow(); },
     async checkNow() {
       const recovered = recoverStaleSending(state, Date.now(), 0);
       if (recovered !== state) access.set(recovered);
@@ -290,8 +301,11 @@ test('a one-cent overrun preserves the original refusal, drops only its head, an
   assert.deepEqual(refusal.value.refusal, { ...sent.cause, requestId: refusal.value.queue[0]?.requestId, laterEdits: 1 });
   assert.notEqual(refusal.value.refusal?.requestId, 'page-edit-1');
   assert.equal(entry(refusal.value.device, 'pending')?.currentCents, 0);
-  assert.equal((await fx.act(fx.mcp, refusal, 'drop_edit')).status, 'applied_on_device');
-  await fx.controller.checkNow();
+  const tail = refusal.value.queue.slice(1).map(({ requestId }) => requestId);
+  const dropped = await fx.act(fx.mcp, refusal, 'drop_edit');
+  const noteRevision = (await fx.saved()).revision;
+  // The drop is answered once the note behind it committed, and names that write.
+  assert.deepEqual(outcome(dropped), { status: 'saved', revision: noteRevision, saves: [{ requestId: tail[0], revision: noteRevision }] });
   assert.equal(entry((await fx.saved()).book, 'pending', otherLineId)?.note, 'Leave this queued note');
   assert.equal(entry((await fx.saved()).book, 'competing')?.currentCents, 10_001);
 
@@ -321,8 +335,14 @@ test('a refused create drops its dependent edits, and a deleted draft cannot rec
   assert.equal(rejected.cause?.code, 'draw_exists');
   const refusal = await fx.read();
   assert.equal(refusal.value.refusal?.laterEdits, 2);
-  assert.equal((await fx.act(fx.cli, refusal, 'drop_edit')).status, 'applied_on_device');
-  await fx.controller.checkNow();
+  const independent = refusal.value.queue.find(({ command }) => 'drawId' in command && command.drawId === 'other-draft');
+  assert.ok(independent);
+  const dropped = await fx.act(fx.cli, refusal, 'drop_edit');
+  // Dropping the create also drops the note that needed it, so only the independent note is this choice's write.
+  const droppedRevision = (await fx.saved()).revision;
+  assert.deepEqual(outcome(dropped), {
+    status: 'saved', revision: droppedRevision, saves: [{ requestId: independent.requestId, revision: droppedRevision }],
+  });
   assert.equal(entry((await fx.saved()).book, 'same-draft')?.note, undefined);
   assert.equal(entry((await fx.saved()).book, 'other-draft')?.note, 'Keep this independent edit');
 
@@ -385,7 +405,17 @@ test('a competing issue freezes its Draw and a visible stale percent can recalcu
   const cell = stale.value.cells[0]!;
   assert.deepEqual(cell, { ...target, action: cell.action, text: '50', ceilingCents: 20_000, priorBilledCents: 2500 });
   assert.match(cell.action, /^recalculate_percent_/);
-  assert.equal((await fx.act(fx.mcp, stale, cell.action)).status, 'applied_on_device');
+  assert.deepEqual(stale.value.queue, []);
+  const recalculated = await fx.act(fx.mcp, stale, cell.action);
+  const recalculatedRevision = (await fx.saved()).revision;
+  const [recalculatedSave] = recalculated.saves ?? [];
+  // Answered after its own write committed, naming that request and revision.
+  assert.deepEqual(outcome(recalculated), {
+    status: 'saved', revision: recalculatedRevision, saves: [{ requestId: recalculatedSave?.requestId, revision: recalculatedRevision }],
+  });
+  assert.match(recalculatedSave!.requestId, /^page-edit-/);
+  const recalculatedHistory = ok<{ data: Save[] }>(await fx.cli('draws.history', { jobId })).data.at(-1);
+  assert.deepEqual({ requestId: recalculatedHistory?.requestId, revision: recalculatedHistory?.revision }, recalculatedSave);
   stopPublishing();
   await fx.controller.checkNow();
   assert.equal(entry((await fx.saved()).book, draftId)?.currentCents, 7500);
