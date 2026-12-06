@@ -275,11 +275,12 @@ function finishWith(t: TestContext, outcome: unknown) {
   mailbox.accept({ subject, action: offer.action, token: offer.token, version: snapshot.version, requestId }, actor);
   assert.deepEqual(page('claim', { requestId }), { claimed: true });
   const finish = () => page('finish', { requestId, outcome });
+  const applied = () => page('applied', { requestId });
   const read = () => {
     const { requestId: _id, requestedBy: _by, ...receipt } = mailbox.result(requestId) as Record<string, unknown>;
     return receipt;
   };
-  return { finish, read };
+  return { finish, applied, read };
 }
 
 test('a finish may name the writes its choice committed, and older outcomes without them stay valid', (t) => {
@@ -329,4 +330,15 @@ test('a finish naming malformed writes is refused and records nothing', (t) => {
     assert.throws(choice.finish, (error: unknown) => error instanceof OperationFailure && error.code === 'invalid_input', JSON.stringify(outcome));
     assert.equal(choice.read().status, 'claimed');
   }
+});
+
+test('an applied choice reads as unfinished until its finish records the final outcome', (t) => {
+  const saves = [{ requestId: 'synthetic-edit-1', revision: 3 }];
+  const choice = finishWith(t, { status: 'saved', revision: 3, saves });
+  assert.deepEqual(choice.read(), { status: 'claimed' });
+  choice.applied();
+  // The page ran the choice and may still be sending its writes: never the final applied_on_device here.
+  assert.deepEqual(choice.read(), { status: 'claimed', appliedOnDevice: true });
+  choice.finish();
+  assert.deepEqual(choice.read(), { status: 'saved', revision: 3, saves });
 });

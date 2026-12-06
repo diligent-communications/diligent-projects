@@ -117,7 +117,9 @@ function openMailbox(store: JobStore) {
       if (now >= receipt.claimedAt + resultWindowMs || !activeSession(receipt.owner, now)) {
         return { status: 'outcome_unknown', appliedOnDevice: receipt.appliedOnDevice ?? false };
       }
-      return { status: receipt.appliedOnDevice ? 'applied_on_device' : 'claimed' };
+      // Unfinished either way. Once the page has applied the choice it may still be sending its writes, so this never
+      // reads as the final `applied_on_device`.
+      return receipt.appliedOnDevice ? { status: 'claimed', appliedOnDevice: true } : { status: 'claimed' };
     }
     return { status: now >= receipt.command.expiresAt ? 'expired' : 'waiting' };
   }
