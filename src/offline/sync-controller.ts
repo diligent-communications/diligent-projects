@@ -17,6 +17,8 @@ export type SyncController = {
   checkNow: (options?: { takeOverSending?: boolean }) => Promise<void>;
   /** True while a retry timer is set. */
   retryPending: () => boolean;
+  /** True while a run is going: reading, sending or settling a send. Fakes may leave it out. */
+  syncing?: () => boolean;
   dispose: () => void;
 };
 
@@ -166,6 +168,7 @@ export function createSyncController<T extends object>(
       await run();
     },
     retryPending: () => timer !== null,
+    syncing: () => running,
     dispose() {
       disposed = true;
       clearTimer();

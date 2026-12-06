@@ -2,7 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Actor } from '../src/jobs/revision.ts';
-import type { DeviceCommand, DeviceOutcome, DeviceScan, DeviceSession, DeviceSnapshot } from '../src/offline/device-edits.ts';
+import type {
+  DeviceCommand, DeviceOutcome, DeviceSave, DeviceSaves, DeviceScan, DeviceSession, DeviceSnapshot,
+} from '../src/offline/device-edits.ts';
 import { OperationFailure, invalid } from './catalog.ts';
 import { isStorageId, type JobStore } from './job-store.ts';
 import { stageDeviceMailbox } from './jobs-stage.ts';
@@ -272,15 +274,42 @@ function scan(value: unknown): DeviceScan {
   return invalid('scan', 'must be a device scan');
 }
 
+function revision(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+
+function save(value: unknown): value is DeviceSave {
+  return object(value) && id(value.requestId) && revision(value.revision);
+}
+
+/** The optional named writes: absent, or a well-formed list in revision order with a settled send drawn from it. */
+function saves(value: Record<string, unknown>): DeviceSaves | null {
+  const named: DeviceSaves = {};
+  if (value.saves !== undefined) {
+    if (!Array.isArray(value.saves) || value.saves.length === 0 || !value.saves.every(save)) return null;
+    const list = value.saves as DeviceSave[];
+    if (list.some((entry, index) => index > 0 && entry.revision <= list[index - 1]!.revision)) return null;
+    named.saves = list.map(({ requestId, revision: written }) => ({ requestId, revision: written }));
+  }
+  if (value.settled !== undefined) {
+    const settled = value.settled;
+    if (!save(settled) || !named.saves?.some((entry) => entry.requestId === settled.requestId && entry.revision === settled.revision)) return null;
+    named.settled = { requestId: settled.requestId, revision: settled.revision };
+  }
+  return named;
+}
+
 function outcome(value: unknown): DeviceOutcome {
-  if (object(value)) {
-    if (value.status === 'applied_on_device') return { status: value.status };
-    if (value.status === 'saved' && typeof value.revision === 'number' && Number.isSafeInteger(value.revision) && value.revision > 0) {
-      return { status: value.status, revision: value.revision };
+  const named = object(value) ? saves(value) : null;
+  if (object(value) && named) {
+    if (value.status === 'applied_on_device') return { status: value.status, ...named };
+    if (value.status === 'saved' && revision(value.revision)
+      && (named.saves === undefined || named.saves.at(-1)!.revision <= value.revision)) {
+      return { status: value.status, revision: value.revision, ...named };
     }
-    if (value.status === 'outcome_unknown' && typeof value.appliedOnDevice === 'boolean') return { status: value.status, appliedOnDevice: value.appliedOnDevice };
+    if (value.status === 'outcome_unknown' && typeof value.appliedOnDevice === 'boolean') return { status: value.status, appliedOnDevice: value.appliedOnDevice, ...named };
     if (value.status === 'refused' && object(value.cause) && typeof value.cause.code === 'string' && typeof value.cause.message === 'string') {
-      return { status: value.status, cause: { code: value.cause.code, message: value.cause.message } };
+      return { status: value.status, cause: { code: value.cause.code, message: value.cause.message }, ...named };
     }
   }
   return invalid('outcome', 'must be a device outcome');

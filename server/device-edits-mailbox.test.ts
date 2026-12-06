@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { OperationFailure } from './catalog.ts';
-import { deviceMailboxFor } from './device-edits-mailbox.ts';
+import { deviceMailboxFor, handleDevicePage } from './device-edits-mailbox.ts';
 import { createJobStore } from './job-store.ts';
 import { httpStatus, runOperation, type OperationAnswer } from './operations.ts';
 
@@ -260,4 +260,73 @@ test('claim, applied and final device reports answer an exhausted sharing rename
   held = 'EACCES';
   assert.throws(() => mailbox.report(owner, input.requestId, 'finish', { status: 'applied_on_device' }), pageBusy('EACCES'));
   assert.equal(attempts.callCount(), 16);
+});
+
+/** One claimed choice finished by its page with `outcome`, read back through the receipt. */
+function finishWith(t: TestContext, outcome: unknown) {
+  const directory = fs.mkdtempSync(join(tmpdir(), 'projects-mailbox-saves-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const store = createJobStore(directory);
+  const page = (route: string, body: Record<string, unknown> = {}) => handleDevicePage(store, route, { ...owner, ...body });
+  page('exchange', { scan: { status: 'ready', subjects: [snapshot] } });
+  const mailbox = deviceMailboxFor(store);
+  const offer = mailbox.read(subject).actions[0]!;
+  const requestId = 'synthetic-request';
+  mailbox.accept({ subject, action: offer.action, token: offer.token, version: snapshot.version, requestId }, actor);
+  assert.deepEqual(page('claim', { requestId }), { claimed: true });
+  const finish = () => page('finish', { requestId, outcome });
+  const read = () => {
+    const { requestId: _id, requestedBy: _by, ...receipt } = mailbox.result(requestId) as Record<string, unknown>;
+    return receipt;
+  };
+  return { finish, read };
+}
+
+test('a finish may name the writes its choice committed, and older outcomes without them stay valid', (t) => {
+  const first = { requestId: 'synthetic-edit-1', revision: 3 };
+  const later = { requestId: 'synthetic-edit-2', revision: 5 };
+  const accepted: Array<[unknown, Record<string, unknown>]> = [
+    [{ status: 'applied_on_device' }, { status: 'applied_on_device' }],
+    [{ status: 'saved', revision: 5 }, { status: 'saved', revision: 5 }],
+    [{ status: 'outcome_unknown', appliedOnDevice: true }, { status: 'outcome_unknown', appliedOnDevice: true }],
+    [{ status: 'refused', cause: { code: 'unknown_draw', message: 'No such Draw.' } }, { status: 'refused', cause: { code: 'unknown_draw', message: 'No such Draw.' } }],
+    // Check now: the request it settled, then a later write, and the final revision the device reached.
+    [{ status: 'saved', revision: 6, saves: [first, later], settled: first }, { status: 'saved', revision: 6, saves: [first, later], settled: first }],
+    [{ status: 'refused', cause: { code: 'draw_exists', message: 'Taken.' }, saves: [first] }, { status: 'refused', cause: { code: 'draw_exists', message: 'Taken.' }, saves: [first] }],
+    [{ status: 'outcome_unknown', appliedOnDevice: true, saves: [first] }, { status: 'outcome_unknown', appliedOnDevice: true, saves: [first] }],
+    // Only the known fields of a named write are kept.
+    [{ status: 'applied_on_device', saves: [{ ...first, extra: 'dropped' }] }, { status: 'applied_on_device', saves: [first] }],
+  ];
+  for (const [outcome, receipt] of accepted) {
+    const choice = finishWith(t, outcome);
+    choice.finish();
+    assert.deepEqual(choice.read(), receipt);
+    // The same finish again leaves the recorded receipt as it was.
+    choice.finish();
+    assert.deepEqual(choice.read(), receipt);
+  }
+});
+
+test('a finish naming malformed writes is refused and records nothing', (t) => {
+  const first = { requestId: 'synthetic-edit-1', revision: 3 };
+  const later = { requestId: 'synthetic-edit-2', revision: 5 };
+  const refused: unknown[] = [
+    { status: 'saved', revision: 5, saves: [] },
+    { status: 'saved', revision: 5, saves: [later, first] },
+    { status: 'saved', revision: 5, saves: [first, { ...later, revision: 3 }] },
+    { status: 'saved', revision: 4, saves: [first, later] },
+    { status: 'saved', revision: 5, saves: [{ requestId: 'not a request id!', revision: 4 }] },
+    { status: 'saved', revision: 5, saves: [{ requestId: 'synthetic-edit-1', revision: 0 }] },
+    { status: 'saved', revision: 5, saves: [{ requestId: 'synthetic-edit-1', revision: 2.5 }] },
+    { status: 'saved', revision: 5, saves: first },
+    { status: 'saved', revision: 5, settled: first },
+    { status: 'saved', revision: 5, saves: [first], settled: later },
+    { status: 'saved', revision: 5, saves: [first], settled: { ...first, revision: 4 } },
+    { status: 'applied_on_device', saves: 'synthetic-edit-1' },
+  ];
+  for (const outcome of refused) {
+    const choice = finishWith(t, outcome);
+    assert.throws(choice.finish, (error: unknown) => error instanceof OperationFailure && error.code === 'invalid_input', JSON.stringify(outcome));
+    assert.equal(choice.read().status, 'claimed');
+  }
 });

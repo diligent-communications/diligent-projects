@@ -39,9 +39,6 @@ async function versionOf(value: string) {
 
 class NotOwned extends Error {}
 
-/** Edits are still waiting to be sent, or one was sent without an answer. */
-const unsettled = (record: LocalDraws) => record.saveState === 'local' || record.saveState === 'uncertain' || record.saveState === 'sending';
-
 export type DrawsProfileOptions = {
   /** Reads one stored draft as it is, without repair: null when absent, 'unknown' when it cannot be read. */
   peek: (jobId: string) => LocalDraws | null | 'unknown';
@@ -106,16 +103,8 @@ function backgroundDraws(jobId: string, options: DrawsProfileOptions, busy: Set<
         const maxSteps = stored()!.queue.length + 2;
         controller = createDrawsSyncController(jobId, { get: () => stored()!, set }, options.transport, { maxSteps });
         try {
-          const outcome = await actions.adapter.run(command, applied, live);
-          // Drop this edit sends the edits waiting behind it, as on the screen. Send them before answering.
-          const left = stored();
-          if (outcome.status === 'applied_on_device' && left && unsettled(left)) {
-            await controller.checkNow();
-            // The drop is applied, but if any edit behind it is still unanswered, the choice's outcome is not known.
-            const after = stored();
-            if (!after || unsettled(after)) return { status: 'outcome_unknown', appliedOnDevice: true } as const;
-          }
-          return outcome;
+          // Drop this edit sends the edits waiting behind it, as on the screen, and names the ones that committed.
+          return await actions.adapter.run(command, applied, live);
         } finally {
           controller.dispose();
           controller = null;

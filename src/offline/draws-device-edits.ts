@@ -4,7 +4,7 @@ import {
   drawsDifferences, dropEdit, keepDeviceEdits, shownBook, useSavedCopy, type LocalDraws,
 } from '../draws/offline-draft.ts';
 import type { SyncController } from './sync-controller.ts';
-import { deviceRefusal, type DeviceOutcome } from './device-edits.ts';
+import { deviceRefusal, type DeviceOutcome, type DeviceSave } from './device-edits.ts';
 import { type DeviceAdapter, withDeviceSubjectLock } from './device-edits-bridge.ts';
 
 export type DrawsQueueChoice = 'check_now' | 'send_my_edits' | 'use_saved_copy' | 'drop_edit';
@@ -53,6 +53,12 @@ const notLive = () => deviceRefusal('device_not_live', 'The Draws workspace is n
 const appliedOnDevice = { status: 'applied_on_device' } as const;
 const unknownAfterApply = { status: 'outcome_unknown', appliedOnDevice: true } as const;
 const checkOptions = { takeOverSending: true };
+const waitMs = 100;
+/** A backstop only: the page's liveness ends a wait well before this. */
+const maxPolls = 300;
+const pause = () => new Promise<void>((resolve) => { setTimeout(resolve, waitMs); });
+const ids = (record: LocalDraws) => record.queue.map(({ requestId }) => requestId);
+const waiting = (record: LocalDraws, sent: readonly string[]) => record.queue.some(({ requestId }) => sent.includes(requestId));
 
 export function createDrawsDeviceActions(options: {
   jobId: string;
@@ -61,8 +67,9 @@ export function createDrawsDeviceActions(options: {
   peek: () => LocalDraws | null | 'unknown';
   durable: () => boolean;
   rendered?: () => boolean;
-  controller: () => Pick<SyncController, 'checkNow'> | null;
-  transport: Pick<DrawsTransport, 'read'>;
+  /** `kick` is the screen's own send-if-due, the same one its record changes trigger. */
+  controller: () => (Pick<SyncController, 'checkNow'> & Partial<Pick<SyncController, 'kick' | 'syncing'>>) | null;
+  transport: Pick<DrawsTransport, 'read' | 'history'>;
   lock?: typeof withDeviceSubjectLock;
 }) {
   const { jobId } = options;
@@ -115,13 +122,83 @@ export function createDrawsDeviceActions(options: {
     return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
   }
 
-  async function chooseQueue(record: LocalDraws, action: DrawsQueueChoice, applied?: () => void): Promise<DeviceOutcome> {
+  /**
+   * Wait while the device still holds any of `sent` and its sync is working on them. Waiting ends once they leave the
+   * queue, at a refusal or newer saved copy, when the page stops being live, or when no sync is running: a failed send
+   * waits for its retry timer, which this wait does not. The page's own sync does the sending, never this wait.
+   */
+  async function settle(sent: readonly string[], live: () => boolean) {
+    for (let polls = 0; ; polls += 1) {
+      const latest = options.get();
+      const working = latest.saveState === 'sending' || options.controller()?.syncing?.() === true;
+      if (!waiting(latest, sent) || latest.refusal || latest.conflict || !working || !live() || polls >= maxPolls) return latest;
+      await pause();
+    }
+  }
+
+  /** The writes the server committed for `sent`, in revision order, or null when its history could not be read. */
+  async function committed(sent: readonly string[]): Promise<DeviceSave[] | null> {
+    let writes: DeviceSave[];
+    try {
+      writes = await options.transport.history(jobId);
+    } catch {
+      return null;
+    }
+    const found = new Map<string, DeviceSave>();
+    for (const { requestId, revision } of writes) {
+      if (sent.includes(requestId) && !found.has(requestId)) found.set(requestId, { requestId, revision });
+    }
+    return [...found.values()].sort((a, b) => a.revision - b.revision);
+  }
+
+  /**
+   * The receipt for a choice whose writes are `sent` (oldest first). `saves` names only those writes, never edits
+   * queued without the choice or a later save by someone else. `saved` means every one of them committed and the
+   * device holds none of them; its revision stays the confirmed revision the device reached. `first`, when given, is
+   * the unanswered request the choice was made to settle: `settled` names it once it is known to have committed.
+   * Writes still queued and never sent leave the choice applied on the device, not saved.
+   */
+  async function receipt(
+    sent: readonly string[], live: () => boolean, conflict: () => DeviceOutcome, first?: string,
+  ): Promise<DeviceOutcome> {
+    if (sent.length === 0) return appliedOnDevice;
+    const latest = await settle(sent, live);
+    const held = latest.queue.filter(({ requestId }) => sent.includes(requestId));
+    const unsent = held.every(({ sentBaseRevision }) => sentBaseRevision === null);
+    if (held.length === sent.length && unsent && !latest.refusal && !latest.conflict) {
+      return matchesDevice(latest) ? appliedOnDevice : unknownAfterApply;
+    }
+    const saves = await committed(sent);
+    if (saves === null) return unknownAfterApply;
+    const settled = saves.find(({ requestId }) => requestId === first);
+    const named = { ...(saves.length > 0 ? { saves } : {}), ...(settled ? { settled } : {}) };
+    const refusal = latest.refusal && sent.includes(latest.refusal.requestId) ? latest.refusal : null;
+    if (refusal) return { ...deviceRefusal(refusal.code, refusal.message), ...named };
+    if (latest.conflict && held.length > 0) return { ...conflict(), ...named };
+    if (!matchesDevice(latest)) return { ...unknownAfterApply, ...named };
+    if (held.length === 0 && saves.length === sent.length) return { status: 'saved', revision: latest.base.revision, ...named };
+    return held.length > 0 && unsent ? { ...appliedOnDevice, ...named } : { ...unknownAfterApply, ...named };
+  }
+
+  async function chooseQueue(
+    record: LocalDraws, action: DrawsQueueChoice, applied?: () => void, live: () => boolean = () => true,
+  ): Promise<DeviceOutcome> {
     if (!queueChoices(record).some((choice) => choice.action === action)) return unavailable();
     if (action === 'drop_edit' || action === 'use_saved_copy') {
       const next = action === 'drop_edit' ? dropEdit(record, record.refusal!.requestId) : useSavedCopy(record);
       options.set(next);
       applied?.();
-      return applied && !matchesDevice(next) ? unknownAfterApply : appliedOnDevice;
+      if (!applied) return appliedOnDevice;
+      if (!matchesDevice(next)) return unknownAfterApply;
+      if (action === 'use_saved_copy') return appliedOnDevice;
+      // Dropping the refused edit sends the edits that waited behind it, as on the screen. Those are this choice's
+      // writes; the receipt names the ones that committed.
+      const tail = ids(next);
+      if (tail.length === 0) return appliedOnDevice;
+      const controller = options.controller();
+      if (!controller) return unknownAfterApply;
+      await controller.checkNow();
+      return receipt(tail, live, () => unknownAfterApply);
     }
 
     const controller = options.controller();
@@ -140,15 +217,10 @@ export function createDrawsDeviceActions(options: {
     applied?.();
     await check;
     if (!applied) return appliedOnDevice;
-    const latest = options.get();
-    if (latest.refusal && pending.queue.some(({ requestId }) => requestId === latest.refusal?.requestId)) {
-      return deviceRefusal(latest.refusal.code, latest.refusal.message);
-    }
-    if (latest.conflict) return action === 'check_now' ? appliedOnDevice : changed();
-    if (latest.base.revision > pending.base.revision && latest.queue.length === 0 && matchesDevice(latest)) {
-      return { status: 'saved', revision: latest.base.revision };
-    }
-    return unknownAfterApply;
+    // Check now settles the request whose answer was lost, then sends what waited behind it.
+    const head = pending.queue[0];
+    const first = action === 'check_now' && head && head.sentBaseRevision !== null ? head.requestId : undefined;
+    return receipt(ids(pending), live, () => action === 'check_now' ? appliedOnDevice : changed(), first);
   }
 
   function chooseHuman(record: LocalDraws, action: DrawsQueueChoice, live: () => boolean) {
@@ -201,18 +273,23 @@ export function createDrawsDeviceActions(options: {
       }
       const invalid = confirm();
       if (invalid) return invalid;
-      if (queueChoice) return chooseQueue(record, queueChoice.action, applied);
+      if (queueChoice) return chooseQueue(record, queueChoice.action, applied, live);
       const screen = fields.find(({ action }) => action === command.action);
       if (!screen) return unavailable();
       // Use the callback from the current render after any awaited reads.
       const choice = screenChoices.get(choiceKey(screen.choice))!;
+      const before = ids(options.get());
       const ok = await choice.run();
       const latest = options.get();
       if (typeof ok === 'string' || ok === false || (choice.kind === 'new_draw_draft' && latest === record)) {
         return deviceRefusal('draws_choice_refused', typeof ok === 'string' ? ok : 'The Draws screen refused this choice. Read the device again.');
       }
       applied();
-      return matchesDevice(latest) ? appliedOnDevice : unknownAfterApply;
+      if (!matchesDevice(latest)) return unknownAfterApply;
+      // The edits this choice queued are its writes. Edits already waiting, and edits made after, are not.
+      const added = ids(latest).filter((requestId) => !before.includes(requestId));
+      if (added.length > 0) options.controller()?.kick?.();
+      return receipt(added, live, () => unknownAfterApply);
     },
   };
   return { adapter, register, chooseScreen, chooseHuman };

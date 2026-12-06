@@ -23,11 +23,22 @@ export type DeviceCommand = {
   expiresAt: number;
 };
 
+/** One committed write: the request ID that was sent and the revision the server wrote for it. */
+export type DeviceSave = { requestId: string; revision: number };
+
+/**
+ * The writes a choice is answerable for, when the workflow names them. `saves` lists, in revision order, each write
+ * the choice sent or settled that the server committed; it never lists another writer's save or an edit the choice
+ * did not send. `settled` is the earlier unconfirmed send a Check now settled, with the revision it committed at.
+ * Receipts recorded before these fields existed, and workflows that do not name their writes, simply omit them.
+ */
+export type DeviceSaves = { saves?: DeviceSave[]; settled?: DeviceSave };
+
 export type DeviceOutcome =
-  | { status: 'applied_on_device' }
-  | { status: 'saved'; revision: number }
-  | { status: 'refused'; cause: { code: string; message: string } }
-  | { status: 'outcome_unknown'; appliedOnDevice: boolean };
+  | ({ status: 'applied_on_device' } & DeviceSaves)
+  | ({ status: 'saved'; revision: number } & DeviceSaves)
+  | ({ status: 'refused'; cause: { code: string; message: string } } & DeviceSaves)
+  | ({ status: 'outcome_unknown'; appliedOnDevice: boolean } & DeviceSaves);
 
 export function deviceRefusal(code: string, message: string): DeviceOutcome {
   return { status: 'refused', cause: { code, message } };
