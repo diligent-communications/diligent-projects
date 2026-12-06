@@ -837,7 +837,7 @@ export const paperWorkflow: Workflow = {
     },
   }, {
     name: 'paper.estimate', tool: 'paper_estimate', title: 'Read a proposal PDF',
-    description: 'Return the kept Condensed proposal PDF for an accepted estimate revision or render a working Condensed proposal PDF from a saved working revision and current Settings. Default unlocked reads and explicit reads of the current unlocked, unaccepted revision include the live dated Schedule; older working revisions omit live Schedule dates, and earlier acceptances without a kept proposal PDF return paper_not_kept. Pass packetDigest to read the exact kept proposal of one acceptance, including a superseded same-revision reacceptance; an unknown or mismatched digest returns paper_not_kept and never falls back to another acceptance or a working render.',
+    description: 'Return the kept Condensed proposal PDF for an accepted estimate revision or render a working Condensed proposal PDF from a saved working revision and current Settings. Default unlocked reads and explicit reads of the current unlocked, unaccepted revision include the live dated Schedule; older working revisions omit live Schedule dates, and earlier acceptances without a kept proposal PDF return paper_not_kept. Pass packetDigest to read the exact kept proposal of one acceptance, including a superseded same-revision reacceptance; an unknown or mismatched digest returns paper_not_kept and never falls back to another acceptance or a working render. Add readOnly: true with packetDigest for a read that writes nothing: a proposal still waiting for its publication is read from its verified stage, and the next ordinary read or startup finishes it.',
     access: 'read', revisioned: false, idempotent: true, destructive: false,
     subject: 'job', app: 'Preview → Proposal → Download PDF', appRoutes: [],
     input: {
@@ -846,6 +846,7 @@ export const paperWorkflow: Workflow = {
         revision: { type: 'integer', minimum: 1, description: 'Saved revision to read. Defaults to the accepted revision while locked or the latest saved working revision while unlocked; passing the current unlocked, unaccepted revision matches the default working read. With packetDigest, the selected acceptance must be of this revision.' },
         packetDigest: { type: 'string', pattern: '^[a-f0-9]{64}$', description: 'Optional accepted estimate packet SHA-256 digest to select the exact kept proposal of one acceptance, including when the same estimate revision was reaccepted with a different packet.' },
         preview: { type: 'boolean', description: 'Include the Condensed proposal layout source and revision metadata for the app preview.' },
+        readOnly: { type: 'boolean', description: 'Only with packetDigest: read the exact kept proposal without finishing a pending publication. A proposal still staged is read from its verified stage and nothing is promoted or rewritten. The app uses this for an earlier-acceptance selection.' },
       },
       required: ['jobId'], additionalProperties: false,
     },
@@ -856,12 +857,16 @@ export const paperWorkflow: Workflow = {
       accepted?: boolean;
       currentAcceptance?: boolean;
     } {
-      const { preview, packetDigest: requestedDigest, revision: requestedRevision } = input as {
+      const { preview, packetDigest: requestedDigest, revision: requestedRevision, readOnly } = input as {
         jobId: string;
         revision?: number;
         packetDigest?: string;
         preview?: boolean;
+        readOnly?: boolean;
       };
+      if (readOnly && requestedDigest === undefined) {
+        throw new OperationFailure('invalid_input', 'readOnly needs packetDigest.', { field: 'readOnly' });
+      }
       // Verified kept bytes only: finishing promotes already-staged bytes and never renders.
       const readKept = (jobId: string, entry: AcceptedProposalPaperRecord | null, revision: number, details: Record<string, unknown> = {}) => {
         const kept = entry ? finishProposalPaper(drawsStoreFor(context.store), jobId, entry) : null;
@@ -879,9 +884,28 @@ export const paperWorkflow: Workflow = {
           throw new OperationFailure('estimate_not_accepted', 'Accept the estimate before reading a kept proposal PDF.', { jobId });
         }
         const entry = acceptedPacketByDigest(record.book, jobId, requestedDigest, requestedRevision, 'proposal');
-        const kept = readKept(jobId, entry, entry.estimateRevision, { packetDigest: requestedDigest });
-        const file = sourced(kept.file, acceptedSource(jobId, entry));
-        const keptPreview = kept.keptPreview;
+        let keptRead: { file: PaperFile; keptPreview: ProposalPaperDocument };
+        if (readOnly) {
+          // A read-only selection (the app's earlier-acceptance view): a proposal still staged after an interrupted
+          // publication is read from its verified stage and is not promoted, and its Draws flag is not rewritten. The
+          // ordinary read and startup keep finishing it.
+          if (!entry.proposalPaper && !entry.proposalLayout) {
+            throw new OperationFailure('paper_not_kept', 'This accepted estimate has no kept proposal PDF.', {
+              jobId, revision: entry.estimateRevision, packetDigest: requestedDigest,
+            });
+          }
+          if (!entry.proposalPaper) {
+            throw new OperationFailure('paper_file_damaged', 'The kept proposal PDF reference is missing.', {
+              jobId, revision: entry.estimateRevision,
+            });
+          }
+          const stagedOrKept = paperStore(context.store.directory).readProposalStagedOrCanonical(entry.proposalPaper);
+          keptRead = { file: stagedOrKept.file, keptPreview: stagedOrKept.preview };
+        } else {
+          keptRead = readKept(jobId, entry, entry.estimateRevision, { packetDigest: requestedDigest });
+        }
+        const file = sourced(keptRead.file, acceptedSource(jobId, entry));
+        const keptPreview = keptRead.keptPreview;
         if (!preview) return file;
         const lock = estimateLockState(context.store, record, job);
         const latestCurrent = lock.locked && lock.acceptedRevision !== null

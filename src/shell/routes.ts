@@ -7,8 +7,12 @@ export type BillingView = { name: 'invoices' } | { name: 'invoice'; invoiceId: s
 export type SettingsRoute = { name: 'settings'; section: string | null; themeId?: string };
 export type ThemeNavigationGuard = (leave: () => void, stay: () => void) => void;
 
+/** One earlier acceptance of the estimate, named by its revision and exact packet digest. */
+export type AcceptedPaperSelection = { revision: number; packetDigest: string };
+
 export type JobRoute = { jobId: string } & (
-  | { name: 'job' | 'estimate' | 'preview' | 'schedule' }
+  | { name: 'job' | 'estimate' | 'schedule' }
+  | { name: 'preview'; accepted?: AcceptedPaperSelection; unavailableAccepted?: true }
   | { name: 'draws'; drawId: string | null }
 );
 
@@ -32,6 +36,15 @@ export function billingViewFromParts(parts: readonly string[]): BillingView | nu
   return { name: 'invoices' };
 }
 
+/** `preview/accepted/<revision>/<packetDigest>`: both parts are required. A partial or malformed one is not a selection (see routeFromHash). */
+function acceptedSelectionFromParts(parts: readonly string[]): AcceptedPaperSelection | null {
+  if (parts[3] !== 'accepted' || parts.length !== 6) return null;
+  const revision = Number(parts[4]);
+  const packetDigest = parts[5] ?? '';
+  return Number.isSafeInteger(revision) && revision >= 1 && String(revision) === parts[4] && /^[a-f0-9]{64}$/.test(packetDigest)
+    ? { revision, packetDigest } : null;
+}
+
 /** The hash identifies the job on every job screen. */
 export function routeFromHash(hash: string): Route {
   const parts = hash.replace(/^#/, '').split('/').filter(Boolean);
@@ -46,12 +59,22 @@ export function routeFromHash(hash: string): Route {
   const jobId = parts[0] === 'job' ? decodePart(parts[1]) : null;
   if (!jobId) return { name: 'home' };
   const part = parts[2];
-  if (part === 'estimate' || part === 'preview' || part === 'schedule') return { name: part, jobId };
+  if (part === 'preview') {
+    // Only the plain Preview address opens the current preview. Any further segment is an attempt at an earlier acceptance:
+    // an exact one opens that acceptance, and anything else (a partial or malformed selector, a mistyped or encoded marker)
+    // is unavailable and is never answered with the current paper.
+    if (parts.length === 3) return { name: 'preview', jobId };
+    const accepted = acceptedSelectionFromParts(parts);
+    return accepted ? { name: 'preview', jobId, accepted } : { name: 'preview', jobId, unavailableAccepted: true };
+  }
+  if (part === 'estimate' || part === 'schedule') return { name: part, jobId };
   if (part === 'draws') return { name: 'draws', jobId, drawId: decodePart(parts[3]) };
   return { name: 'job', jobId };
 }
 
 export const jobHref = (jobId: string, part?: 'estimate' | 'preview' | 'schedule' | 'draws') => `#/job/${encodeURIComponent(jobId)}${part ? `/${part}` : ''}`;
+export const acceptedPaperHref = (jobId: string, selection: AcceptedPaperSelection) =>
+  `${jobHref(jobId, 'preview')}/accepted/${selection.revision}/${selection.packetDigest}`;
 export const themeEditorHref = (id: string) => `#/settings/appearance/theme/${encodeURIComponent(id)}`;
 
 export function invoiceHref(invoiceId: string) {

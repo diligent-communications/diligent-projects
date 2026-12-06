@@ -6,6 +6,7 @@ import { readEstimateLock, type EstimateLockStatus } from '../draws/http-transpo
 import { previewStatusText, type Packet } from '../jobs/packet';
 import { sameJobSnapshot, type LocalRecord } from '../jobs/revision';
 import { ViewHead } from '../shell/AppShell';
+import { AcceptanceSelect } from './AcceptanceSelect';
 import { ContractBar, type ContractKeepControls } from './ContractBar';
 import { keepContractPaper, readContractStanding, type ContractStanding } from './contract-transport';
 import { OwnerContractFacts } from '../draws/OwnerItemAdjustment.tsx';
@@ -482,6 +483,7 @@ export function PreviewScreen({
         </>
       )} actions={(
         <>
+          <AcceptanceSelect jobId={jobId} lock={lock ?? null} selected={null} />
           <span className="segmented" role="group" aria-label="Preview">
             <button type="button" className="button" aria-pressed={view === 'proposal'} onClick={() => onViewChange('proposal')}>Proposal</button>
             <button type="button" className="button" aria-pressed={view === 'contract'} onClick={() => onViewChange('contract')}>Contract</button>
