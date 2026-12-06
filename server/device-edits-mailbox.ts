@@ -115,11 +115,15 @@ function openMailbox(store: JobStore) {
    * Check a page callback against its enrollment: an unrevoked profile in this installation, the exact origin it was
    * paired on and the grant whose digest was kept. Viewport, user agent and the page's own claims play no part.
    */
-  function authorize(mail: Mail, auth: DevicePageAuth) {
+  function holder(mail: Mail, auth: Omit<DevicePageAuth, 'sessionId'>) {
     const known = mail.pairing?.profiles.find((profile) => profile.profileId === auth.profileId);
-    const matches = known !== undefined && mail.pairing?.installationId === auth.installationId
-      && known.origin === auth.origin && sameDigest(known.grantHash, digest(auth.grant));
-    if (!matches) throw new OperationFailure('device_not_paired', 'This browser profile is not paired with this Projects installation. Pair it again from this computer.');
+    return known !== undefined && mail.pairing?.installationId === auth.installationId
+      && known.origin === auth.origin && sameDigest(known.grantHash, digest(auth.grant)) ? known : undefined;
+  }
+
+  function authorize(mail: Mail, auth: DevicePageAuth) {
+    const known = holder(mail, auth);
+    if (!known) throw new OperationFailure('device_not_paired', 'This browser profile is not paired with this Projects installation. Pair it again from this computer.');
     if (known.revokedAt !== undefined) throw new OperationFailure('device_pairing_revoked', 'Agent access for this browser profile was turned off. Pair it again from this computer to turn it back on.');
     const session = sessions.get(auth.sessionId);
     if (session && session.profileId !== auth.profileId) throw new OperationFailure('wrong_session', 'This page session belongs to another profile.');
@@ -131,6 +135,10 @@ function openMailbox(store: JobStore) {
    * earlier session, token or last-seen copy can be used. Its drafts stay in the browser, where editing continues.
    * Revoking again answers the same.
    */
+  function endSessions(profileId: string) {
+    for (const [sessionId, session] of sessions) if (session.profileId === profileId) sessions.delete(sessionId);
+  }
+
   function revoke(profileId: string) {
     const mail = readMail(path);
     const profile = mail.pairing?.profiles.find((entry) => entry.profileId === profileId);
@@ -139,7 +147,7 @@ function openMailbox(store: JobStore) {
       profile.revokedAt = new Date().toISOString();
       persist(mail, pageBusy);
     }
-    for (const [sessionId, session] of sessions) if (session.profileId === profileId) sessions.delete(sessionId);
+    endSessions(profileId);
     return { profileId, revokedAt: profile.revokedAt };
   }
 
@@ -250,7 +258,8 @@ function openMailbox(store: JobStore) {
       if (scan.status === 'ready') {
         for (const snapshot of scan.subjects) {
           subjects.add(snapshot.subject);
-          const index = mail.published.findIndex((entry) => entry.owner.sessionId === owner.sessionId && entry.subject === snapshot.subject);
+          const index = mail.published.findIndex((entry) => entry.owner.profileId === owner.profileId
+            && entry.owner.sessionId === owner.sessionId && entry.subject === snapshot.subject);
           const previous = mail.published[index];
           if (previous?.version === snapshot.version && previous.actions.length === snapshot.actions.length
             && snapshot.actions.every((offer, i) => offer.action === previous.actions[i]?.action && offer.label === previous.actions[i]?.label)) continue;
@@ -329,9 +338,12 @@ function openMailbox(store: JobStore) {
     },
     /**
      * Exchange a handoff, on the page's own origin, for a new profile enrollment. The handoff is spent whether or not
-     * the exchange succeeds. The grant is answered once and kept here only as its digest.
+     * the exchange succeeds. The grant is answered once and kept here only as its digest. A page pairing again sends
+     * the enrollment it holds as `predecessor`: when that grant checks out for this installation and origin, it is
+     * revoked in the same write, with its sessions and mirrors, so only one enrollment of the profile stays live and
+     * Turn off reaches everything it published. A predecessor that does not check out revokes nothing.
      */
-    enroll(origin: string, handoff: string) {
+    enroll(origin: string, handoff: string, predecessor?: Omit<DevicePageAuth, 'sessionId' | 'origin'>) {
       const now = Date.now();
       const key = digest(handoff);
       const until = handoffs.get(key);
@@ -341,10 +353,13 @@ function openMailbox(store: JobStore) {
       }
       const mail = readMail(path);
       mail.pairing ??= { installationId: randomUUID(), profiles: [] };
+      const replaced = predecessor ? holder(mail, { ...predecessor, origin }) : undefined;
+      if (replaced && replaced.revokedAt === undefined) replaced.revokedAt = new Date(now).toISOString();
       const grant = randomBytes(32).toString('base64url');
       const profile: PairedProfile = { profileId: `p-${randomUUID()}`, grantHash: digest(grant), origin, pairedAt: new Date(now).toISOString() };
       mail.pairing.profiles.push(profile);
       persist(mail, pageBusy);
+      if (replaced) endSessions(replaced.profileId);
       return { profileId: profile.profileId, grant, installationId: mail.pairing.installationId, pairedAt: profile.pairedAt };
     },
     /** The enrolled profiles, without their grants, and how many page sessions of each are live now. */
@@ -451,7 +466,10 @@ export function handleDevicePage(store: JobStore, route: string, body: Record<st
   const mailbox = deviceMailboxFor(store);
   if (route === 'enroll') {
     if (!secret(body.handoff)) throw new OperationFailure('pairing_handoff_invalid', 'This pairing link is not valid. Run the pair command again on this computer.');
-    return mailbox.enroll(origin, body.handoff);
+    const held = body.predecessor as Record<string, unknown> | undefined;
+    const predecessor = held && typeof held === 'object' && id(held.profileId) && secret(held.grant) && typeof held.installationId === 'string'
+      ? { profileId: held.profileId, grant: held.grant, installationId: held.installationId } : undefined;
+    return mailbox.enroll(origin, body.handoff, predecessor);
   }
   if (!id(body.profileId) || !id(body.sessionId)) return invalid('session', 'profileId and sessionId are required');
   if (!secret(body.grant) || typeof body.installationId !== 'string') {

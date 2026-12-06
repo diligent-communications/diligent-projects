@@ -86,12 +86,16 @@ export async function completeDevicePairing(handoff: string, options: { origin: 
   };
   if (!isDevicePageOrigin(options.origin)) return fail('Pairing works only on this computer\'s Projects address.');
   if (!handoff) return fail('This pairing link is not valid. Run the pair command again on this computer.');
+  // The enrollment this profile already holds goes with the exchange, so the local API ends it in the same step: pairing
+  // again never leaves an earlier grant, its sessions or its unsent mirrors live where Turn off cannot reach them.
+  const held = readDevicePairing(options.storage);
+  const predecessor = held ? { profileId: held.profileId, grant: held.grant, installationId: held.installationId } : undefined;
   let response: Response;
   try {
     response = await (options.fetcher ?? fetch)('/api/device-page/enroll', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ handoff }),
+      body: JSON.stringify({ handoff, ...(predecessor ? { predecessor } : {}) }),
       cache: 'no-store',
     });
   } catch {

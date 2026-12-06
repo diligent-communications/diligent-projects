@@ -409,6 +409,82 @@ test('turning a profile off ends its sessions, tokens and mirrors at once, while
   assert.ok(listedProfiles.find(({ profileId }) => profileId === own.profileId)?.revokedAt);
 });
 
+test('pairing a profile again ends its earlier enrollment, so Turn off leaves nothing of either while another profile keeps its own access', async (t) => {
+  // Page sessions stay live for seconds; the clock is held so slow CLI and MCP runs cannot age them.
+  t.mock.timers.enable({ apis: ['Date'] });
+  const fx = await fixture(t);
+  const browser = profile(fx);
+  const first = await pairTestProfile(fx.api, browser.storage);
+  const firstTab = browser.tab();
+  assert.ok(firstTab);
+  const held = await conflicted(t, fx, browser, 'SYN-REPAIR-HELD');
+  await firstTab.tick();
+  const firstSubject = `${first.profileId}/schedule/SYN-REPAIR-HELD`;
+  const firstRead = ok<DraftRead>(await fx.cli('device_edits.read', { subject: firstSubject }));
+  assert.equal(firstRead.availability, 'fresh');
+
+  // A separately paired profile on the same origin, with its own unsent draft.
+  const other = profile(fx);
+  const otherPairing = await pairTestProfile(fx.api, other.storage);
+  const otherTab = other.tab();
+  assert.ok(otherTab);
+  await conflicted(t, fx, other, 'SYN-REPAIR-OTHER');
+  await otherTab.tick();
+
+  // A predecessor whose grant does not check out ends nothing.
+  const forged = await fx.page('enroll', {
+    handoff: await mintPairingHandoff(fx.api),
+    predecessor: { profileId: first.profileId, grant: 'F'.repeat(43), installationId: first.installationId },
+  });
+  assert.equal(forged.status, 200);
+  const pairings = async () => ok<{ profiles: Array<{ profileId: string; revokedAt?: string }> }>(await fx.mcp('device_edits.pairings')).profiles;
+  assert.equal((await pairings()).find(({ profileId }) => profileId === first.profileId)?.revokedAt, undefined);
+
+  // Pairing the same browser again: the page sends the enrollment it holds, and the local API ends it in the same step.
+  const second = await pairTestProfile(fx.api, browser.storage);
+  assert.notEqual(second.profileId, first.profileId);
+  const afterRepair = await pairings();
+  assert.ok(afterRepair.find(({ profileId }) => profileId === first.profileId)?.revokedAt, 'the earlier enrollment is turned off');
+  assert.equal(afterRepair.find(({ profileId }) => profileId === second.profileId)?.revokedAt, undefined);
+  for (const call of [fx.cli, fx.mcp]) {
+    assert.equal((await listed(call)).subjects.some(({ subject }) => subject.startsWith(`${first.profileId}/`)), false);
+    const gone = ok<DraftRead>(await call('device_edits.read', { subject: firstSubject }));
+    assert.deepEqual([gone.availability, gone.actions], ['unknown', []]);
+    refusal(await call('device_edits.act', inputFor(firstRead, 'keep_device_copy', `SYN-REPAIR-old-${call === fx.cli ? 'cli' : 'mcp'}`)), 'wrong_session');
+  }
+  const mailbox = () => JSON.parse(readFileSync(join(fx.directory, 'device-edits.json'), 'utf8')) as { published: Array<{ owner: { profileId: string } }> };
+  assert.equal(mailbox().published.some(({ owner }) => owner.profileId === first.profileId), false, 'its mirrors leave the mailbox');
+  // A tab still running on the earlier grant stops, and leaves the new pairing in place.
+  await firstTab.tick();
+  assert.equal(firstTab.open, false);
+  assert.equal(readDevicePairing(browser.storage)?.profileId, second.profileId);
+  const secondTab = browser.tab();
+  assert.ok(secondTab);
+  await secondTab.tick();
+  const secondSubject = `${second.profileId}/schedule/SYN-REPAIR-HELD`;
+  assert.equal(ok<DraftRead>(await fx.cli('device_edits.read', { subject: secondSubject })).availability, 'fresh');
+
+  // Turn off in Settings: nothing from either enrollment of this browser is left to any agent.
+  assert.equal(await unpairDevice({ storage: browser.storage, fetcher: pageFetch(fx.api) }), true);
+  await otherTab.tick();
+  for (const call of [fx.cli, fx.mcp]) {
+    const subjects = (await listed(call)).subjects.map(({ subject }) => subject);
+    assert.equal(subjects.some((subject) => subject.startsWith(`${first.profileId}/`) || subject.startsWith(`${second.profileId}/`)), false, subjects.join(','));
+    for (const subject of [firstSubject, secondSubject]) {
+      assert.equal(ok<DraftRead>(await call('device_edits.read', { subject })).availability, 'unknown');
+    }
+    // The other profile keeps its own access.
+    const kept = ok<DraftRead>(await call('device_edits.read', { subject: `${otherPairing.profileId}/schedule/SYN-REPAIR-OTHER` }));
+    assert.equal(kept.availability, 'fresh');
+    assert.deepEqual(kept.actions.map(({ action }) => action), ['keep_device_copy', 'use_saved_copy']);
+  }
+  assert.deepEqual([...new Set(mailbox().published.map(({ owner }) => owner.profileId))], [otherPairing.profileId]);
+  assert.deepEqual(held.storage.peek('SYN-REPAIR-HELD'), held.get(), 'the draft stays in the browser unchanged');
+  const next = mount(t, fx, browser, rename(await seed(fx, 'SYN-REPAIR-AFTER'), 'Edited after turning off'));
+  await next.sync();
+  assert.equal(next.get()?.saveState, 'synced');
+});
+
 test('mirrors and requests recorded before pairing existed are never shown, chosen or handed to a page', async (t) => {
   t.mock.timers.enable({ apis: ['Date'] });
   const now = Date.now();
