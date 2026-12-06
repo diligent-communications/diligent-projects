@@ -1,7 +1,7 @@
 import type { AcceptanceEntry, EstimateLockStatus } from '../draws/http-transport.ts';
 import type { AcceptedPaperSelection } from '../shell/routes.ts';
 import {
-  readAcceptedProposalPaperByDigest, readContractPaper,
+  readAcceptedProposalPaperByDigest, readKeptContractPaperByDigest,
   type ContractPaperPreviewFile, type EstimatePaperPreviewFile,
 } from './preview-read.ts';
 
@@ -24,6 +24,7 @@ export const historicalMessage = {
   unverified: (kind: HistoricalPaperKind) => `The kept ${paperName(kind)} PDF for this earlier acceptance could not be verified, so it is not shown.`,
   unavailable: () => 'Preview needs the local API.',
   unknown: () => 'This acceptance is not on record for this job.',
+  invalidLink: () => 'This link to an earlier acceptance is incomplete or not valid, so no paper is shown.',
 };
 
 const unverifiedCodes = new Set([
@@ -86,10 +87,10 @@ export async function readHistoricalPaper(
       ? { kind: 'ready', file }
       : { kind: 'unverified', message: historicalMessage.unverified(kind) };
   }
-  const answer = await readContractPaper({ jobId, revision, packetDigest }, fetcher);
+  const answer = await readKeptContractPaperByDigest(jobId, revision, packetDigest, fetcher);
   if (!answer.ok) return refusal(kind, answer.code, answer.message);
   const { file } = answer;
-  // A contract that was never kept comes back as a draft preview for the current acceptance only. It is not paper to show here.
+  // Kept only: the read above never composes or renders a draft. This is the guard if a draft ever came back anyway.
   if (file.kept !== true) return { kind: 'not_kept', message: historicalMessage.not_kept(kind) };
   const matches = file.revision === revision && file.packetDigest === packetDigest && file.accepted === true;
   return matches && await bytesMatchHash(file)

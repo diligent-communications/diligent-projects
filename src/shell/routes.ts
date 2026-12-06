@@ -12,7 +12,7 @@ export type AcceptedPaperSelection = { revision: number; packetDigest: string };
 
 export type JobRoute = { jobId: string } & (
   | { name: 'job' | 'estimate' | 'schedule' }
-  | { name: 'preview'; accepted?: AcceptedPaperSelection }
+  | { name: 'preview'; accepted?: AcceptedPaperSelection; unavailableAccepted?: true }
   | { name: 'draws'; drawId: string | null }
 );
 
@@ -36,7 +36,7 @@ export function billingViewFromParts(parts: readonly string[]): BillingView | nu
   return { name: 'invoices' };
 }
 
-/** `preview/accepted/<revision>/<packetDigest>`: both parts are required, so a partial or malformed one is the plain Preview. */
+/** `preview/accepted/<revision>/<packetDigest>`: both parts are required. A partial or malformed one is not a selection (see routeFromHash). */
 function acceptedSelectionFromParts(parts: readonly string[]): AcceptedPaperSelection | null {
   if (parts[3] !== 'accepted' || parts.length !== 6) return null;
   const revision = Number(parts[4]);
@@ -61,7 +61,9 @@ export function routeFromHash(hash: string): Route {
   const part = parts[2];
   if (part === 'preview') {
     const accepted = acceptedSelectionFromParts(parts);
-    return accepted ? { name: 'preview', jobId, accepted } : { name: 'preview', jobId };
+    if (accepted) return { name: 'preview', jobId, accepted };
+    // An address that names an earlier acceptance but is incomplete or malformed is never answered with the current paper.
+    return parts[3] === 'accepted' ? { name: 'preview', jobId, unavailableAccepted: true } : { name: 'preview', jobId };
   }
   if (part === 'estimate' || part === 'schedule') return { name: part, jobId };
   if (part === 'draws') return { name: 'draws', jobId, drawId: decodePart(parts[3]) };

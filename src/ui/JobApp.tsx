@@ -24,7 +24,7 @@ import { callDrawsOperation, readDrawsStanding, type DrawsStanding } from '../dr
 import { EstimateUnlockSettings } from './EstimateUnlockSettings';
 import { useEstimateLock } from './estimate-lock-read';
 import type { PacketView } from './PacketPreview';
-import { HistoricalPapers } from './HistoricalPapers';
+import { HistoricalLinkUnavailable, HistoricalPapers } from './HistoricalPapers';
 import { PreviewScreen } from './PreviewScreen';
 import { jobColumns, jobNarrow, jobRows } from './jobs-list';
 import { NewJobDialog, emptyJobDetails, type JobCreateInput } from './NewJobDialog';
@@ -859,7 +859,9 @@ function JobWorkspace({ jobId, route, jobCount, jobStage, initialRecord, writerI
           </div>
         </section>
       ) : null}
-      {route.name === 'preview' && route.accepted ? (
+      {route.name === 'preview' && route.unavailableAccepted ? (
+        <HistoricalLinkUnavailable jobId={jobId} />
+      ) : route.name === 'preview' && route.accepted ? (
         <HistoricalPapers jobId={jobId} selection={route.accepted} view={packetView} onViewChange={setPacketView} />
       ) : onPreview ? (
         <PreviewScreen record={record} unsavedEdit={unsavedEdit} loadRefreshSettled={loadRefreshSettled}

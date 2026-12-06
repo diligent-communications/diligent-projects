@@ -38,7 +38,7 @@ export type ContractPaperResult =
   | { ok: false; code: string; message: string };
 
 async function readProposalPaper(
-  input: { jobId: string; revision?: number; packetDigest?: string; preview: true },
+  input: { jobId: string; revision?: number; packetDigest?: string; readOnly?: true; preview: true },
   fetcher?: typeof fetch,
 ): Promise<WorkingProposalPaperResult> {
   const answer = await callDrawsOperation('paper.estimate', input, fetcher);
@@ -90,7 +90,7 @@ export async function readAcceptedProposalPaperByDigest(
   packetDigest: string,
   fetcher?: typeof fetch,
 ): Promise<WorkingProposalPaperResult> {
-  return readProposalPaper({ jobId, revision, packetDigest, preview: true }, fetcher);
+  return readProposalPaper({ jobId, revision, packetDigest, readOnly: true, preview: true }, fetcher);
 }
 
 /** Read a verified kept contract PDF + preview, or an unkept draft preview with setup readiness, from `paper.contract`. */
@@ -128,6 +128,23 @@ export async function readContractPaper(
     return { ok: false, code: 'invalid_response', message: 'The contract PDF response could not be read.' };
   }
   return { ok: true, file: result as ContractPaperPreviewFile };
+}
+
+/**
+ * Read the kept contract of one exact acceptance, and only a kept one. The first call asks for the file without a preview,
+ * which the host answers from the kept paper or refuses with paper_not_kept before it composes or renders anything. Only
+ * after that does the second call ask for the kept layout, which then also comes from the kept paper. A contract that is
+ * not kept is therefore never rendered as a draft for a history selection.
+ */
+export async function readKeptContractPaperByDigest(
+  jobId: string,
+  revision: number,
+  packetDigest: string,
+  fetcher?: typeof fetch,
+): Promise<ContractPaperResult> {
+  const probe = await callDrawsOperation('paper.contract', { jobId, revision, packetDigest }, fetcher);
+  if (!probe.ok) return { ok: false, code: probe.error.code, message: probe.error.message };
+  return readContractPaper({ jobId, revision, packetDigest }, fetcher);
 }
 
 /** Verify that a working Condensed proposal preview matches the exact canonical packet read for this visit. */

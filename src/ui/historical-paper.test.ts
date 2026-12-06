@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -9,7 +10,7 @@ import { loadSyntheticNoticeForm, useSyntheticNoticeForm } from '../../checks/ap
 import { drawsStoreFor } from '../../server/draws-store.ts';
 import { createJobStore } from '../../server/job-store.ts';
 import { runOperation, type OperationAnswer } from '../../server/operations.ts';
-import { keptPaperPaths } from '../../server/paper-store.ts';
+import { keptPaperPaths, stagedProposalPaperPaths } from '../../server/paper-store.ts';
 import type { EstimateLockStatus } from '../draws/http-transport.ts';
 import { acceptedPaperHref, routeFromHash } from '../shell/routes.ts';
 import {
@@ -60,7 +61,8 @@ function wordingPack(terms: string) {
 type Acceptance = { digest: string; revision: number; proposalSha: string; contractSha: string | null };
 
 /** Disposable synthetic store: two acceptances of one revision (both kept), then a later revision accepted but not kept. */
-function fixture() {
+function fixture(hooks: { beforeLastAccept?: () => void; afterLastAccept?: () => void } = {}) {
+  const calls: Array<{ name: string; input: Record<string, unknown> }> = [];
   const directory = mkdtempSync(join(tmpdir(), 'projects-historical-papers-'));
   const store = createJobStore(directory);
   const run = <T = unknown>(name: string, input: Record<string, unknown> = {}) =>
@@ -68,6 +70,7 @@ function fixture() {
   const fetcher = (async (url: string | URL | Request, init?: RequestInit) => {
     const name = String(url).match(/\/api\/operations\/(.+)$/)![1]!;
     const body = JSON.parse(String(init?.body ?? '{}')) as { input?: Record<string, unknown> };
+    calls.push({ name, input: body.input ?? {} });
     const answer = runOperation(store, name, body.input ?? {}, { kind: 'person' }, undefined, () => '2041-06-10');
     return new Response(JSON.stringify(answer), { status: answer.ok ? 200 : 409 });
   }) as typeof fetch;
@@ -119,9 +122,11 @@ function fixture() {
   // A later revision, accepted and not kept: the current acceptance.
   run('estimate.unlock', { jobId, baseRevision: run<{ drawRevision: number }>('estimate.lock_status', { jobId }).drawRevision, requestId: 'unlock-b', reason: unlockedNote });
   const laterRev = run<{ revision: number }>('estimate.set_quantity', { jobId, baseRevision: rev, requestId: 'q-later', lineId: rows[0]!.lineId, quantity: 2 }).revision;
+  hooks.beforeLastAccept?.();
   const third = keep('c', laterRev);
+  hooks.afterLastAccept?.();
   accepted.push({ digest: third.digest, revision: laterRev, proposalSha: drawsStoreFor(store).read(jobId)!.book.acceptedPackets!.at(-1)!.proposalPaper!.sha256, contractSha: null });
-  return { directory, store, run, fetcher, jobId, accepted };
+  return { directory, store, run, fetcher, jobId, accepted, calls };
 }
 
 test('the Preview address names an earlier acceptance by revision and exact digest, and anything else is the normal Preview', () => {
@@ -130,11 +135,14 @@ test('the Preview address names an earlier acceptance by revision and exact dige
   assert.equal(href, `#/job/SYN%20HIST/preview/accepted/5/${digest}`);
   assert.deepEqual(routeFromHash(href), { name: 'preview', jobId: 'SYN HIST', accepted: { revision: 5, packetDigest: digest } });
   assert.deepEqual(routeFromHash('#/job/J/preview'), { name: 'preview', jobId: 'J' });
+  // A link that names an earlier acceptance and is incomplete or malformed is its own unavailable state. It is never the
+  // ordinary Preview, whose Download PDF would hand over the current paper as if it were the one asked for.
   for (const bad of [
     '#/job/J/preview/accepted', '#/job/J/preview/accepted/5', `#/job/J/preview/accepted/0/${digest}`, `#/job/J/preview/accepted/05/${digest}`,
     `#/job/J/preview/accepted/x/${digest}`, '#/job/J/preview/accepted/5/abc', `#/job/J/preview/accepted/5/${digest.toUpperCase()}`,
-    `#/job/J/preview/accepted/5/${digest}/extra`, `#/job/J/preview/other/5/${digest}`,
-  ]) assert.deepEqual(routeFromHash(bad), { name: 'preview', jobId: 'J' }, bad);
+    `#/job/J/preview/accepted/5/${digest}/extra`,
+  ]) assert.deepEqual(routeFromHash(bad), { name: 'preview', jobId: 'J', unavailableAccepted: true }, bad);
+  assert.deepEqual(routeFromHash(`#/job/J/preview/other/5/${digest}`), { name: 'preview', jobId: 'J' }, 'not a historical link at all');
 });
 
 test('two acceptances of one revision list, label and select distinctly; the newest stays the default', async (t) => {
@@ -190,13 +198,25 @@ test('each earlier acceptance returns its own kept proposal and contract bytes, 
 });
 
 test('an acceptance without a kept paper, a damaged paper and an unknown digest are shown as unavailable, never as another paper', async (t) => {
-  const { directory, fetcher, jobId, accepted } = fixture();
+  const { directory, store, fetcher, jobId, accepted, calls } = fixture();
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const [first, , third] = accepted as [Acceptance, Acceptance, Acceptance];
 
   // The current acceptance was never kept as a contract. Here that is "not kept", not the draft preview the host can render for it.
+  const before = calls.length;
   const unkept = await readHistoricalPaper(jobId, 'contract', { revision: third.revision, packetDigest: third.digest }, fetcher);
   assert.deepEqual(unkept, { kind: 'not_kept', message: historicalMessage.not_kept('contract') });
+  // Kept-only: the one request for an unkept contract names no preview, which the host refuses before it composes or renders
+  // a draft, so a history selection never reaches the live draft renderer.
+  assert.deepEqual(calls.slice(before).map((call) => [call.name, call.input.preview]), [['paper.contract', undefined]]);
+  assert.equal(calls.slice(before)[0]!.input.packetDigest, third.digest);
+  const refused = runOperation(store, 'paper.contract', { jobId, revision: third.revision, packetDigest: third.digest }, { kind: 'person' }, undefined, () => '2041-06-10');
+  assert.equal(refused.ok, false);
+  assert.equal(refused.ok ? '' : refused.error.code, 'paper_not_kept');
+  // A kept contract is asked for twice, the file first and then its kept layout, and both are the kept paper.
+  const keptBefore = calls.length;
+  assert.equal((await readHistoricalPaper(jobId, 'contract', { revision: first.revision, packetDigest: first.digest }, fetcher)).kind, 'ready');
+  assert.deepEqual(calls.slice(keptBefore).map((call) => call.input.preview), [undefined, true]);
 
   const unknown = await readHistoricalPaper(jobId, 'proposal', { revision: first.revision, packetDigest: 'd'.repeat(64) }, fetcher);
   assert.deepEqual(unknown, { kind: 'not_kept', message: historicalMessage.not_kept('proposal') });
@@ -242,4 +262,51 @@ test('a historical download is named for its acceptance and its bytes are unchan
   const selection = { revision: 5, packetDigest: 'a8c97aa9'.padEnd(64, '0') };
   assert.equal(historicalFileName('proposal-SYN-HIST.pdf', selection), 'proposal-SYN-HIST-revision-5-a8c97aa9.pdf');
   assert.equal(historicalFileName('contract', selection), 'contract-revision-5-a8c97aa9');
+});
+
+test('reading an exact acceptance never promotes a staged proposal or rewrites its Draws flag, and the ordinary read still recovers it', async (t) => {
+  // Keep the canonical promotion of the last acceptance's proposal from landing, as an interrupted publication would.
+  let block = false;
+  const realRename = fs.renameSync;
+  const stub = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+    const target = String(to);
+    if (block && target.includes('projects-historical-papers-') && /[\\/]paper[\\/]/.test(target) && !target.includes('.staging-')) {
+      throw Object.assign(new Error('synthetic EPERM on canonical promotion'), { code: 'EPERM', syscall: 'rename' });
+    }
+    realRename(from, to);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { stub.mock.restore(); syncBuiltinESMExports(); });
+  const { directory, store, run, fetcher, jobId, accepted } = fixture({
+    beforeLastAccept: () => { block = true; },
+    afterLastAccept: () => { block = false; },
+  });
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const third = accepted[2]!;
+  const stagedFlag = () => (drawsStoreFor(store).read(jobId)!.book as { acceptedPackets?: Array<{ proposalPaperStaged?: true }> })
+    .acceptedPackets!.at(-1)!.proposalPaperStaged;
+  const canonical = join(directory, keptPaperPaths(third.proposalSha).pdf);
+  const staged = join(directory, stagedProposalPaperPaths(third.proposalSha).pdf);
+  assert.equal(stagedFlag(), true, 'the last acceptance is waiting for its publication');
+  assert.equal(existsSync(canonical), false);
+  assert.equal(existsSync(staged), true);
+
+  const before = storageSnapshot(directory);
+  const draws = readFileSync(join(directory, 'draws.json'));
+  const read = await readHistoricalPaper(jobId, 'proposal', { revision: third.revision, packetDigest: third.digest }, fetcher);
+  assert.equal(read.kind, 'ready', 'the verified stage is shown');
+  if (read.kind === 'ready') assert.deepEqual(Buffer.from(read.file.bytesBase64, 'base64'), readFileSync(staged));
+  assert.equal(stagedFlag(), true, 'the flag is left as it was');
+  assert.equal(existsSync(canonical), false, 'nothing was promoted');
+  assert.deepEqual(readFileSync(join(directory, 'draws.json')), draws);
+  assert.deepEqual(storageSnapshot(directory), before, 'a history read of a staged proposal writes nothing');
+
+  // The flag belongs to an exact read and means nothing without a digest.
+  const loose = runOperation(store, 'paper.estimate', { jobId, readOnly: true }, { kind: 'person' }, undefined, () => '2041-06-10');
+  assert.equal(loose.ok, false);
+  assert.equal(stagedFlag(), true);
+  // The ordinary read keeps its recovery: it publishes the stage and clears the flag.
+  run('paper.estimate', { jobId, preview: true });
+  assert.equal(stagedFlag(), undefined);
+  assert.equal(existsSync(canonical), true);
 });

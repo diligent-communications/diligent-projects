@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { ContractPaperPreview, downloadContractPdf } from '../documents/ContractPaperPreview';
 import { downloadProposalPdf, ProposalPaperPreview } from '../documents/ProposalPaperPreview';
 import { readEstimateLock, type EstimateLockStatus } from '../draws/http-transport';
-import type { AcceptedPaperSelection } from '../shell/routes';
+import { jobHref, type AcceptedPaperSelection } from '../shell/routes';
 import { ViewHead } from '../shell/AppShell';
 import { AcceptanceSelect } from './AcceptanceSelect';
 import {
@@ -13,6 +13,26 @@ import type { PacketView } from './PacketPreview';
 import type { ContractPaperPreviewFile, EstimatePaperPreviewFile } from './preview-read';
 
 type Loaded<T> = { key: string; value: T };
+
+/**
+ * An address that names an earlier acceptance but is incomplete or malformed. It shows that in place, with the way back to
+ * the plain Preview, and reads no paper at all, so the current paper is never offered as its result.
+ */
+export function HistoricalLinkUnavailable({ jobId }: { jobId: string }) {
+  return (
+    <>
+      <ViewHead title="Preview" meta={<span className="status-word">Earlier acceptance</span>} actions={(
+        <>
+          <a className="button" href={jobHref(jobId, 'preview')} data-historical-back="">Back to Preview</a>
+          <button type="button" className="button" disabled>Download PDF</button>
+        </>
+      )} />
+      <div className="estimate-app preview-shell">
+        <p className="alert-strip is-danger" role="alert" data-preview-error="" data-historical-error="">{historicalMessage.invalidLink()}</p>
+      </div>
+    </>
+  );
+}
 
 /**
  * Preview of one earlier acceptance's kept proposal and contract. Read-only: it reads the frozen papers the host kept for
