@@ -1027,12 +1027,45 @@ export function frameContractPacket(
     return commands;
   });
 
+  // The kept contract carries the approved original with nothing added to it, not even a mark. A marked (DRAFT or
+  // SAMPLE) packet never shows the original page, filled or not: it holds a labelled placeholder in its place.
+  const formPage = noticeFormPage === undefined ? undefined
+    : mark && markCommand
+      ? frameNoticeFormPlaceholder(mark, markCommand, contractCount + 1, totalPages)
+      : noticeFormPage;
+
   return {
     width: 612,
     height: 792,
-    // The approved original carries its own layout and footer: nothing is added to it, not even a draft mark.
-    pages: [...contractPages, ...(noticeFormPage ? [noticeFormPage] : []), ...proposalPages],
+    pages: [...contractPages, ...(formPage ? [formPage] : []), ...proposalPages],
   };
+}
+
+/**
+ * The agency page's place in a DRAFT or SAMPLE packet: plain labelled text and the packet's own mark, with no values
+ * from the original and nothing that could be taken for it. The screen and the PDF both draw these same commands.
+ */
+function frameNoticeFormPlaceholder(
+  mark: 'DRAFT' | 'SAMPLE',
+  markCommand: PaperCommand,
+  pageNumber: number,
+  totalPages: number,
+): PaperCommand[] {
+  const form = noticeToCustomerForm;
+  const middle = 612 / 2;
+  const line = (value: string, y: number, size: number, face: 'plain' | 'bold' | 'serif', ink: 'dark' | 'muted'): PaperCommand =>
+    ({ kind: 'text', value, x: middle, y, size, face, ink, center: true });
+  return [
+    { ...markCommand },
+    { kind: 'box', x: 54, y: 54, width: 612 - 108, height: 792 - 108, ink: 'rule' },
+    line('Notice to Customer', 250, 20, 'serif', 'dark'),
+    line(`Washington L&I form ${form.formNumber} (${form.revision})`, 272, 10, 'plain', 'muted'),
+    line(`${mark} PLACEHOLDER - NOT THE AGENCY FORM`, 306, 12, 'bold', 'dark'),
+    line("The agency's original page is not shown in a draft.", 326, 10, 'plain', 'dark'),
+    line('It prints here, unchanged, in the kept contract, once setup is complete.', 342, 10, 'plain', 'dark'),
+    line(`${mark} preview - not for signature`, 372, 10, 'plain', 'muted'),
+    { kind: 'text', value: `Notice to Customer / ${pageNumber} of ${totalPages}`, x: 612 - 54, y: 792 - 40, size: 8.5, face: 'plain', ink: 'muted', right: true },
+  ];
 }
 
 function frameNoticeForm(fill: NoticeFormFill): PaperCommand[] {

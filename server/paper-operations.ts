@@ -15,7 +15,7 @@ import {
   type ContractPacketDocument,
 } from '../src/documents/contract-packet.ts';
 import type { ContractPaperReadiness, ContractPaperWording } from '../src/documents/contract-paper.ts';
-import { noticeToCustomerForm } from '../src/documents/notice-form.ts';
+import { approvedFormIssue, noticeToCustomerForm } from '../src/documents/notice-form.ts';
 import { approvedFormState, approvedFormUnavailable, readApprovedFormPage } from './approved-form-store.ts';
 import { drawInvoicePaper, drawInvoicePaperFileName, drawInvoicePaperIdentity, drawInvoiceTextMode } from '../src/documents/draw-invoice-paper.ts';
 import { drawPaper, drawPaperFileName, drawPaperIdentity } from '../src/documents/draw-paper.ts';
@@ -565,6 +565,23 @@ export function composeAcceptedContract(
   }
 }
 
+/**
+ * What is missing for the current acceptance to be kept as a contract, by the same readiness rules the app and the
+ * draft preview use: the agency form first, then the rest in the readiness order (wording among them). Empty when
+ * setup is complete, and when it cannot be read without writing anything; the caller then gives the plain refusal.
+ */
+function missingContractSetup(store: JobStore, jobId: string, entry: AcceptedEstimatePacket, now: string): string[] {
+  if (!entry.proposalPaper) return [];
+  try {
+    const { composed } = composeAcceptedContract(store, jobId, entry, now, { requireCustomerReady: false });
+    const form = approvedFormIssue(noticeToCustomerForm, approvedFormState(store.directory, noticeToCustomerForm));
+    const { issues } = composed.readiness;
+    return form && issues.includes(form) ? [form, ...issues.filter((issue) => issue !== form)] : [...issues];
+  } catch {
+    return [];
+  }
+}
+
 export type KeptContractReceipt = {
   reference: KeptDrawPaper;
   proposalPaper: KeptDrawPaper;
@@ -915,7 +932,7 @@ export const paperWorkflow: Workflow = {
     },
   }, {
     name: 'paper.contract', tool: 'paper_contract', title: 'Read a contract PDF',
-    description: 'Return the verified kept contract PDF (contract-composed v1) for an accepted estimate revision, or with preview: true render a non-persisted draft preview identifying missing or sample setup for the current locked acceptance before first keep. Pass packetDigest to read an exact historical acceptance even when the same revision was reaccepted with a different packet. Unkept acceptances return paper_not_kept unless preview: true is requested for the current locked acceptance; damaged or mismatched kept files return paper_file_damaged without rebuilding.',
+    description: 'Return the verified kept contract PDF (contract-composed v1) for an accepted estimate revision, or with preview: true render a non-persisted draft preview identifying missing or sample setup for the current locked acceptance before first keep. Pass packetDigest to read an exact historical acceptance even when the same revision was reaccepted with a different packet. Unkept acceptances return paper_not_kept unless preview: true is requested for the current locked acceptance; while setup is missing for the current acceptance the refusal names it (details.missing, the form first, then the wording). A DRAFT preview shows a labelled placeholder for the agency page, never the filled original; damaged or mismatched kept files return paper_file_damaged without rebuilding.',
     access: 'read', revisioned: false, idempotent: true, destructive: false,
     subject: 'job', app: 'Preview → Contract → Download PDF', appRoutes: [],
     input: {
@@ -1020,6 +1037,15 @@ export const paperWorkflow: Workflow = {
       }
 
       if (!preview || !currentAcceptance) {
+        // Only the current acceptance can still be kept, so only it has setup to report. Nothing is written here.
+        const missing = currentAcceptance ? missingContractSetup(context.store, jobId, entry, context.now()) : [];
+        if (missing.length > 0) {
+          throw new OperationFailure(
+            'paper_not_kept',
+            `This accepted estimate has no kept contract PDF. Setup is missing: ${missing.join(' ')}`,
+            { jobId, revision, missing },
+          );
+        }
         throw new OperationFailure('paper_not_kept', 'This accepted estimate has no kept contract PDF.', { jobId, revision });
       }
       if (!entry.proposalPaper && !entry.proposalLayout) {
