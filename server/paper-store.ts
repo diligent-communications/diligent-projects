@@ -265,6 +265,19 @@ export function paperStore(directory: string) {
       if (preview.layout?.name !== proposalPaperLayout.name) return damaged(reference.sha256);
       return preview as ProposalPaperDocument;
     },
+    /**
+     * The verified proposal preview from the canonical folder, or from its committed stage while publication is still
+     * pending. Read only: nothing is published, promoted or retired, so a reader that must write nothing may use it.
+     */
+    readProposalPreviewStagedOrCanonical(reference: KeptDrawPaper): ProposalPaperDocument {
+      const { sha256 } = reference;
+      if (!/^[0-9a-f]{64}$/.test(sha256)) return damaged(sha256);
+      const canonical = join(folder, sha256);
+      const { metadata } = readEntry(sha256, existsSync(canonical) ? canonical : stagedPath('proposal', sha256));
+      const preview = checkPreview(metadata, reference);
+      if (preview.layout?.name !== proposalPaperLayout.name) return damaged(sha256);
+      return preview as ProposalPaperDocument;
+    },
     readContractPreview(reference: KeptDrawPaper, binding?: ContractPaperBinding): ContractPacketDocument {
       const { metadata } = readEntry(reference.sha256);
       if (!describesKeptContract(metadata, reference, binding)) return damaged(reference.sha256);

@@ -789,13 +789,16 @@ export function composeContractPacket(input: ContractPacketInput): ContractPacke
       // The original prints its own dollar sign before both bond or deposit blanks, so the amount is filled without one.
       bondOrDeposit: business.contractorBondOrDepositCents == null ? '' : formatMoney(business.contractorBondOrDepositCents).replace('$', ''),
     });
-    try {
-      placeNoticeFormText(noticeToCustomerForm, noticeForm);
-    } catch (error) {
-      if (error instanceof NoticeFormValueTooLong) {
+    // The agency widget is measured only when the original would be printed. A DRAFT or SAMPLE packet prints a labelled
+    // placeholder and never draws the original, so no value is measured against its fonts or widths and the readiness
+    // lists what is missing. A customer-ready packet still refuses a value the widget cannot hold or print.
+    if (readiness.customerReady) {
+      try {
+        placeNoticeFormText(noticeToCustomerForm, noticeForm);
+      } catch (error) {
+        if (!(error instanceof NoticeFormValueTooLong)) throw error;
         throw new ContractCompositionError('notice_form_value_too_long', error.message, { form: noticeToCustomerForm.formNumber, field: error.field });
       }
-      throw error;
     }
   }
   const mark = contract.mark === 'DRAFT' || contract.mark === 'SAMPLE' ? contract.mark : undefined;
@@ -927,7 +930,10 @@ export function frameContractPacket(
   ) {
     throw new ContractCompositionError('composed_document_invalid', 'Composed contract sections are invalid or incomplete.');
   }
-  const noticeFormPage = paper.noticeForm === undefined ? undefined : frameNoticeForm(paper.noticeForm);
+  // A marked packet holds a placeholder for the agency page, so its values are checked but never fitted to the original.
+  const hasFormPage = paper.noticeForm !== undefined;
+  if (paper.noticeForm !== undefined) checkNoticeFormFill(paper.noticeForm);
+  const noticeFormPage = paper.noticeForm === undefined || paper.mark ? undefined : frameNoticeForm(paper.noticeForm);
   if (
     !isRecord(paper.proposal)
     || paper.proposal.layout?.name !== proposalPaperLayout.name
@@ -957,7 +963,7 @@ export function frameContractPacket(
 
   const tools = paperTextHelpers(textMode);
   const contractCount = contractFramed.pages.length;
-  const formCount = noticeFormPage ? 1 : 0;
+  const formCount = hasFormPage ? 1 : 0;
   const proposalCount = proposalFramed.pages.length;
   const totalPages = contractCount + formCount + proposalCount;
 
@@ -1027,15 +1033,49 @@ export function frameContractPacket(
     return commands;
   });
 
+  // The kept contract carries the approved original with nothing added to it, not even a mark. A marked (DRAFT or
+  // SAMPLE) packet never shows the original page, filled or not: it holds a labelled placeholder in its place.
+  const formPage = !hasFormPage ? undefined
+    : mark && markCommand
+      ? frameNoticeFormPlaceholder(mark, markCommand, contractCount + 1, totalPages)
+      : noticeFormPage;
+
   return {
     width: 612,
     height: 792,
-    // The approved original carries its own layout and footer: nothing is added to it, not even a draft mark.
-    pages: [...contractPages, ...(noticeFormPage ? [noticeFormPage] : []), ...proposalPages],
+    pages: [...contractPages, ...(formPage ? [formPage] : []), ...proposalPages],
   };
 }
 
-function frameNoticeForm(fill: NoticeFormFill): PaperCommand[] {
+/**
+ * The agency page's place in a DRAFT or SAMPLE packet: plain labelled text and the packet's own mark, with no values
+ * from the original and nothing that could be taken for it. The screen and the PDF both draw these same commands.
+ */
+function frameNoticeFormPlaceholder(
+  mark: 'DRAFT' | 'SAMPLE',
+  markCommand: PaperCommand,
+  pageNumber: number,
+  totalPages: number,
+): PaperCommand[] {
+  const form = noticeToCustomerForm;
+  const middle = 612 / 2;
+  const line = (value: string, y: number, size: number, face: 'plain' | 'bold' | 'serif', ink: 'dark' | 'muted'): PaperCommand =>
+    ({ kind: 'text', value, x: middle, y, size, face, ink, center: true });
+  return [
+    { ...markCommand },
+    { kind: 'box', x: 54, y: 54, width: 612 - 108, height: 792 - 108, ink: 'rule' },
+    line('Notice to Customer', 250, 20, 'serif', 'dark'),
+    line(`Washington L&I form ${form.formNumber} (${form.revision})`, 272, 10, 'plain', 'muted'),
+    line(`${mark} PLACEHOLDER - NOT THE AGENCY FORM`, 306, 12, 'bold', 'dark'),
+    line("The agency's original page is not shown in a draft.", 326, 10, 'plain', 'dark'),
+    line('It prints here, unchanged, in the kept contract, once setup is complete.', 342, 10, 'plain', 'dark'),
+    line(`${mark} preview - not for signature`, 372, 10, 'plain', 'muted'),
+    { kind: 'text', value: `Notice to Customer / ${pageNumber} of ${totalPages}`, x: 612 - 54, y: 792 - 40, size: 8.5, face: 'plain', ink: 'muted', right: true },
+  ];
+}
+
+/** Refuse filled values that are not the original's designated fields in order. Fitting them to the widgets is separate. */
+function checkNoticeFormFill(fill: NoticeFormFill) {
   const form = noticeToCustomerForm;
   const expected = form.fields.filter((field) => Object.values(form.fill).some((names) => names.includes(field.name)));
   if (
@@ -1049,6 +1089,11 @@ function frameNoticeForm(fill: NoticeFormFill): PaperCommand[] {
   ) {
     throw new ContractCompositionError('composed_document_invalid', `Composed ${form.formNumber} field values are invalid.`);
   }
+}
+
+function frameNoticeForm(fill: NoticeFormFill): PaperCommand[] {
+  const form = noticeToCustomerForm;
+  checkNoticeFormFill(fill);
   let fields;
   try {
     fields = placeNoticeFormText(form, fill);
