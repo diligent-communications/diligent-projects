@@ -168,7 +168,7 @@ test('two acceptances of one revision list, label and select distinctly; the new
   assert.ok(choices[1]!.label.includes(`Revision ${second.revision}`) && choices[1]!.label.includes(second.digest.slice(0, 8)));
   assert.ok(acceptanceLabel(lock.acceptances![0]!).includes(first.digest.slice(0, 8)));
   assert.deepEqual(acceptanceChoices({ ...lock, acceptances: [lock.acceptances!.at(-1)!] }, null), [], 'nothing to choose with no earlier acceptance');
-  assert.equal(acceptanceChoices(lock, { revision: third.revision, packetDigest: third.digest }).at(-1)!.label, `Current · revision ${third.revision}`);
+  assert.equal(acceptanceChoices(lock, { revision: third.revision, packetDigest: third.digest }).at(-1)!.label, `Current · revision ${third.revision} · packet ${third.digest.slice(0, 8)}`);
   const absent = acceptanceChoices(lock, { revision: 9, packetDigest: 'e'.repeat(64) }).at(-1)!;
   assert.equal(absent.label, `Revision 9 · ${'e'.repeat(8)}`);
 

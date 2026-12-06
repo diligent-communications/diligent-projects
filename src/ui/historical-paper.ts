@@ -20,8 +20,8 @@ export type HistoricalPaperState =
 const paperName = (kind: HistoricalPaperKind) => kind === 'proposal' ? 'proposal' : 'contract';
 
 export const historicalMessage = {
-  not_kept: (kind: HistoricalPaperKind) => `No kept ${paperName(kind)} PDF was saved for this earlier acceptance.`,
-  unverified: (kind: HistoricalPaperKind) => `The kept ${paperName(kind)} PDF for this earlier acceptance could not be verified, so it is not shown.`,
+  not_kept: (kind: HistoricalPaperKind) => `No kept ${paperName(kind)} PDF was saved for this acceptance.`,
+  unverified: (kind: HistoricalPaperKind) => `The kept ${paperName(kind)} PDF for this acceptance could not be verified, so it is not shown.`,
   unavailable: () => 'Preview needs the local API.',
   unknown: () => 'This acceptance is not on record for this job.',
   invalidLink: () => 'This link to an earlier acceptance is incomplete or not valid, so no paper is shown.',
@@ -137,7 +137,7 @@ export function acceptanceChoices(lock: EstimateLockStatus | null, selected: Acc
     choices.push({
       value: choiceValue(selected),
       label: isCurrentAcceptance(lock, selected)
-        ? `Current · revision ${selected.revision}`
+        ? `Current · revision ${selected.revision} · packet ${shortDigest(selected.packetDigest)}`
         : `Revision ${selected.revision} · ${shortDigest(selected.packetDigest)}`,
     });
   }
