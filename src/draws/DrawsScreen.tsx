@@ -162,6 +162,23 @@ export function issueCommandForConfirm(
   return confirm.billToId ? { ...base, billToCustomerId: confirm.billToId } : base;
 }
 
+/** The waivers an issue can require, named as the Packet lists them. */
+const requiredWaiverNames: Readonly<Record<string, string>> = {
+  'waiver.conditional_progress': 'Conditional progress waiver',
+  'waiver.conditional_final': 'Conditional final waiver',
+};
+
+/**
+ * The one alert for an Issue Draw refused because a required waiver's wording is not loaded, naming that
+ * waiver; null for every other answer, which keeps its existing alerts.
+ */
+export function missingWaiverAlert(outcome: Pick<CommandOutcome, 'ok' | 'code' | 'details'>): string | null {
+  if (outcome.ok || outcome.code !== 'wording_not_loaded') return null;
+  const paper = outcome.details?.paper;
+  const name = typeof paper === 'string' ? ownValue(requiredWaiverNames, paper) : undefined;
+  return name ? `Load the ${name} wording in Settings before issuing this Draw.` : null;
+}
+
 const emptyFormView: ContingencyForm = { description: '', amount: '', lineId: '', costCode: '', taxable: null, error: null, identity: { rowId: '', requestId: '', payloadKey: null, uncertain: false } };
 
 const POOL = 'pool';
@@ -375,8 +392,11 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
     const requestId = newRequestId('issue');
     const outcome = await run(command, { requestId });
     setIssueConfirm((current) => (current?.openId === confirm.openId ? null : current));
+    // A missing required waiver shows once, by name, in the screen's refusal banner (and its footer detail).
+    const waiverAlert = missingWaiverAlert(outcome);
+    if (waiverAlert) setError(waiverAlert);
     setIssueError(
-      outcome.ok || drawIssuedWithoutInvoice(outcome)
+      outcome.ok || drawIssuedWithoutInvoice(outcome) || waiverAlert
         ? null
         : { drawId: confirm.drawId, message: outcome.error ?? messageForCode(outcome.code ?? 'command_invalid') },
     );
