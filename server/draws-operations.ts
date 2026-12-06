@@ -1542,7 +1542,6 @@ const readEstimateLock: OperationDefinition = {
         estimateRevision: entry.estimateRevision,
         packetDigest: entry.packet.digest,
         acceptedAt: entry.acceptedAt,
-        siteLabel: entry.packet.siteLabel ?? null,
       })),
       proposalPaper: lock.locked ? (frozen?.proposalPaper ?? null) : null,
       contractPaper: lock.locked ? (frozen?.contractPaper ?? null) : null,

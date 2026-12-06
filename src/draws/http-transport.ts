@@ -84,7 +84,7 @@ export async function acceptEstimate(jobId: string, requestId: string, contingen
   return { ok: true, book: result.book, revision: result.revision };
 }
 
-export type AcceptanceEntry = { estimateRevision: number; packetDigest: string; acceptedAt: string; siteLabel: string | null };
+export type AcceptanceEntry = { estimateRevision: number; packetDigest: string; acceptedAt: string };
 
 export type EstimateLockStatus = {
   locked: boolean;

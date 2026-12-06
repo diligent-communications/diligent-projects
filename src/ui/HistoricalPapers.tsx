@@ -6,7 +6,7 @@ import type { AcceptedPaperSelection } from '../shell/routes';
 import { ViewHead } from '../shell/AppShell';
 import { AcceptanceSelect } from './AcceptanceSelect';
 import {
-  acceptanceTime, findAcceptance, historicalFileName, historicalMessage, isCurrentAcceptance, readHistoricalPaper, shortDigest,
+  findAcceptance, historicalFileName, historicalMessage, isCurrentAcceptance, readHistoricalPaper, shortDigest,
   type HistoricalPaperState,
 } from './historical-paper';
 import type { PacketView } from './PacketPreview';
@@ -67,10 +67,7 @@ export function HistoricalPapers({ jobId, selection, view, onViewChange }: {
         <>
           <span className="status-word">{current ? 'Current acceptance' : 'Earlier acceptance'}</span>
           <span data-preview-status="" data-historical-acceptance="">
-            Revision {selection.revision}
-            {acceptance ? ` · accepted ${acceptanceTime(acceptance.acceptedAt)}` : ''}
-            {' · '}packet {shortDigest(selection.packetDigest)}
-            {acceptance?.siteLabel ? ` · ${acceptance.siteLabel}` : ''}
+            Revision {selection.revision} · packet {shortDigest(selection.packetDigest)}
           </span>
         </>
       )} actions={(
