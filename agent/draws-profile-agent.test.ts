@@ -849,6 +849,90 @@ test('a long drain that outlives its command stops writing, keeps the unanswered
   await shell.page.close();
 });
 
+test('a history lookup that never answers after the deadline does not keep the screen out, and cannot change the draft later', async (t) => {
+  const fx = await fixture(t);
+  const jobId = 'SYN-DRAWS-LONG-NO-HISTORY';
+  await fx.seed(jobId);
+  await fx.write(fx.cli, jobId, 'draws.create_draft', { drawId: 'base-draft' });
+  assert.ok(fx.storage.save(localFromServer(jobId, await fx.saved(jobId))));
+  const queued = fx.queue(jobId, longQueue('base-draft', 8, 'Withheld'));
+  const requestIds = queued.queue.map(({ requestId }) => requestId);
+  const before = await fx.saved(jobId);
+  // As in the deadline case, the fourth answer arrives after the command's deadline. Every history read after that is
+  // withheld until the test releases it, as when the API stops answering that read.
+  let sends = 0;
+  let slowOn = 4;
+  let withhold = false;
+  let historyReads = 0;
+  let heldDuringLookup: boolean | null = null;
+  const withheld: Array<() => void> = [];
+  const slow: DrawsTransport = {
+    ...fx.appTransport,
+    send: async (request) => {
+      sends += 1;
+      const answer = await fx.appTransport.send(request);
+      if (sends === slowOn) {
+        t.mock.timers.tick(15_000);
+        withhold = true;
+      }
+      return answer;
+    },
+    history: async (id) => {
+      historyReads += 1;
+      if (!withhold) return fx.appTransport.history(id);
+      heldDuringLookup = fx.locks.running.has(`draws/${id}`);
+      await new Promise<void>((resolve) => { withheld.push(resolve); });
+      return fx.appTransport.history(id);
+    },
+  };
+  const shell = fx.tab({ transport: slow });
+  await shell.page.tick();
+  const subject = `draws/${jobId}`;
+  assert.ok((await fx.read(fx.mcp, jobId)).subject.endsWith(`/${subject}`));
+  const check = fx.request(await fx.read(fx.mcp, jobId), 'check_now', `${jobId}-check`);
+  ok(await fx.mcp('device_edits.act', check));
+  // The choice answers and lets go of the draft within the lookup's bound, while the history read is still withheld.
+  const started = performance.now();
+  const answered = await Promise.race([
+    settle(shell.page).then(() => true),
+    new Promise<false>((resolve) => { setTimeout(() => resolve(false), 15_000); }),
+  ]);
+  const heldMs = performance.now() - started;
+  assert.equal(answered, true, 'the background choice answered while its history read was withheld');
+  assert.ok(heldMs < 10_000, `the draft was released after ${Math.round(heldMs)} ms`);
+  assert.equal(withheld.length, 1, 'the history read was still outstanding');
+  assert.equal(heldDuringLookup, true, 'the lookup ran while the background owner held the draft');
+  assert.equal(fx.locks.running.has(subject), false, 'the background owner no longer holds the draft');
+
+  // Nothing unconfirmed is claimed: with no history, no write is named. The pending fourth is left as it was.
+  const receipt = await fx.result(fx.cli, check.requestId);
+  assert.deepEqual(receipt, { requestId: check.requestId, requestedBy, status: 'outcome_unknown', appliedOnDevice: true });
+  const stopped = fx.stored(jobId);
+  assert.deepEqual([stopped.saveState, stopped.queue.length, stopped.queue[0]!.requestId], ['sending', 5, requestIds[3]]);
+  assert.equal(sends, 4);
+
+  // The person opens Draws: the screen takes the draft over and settles the fourth with its own request ID, then the rest.
+  slowOn = 0;
+  withhold = false;
+  const screenTab = fx.tab();
+  const screen = fx.mountScreen(t, screenTab.adapters, jobId);
+  assert.equal(screen.get().queue[0]!.requestId, requestIds[3]);
+  await screen.controller.checkNow({ takeOverSending: true });
+  assert.deepEqual([screen.get().saveState, screen.get().queue.length, screen.get().base.revision], ['synced', 0, before.revision + 8]);
+  assert.deepEqual(await sentOnce(fx, jobId, requestIds), requestIds.map(() => 1));
+
+  // The withheld read finally answers. It changes neither the draft nor the receipt.
+  const after = JSON.stringify(fx.stored(jobId));
+  withheld.splice(0).forEach((release) => release());
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(JSON.stringify(fx.stored(jobId)), after);
+  assert.deepEqual(await fx.result(fx.mcp, check.requestId), receipt);
+  assert.ok(historyReads >= 1);
+  screen.unmount();
+  await screenTab.page.close();
+  await shell.page.close();
+});
+
 test('Drop this edit and Check now whose saved-book read fails keep every edit behind it and answer unknown, not applied', async (t) => {
   const fx = await fixture(t);
   const jobId = 'SYN-DRAWS-DROP-NO-READ';

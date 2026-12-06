@@ -56,6 +56,24 @@ const checkOptions = { takeOverSending: true };
 const waitMs = 100;
 /** A backstop only: the page's liveness ends a wait well before this. */
 const maxPolls = 300;
+/**
+ * A receipt's history lookup may run this long past the later of the command's deadline and its own start. Past the
+ * deadline the background owner still holds the draft exclusively while it looks, so the lookup must end before the
+ * mailbox reports the choice unknown: that is at least 80 s after the deadline (90 s after a claim, which is never
+ * earlier than 10 s before the deadline). The drain's last send starts before the deadline and times out within 60 s,
+ * so the lookup ends by 65 s, and never after `lookupWindowMs`, leaving time to deliver the result.
+ */
+const lookupAfterDeadlineMs = 5_000;
+const lookupWindowMs = 75_000;
+
+/** `run`, or a rejection once `by` (a Date.now() time) passes. A late answer is ignored. */
+function before<T>(run: Promise<T>, by: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('The saved Draws history did not answer in time.')), Math.max(0, by - Date.now()));
+  });
+  return Promise.race([run, late]).finally(() => clearTimeout(timer));
+}
 const pause = () => new Promise<void>((resolve) => { setTimeout(resolve, waitMs); });
 const ids = (record: LocalDraws) => record.queue.map(({ requestId }) => requestId);
 const waiting = (record: LocalDraws, sent: readonly string[]) => record.queue.some(({ requestId }) => sent.includes(requestId));
@@ -136,11 +154,16 @@ export function createDrawsDeviceActions(options: {
     }
   }
 
-  /** The writes the server committed for `sent`, in revision order, or null when its history could not be read. */
-  async function committed(sent: readonly string[]): Promise<DeviceSave[] | null> {
+  /**
+   * The writes the server committed for `sent`, in revision order, or null when its history could not be read in time.
+   * With a command `deadline`, the lookup is bounded (see `lookupAfterDeadlineMs`); an answer after that changes nothing.
+   */
+  async function committed(sent: readonly string[], deadline?: number): Promise<DeviceSave[] | null> {
     let writes: DeviceSave[];
     try {
-      writes = await options.transport.history(jobId);
+      const read = options.transport.history(jobId);
+      writes = deadline === undefined ? await read
+        : await before(read, Math.min(Math.max(deadline, Date.now()) + lookupAfterDeadlineMs, deadline + lookupWindowMs));
     } catch {
       return null;
     }
@@ -166,7 +189,7 @@ export function createDrawsDeviceActions(options: {
    * screen's own retry is applied on the device, but a choice that drained the queue and could not start is not.
    */
   async function receipt(
-    sent: readonly string[], live: () => boolean, conflict: () => DeviceOutcome, first?: string,
+    sent: readonly string[], live: () => boolean, deadline: number | undefined, conflict: () => DeviceOutcome, first?: string,
     unsent: DeviceOutcome = appliedOnDevice,
   ): Promise<DeviceOutcome> {
     if (sent.length === 0) return appliedOnDevice;
@@ -177,7 +200,7 @@ export function createDrawsDeviceActions(options: {
       return matchesDevice(latest) ? unsent : unknownAfterApply;
     }
     const refusal = latest.refusal && sent.includes(latest.refusal.requestId) ? latest.refusal : null;
-    const saves = await committed(sent);
+    const saves = await committed(sent, deadline);
     // A refusal is the save's own answer: it holds even when the history that would name earlier writes is unreadable.
     if (refusal) return { ...deviceRefusal(refusal.code, refusal.message), ...named(saves ?? [], first) };
     if (saves === null) return unknownAfterApply;
@@ -194,17 +217,19 @@ export function createDrawsDeviceActions(options: {
    * Run a drain of the choice's writes. If it ends abnormally, for example when the background owner loses the draft
    * at the command's deadline, the choice is unknown, but the writes it already committed are still named.
    */
-  async function drain(run: Promise<void>, sent: readonly string[], first?: string): Promise<DeviceOutcome | null> {
+  async function drain(
+    run: Promise<void>, sent: readonly string[], deadline: number | undefined, first?: string,
+  ): Promise<DeviceOutcome | null> {
     try {
       await run;
       return null;
     } catch {
-      return { ...unknownAfterApply, ...named(await committed(sent) ?? [], first) };
+      return { ...unknownAfterApply, ...named(await committed(sent, deadline) ?? [], first) };
     }
   }
 
   async function chooseQueue(
-    record: LocalDraws, action: DrawsQueueChoice, applied?: () => void, live: () => boolean = () => true,
+    record: LocalDraws, action: DrawsQueueChoice, applied?: () => void, live: () => boolean = () => true, deadline?: number,
   ): Promise<DeviceOutcome> {
     if (!queueChoices(record).some((choice) => choice.action === action)) return unavailable();
     if (action === 'drop_edit' || action === 'use_saved_copy') {
@@ -220,7 +245,8 @@ export function createDrawsDeviceActions(options: {
       if (tail.length === 0) return appliedOnDevice;
       const controller = options.controller();
       if (!controller) return unknownAfterApply;
-      return await drain(controller.checkNow(), tail) ?? receipt(tail, live, () => unknownAfterApply, undefined, unknownAfterApply);
+      return await drain(controller.checkNow(), tail, deadline)
+        ?? receipt(tail, live, deadline, () => unknownAfterApply, undefined, unknownAfterApply);
     }
 
     const controller = options.controller();
@@ -245,8 +271,8 @@ export function createDrawsDeviceActions(options: {
     const head = pending.queue[0];
     const first = action === 'check_now' && head && head.sentBaseRevision !== null ? head.requestId : undefined;
     const sent = ids(pending);
-    return await drain(check, sent, first)
-      ?? receipt(sent, live, () => action === 'check_now' ? appliedOnDevice : changed(), first, unknownAfterApply);
+    return await drain(check, sent, deadline, first)
+      ?? receipt(sent, live, deadline, () => action === 'check_now' ? appliedOnDevice : changed(), first, unknownAfterApply);
   }
 
   function chooseHuman(record: LocalDraws, action: DrawsQueueChoice, live: () => boolean) {
@@ -299,7 +325,7 @@ export function createDrawsDeviceActions(options: {
       }
       const invalid = confirm();
       if (invalid) return invalid;
-      if (queueChoice) return chooseQueue(record, queueChoice.action, applied, live);
+      if (queueChoice) return chooseQueue(record, queueChoice.action, applied, live, command.expiresAt);
       const screen = fields.find(({ action }) => action === command.action);
       if (!screen) return unavailable();
       // Use the callback from the current render after any awaited reads.
@@ -315,7 +341,7 @@ export function createDrawsDeviceActions(options: {
       // The edits this choice queued are its writes. Edits already waiting, and edits made after, are not.
       const added = ids(latest).filter((requestId) => !before.includes(requestId));
       if (added.length > 0) options.controller()?.kick?.();
-      return receipt(added, live, () => unknownAfterApply);
+      return receipt(added, live, command.expiresAt, () => unknownAfterApply);
     },
   };
   return { adapter, register, chooseScreen, chooseHuman };
