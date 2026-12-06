@@ -129,20 +129,22 @@ function fixture(hooks: { beforeLastAccept?: () => void; afterLastAccept?: () =>
   return { directory, store, run, fetcher, jobId, accepted, calls };
 }
 
-test('the Preview address names an earlier acceptance by revision and exact digest, and anything else is the normal Preview', () => {
+test('the Preview address names an earlier acceptance by revision and exact digest, and only the plain address is the normal Preview', () => {
   const digest = 'a'.repeat(64);
   const href = acceptedPaperHref('SYN HIST', { revision: 5, packetDigest: digest });
   assert.equal(href, `#/job/SYN%20HIST/preview/accepted/5/${digest}`);
   assert.deepEqual(routeFromHash(href), { name: 'preview', jobId: 'SYN HIST', accepted: { revision: 5, packetDigest: digest } });
   assert.deepEqual(routeFromHash('#/job/J/preview'), { name: 'preview', jobId: 'J' });
-  // A link that names an earlier acceptance and is incomplete or malformed is its own unavailable state. It is never the
-  // ordinary Preview, whose Download PDF would hand over the current paper as if it were the one asked for.
+  // Only the plain Preview address is the ordinary Preview. A link with any further segment that is not an exact selector
+  // (partial, malformed, a mistyped or percent-encoded marker, another word) is its own unavailable state, never the
+  // ordinary Preview whose Download PDF would hand over the current paper as if it were the one asked for.
   for (const bad of [
     '#/job/J/preview/accepted', '#/job/J/preview/accepted/5', `#/job/J/preview/accepted/0/${digest}`, `#/job/J/preview/accepted/05/${digest}`,
     `#/job/J/preview/accepted/x/${digest}`, '#/job/J/preview/accepted/5/abc', `#/job/J/preview/accepted/5/${digest.toUpperCase()}`,
-    `#/job/J/preview/accepted/5/${digest}/extra`,
+    `#/job/J/preview/accepted/5/${digest}/extra`, `#/job/J/preview/%61ccepted/5/${digest}`, `#/job/J/preview/Accepted/5/${digest}`,
+    `#/job/J/preview/acepted/5/${digest}`, `#/job/J/preview/other/5/${digest}`, '#/job/J/preview/anything', `#/job/J/preview/accepted%2F5/${digest}`,
   ]) assert.deepEqual(routeFromHash(bad), { name: 'preview', jobId: 'J', unavailableAccepted: true }, bad);
-  assert.deepEqual(routeFromHash(`#/job/J/preview/other/5/${digest}`), { name: 'preview', jobId: 'J' }, 'not a historical link at all');
+  assert.deepEqual(routeFromHash('#/job/J/preview/'), { name: 'preview', jobId: 'J' }, 'a trailing slash is still the plain Preview');
 });
 
 test('two acceptances of one revision list, label and select distinctly; the newest stays the default', async (t) => {

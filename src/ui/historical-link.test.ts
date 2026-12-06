@@ -24,8 +24,18 @@ after(async () => { await vite?.close(); });
 
 test('an incomplete earlier-acceptance link says so and offers the plain Preview, with no paper and no usable download', async () => {
   const { HistoricalLinkUnavailable } = await vite.ssrLoadModule('/src/ui/HistoricalPapers.tsx') as typeof import('./HistoricalPapers.tsx');
-  const route = routeFromHash('#/job/SYN%20JOB/preview/accepted/5');
-  assert.equal(route.name === 'preview' && route.unavailableAccepted, true);
+  const digest = 'b'.repeat(64);
+  // Every address that is not the plain Preview and not an exact selector routes to the unavailable screen, with no selection
+  // to read and no plain-Preview route to fall back to. JobApp shows this screen for exactly that route.
+  for (const hash of [
+    '#/job/SYN%20JOB/preview/accepted/5', `#/job/SYN%20JOB/preview/%61ccepted/5/${digest}`, `#/job/SYN%20JOB/preview/acepted/5/${digest}`,
+    `#/job/SYN%20JOB/preview/accepted/5/${digest}/x`, '#/job/SYN%20JOB/preview/whatever',
+  ]) {
+    const route = routeFromHash(hash);
+    assert.deepEqual(route, { name: 'preview', jobId: 'SYN JOB', unavailableAccepted: true }, hash);
+    assert.equal('accepted' in route, false, `${hash} selects nothing`);
+  }
+  assert.deepEqual(routeFromHash('#/job/SYN%20JOB/preview'), { name: 'preview', jobId: 'SYN JOB' });
   const html = renderToStaticMarkup(createElement(HistoricalLinkUnavailable, { jobId: 'SYN JOB' }));
   assert.ok(html.includes(historicalMessage.invalidLink()));
   assert.ok(html.includes('data-historical-error'));

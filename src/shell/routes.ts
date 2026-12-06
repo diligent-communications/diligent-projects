@@ -60,10 +60,12 @@ export function routeFromHash(hash: string): Route {
   if (!jobId) return { name: 'home' };
   const part = parts[2];
   if (part === 'preview') {
+    // Only the plain Preview address opens the current preview. Any further segment is an attempt at an earlier acceptance:
+    // an exact one opens that acceptance, and anything else (a partial or malformed selector, a mistyped or encoded marker)
+    // is unavailable and is never answered with the current paper.
+    if (parts.length === 3) return { name: 'preview', jobId };
     const accepted = acceptedSelectionFromParts(parts);
-    if (accepted) return { name: 'preview', jobId, accepted };
-    // An address that names an earlier acceptance but is incomplete or malformed is never answered with the current paper.
-    return parts[3] === 'accepted' ? { name: 'preview', jobId, unavailableAccepted: true } : { name: 'preview', jobId };
+    return accepted ? { name: 'preview', jobId, accepted } : { name: 'preview', jobId, unavailableAccepted: true };
   }
   if (part === 'estimate' || part === 'schedule') return { name: part, jobId };
   if (part === 'draws') return { name: 'draws', jobId, drawId: decodePart(parts[3]) };
