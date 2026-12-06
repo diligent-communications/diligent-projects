@@ -8,6 +8,7 @@ import { AppearanceSection } from '../theme/AppearanceSection.tsx';
 import { appearanceHref, ThemeEditor } from '../theme/ThemeEditor.tsx';
 import { useDocumentTitle } from '../ui/document-title.ts';
 import { settingsModel } from './sections.ts';
+import { AgentAccessSettings } from './AgentAccessSettings.tsx';
 import { BackupSettings } from './BackupSettings.tsx';
 
 export function SettingsPage({ route, backHref, jobCount, estimateSettings, themeNavigationGuard }: {
@@ -20,7 +21,6 @@ export function SettingsPage({ route, backHref, jobCount, estimateSettings, them
   const estimates = Boolean(estimateSettings);
   const model = settingsModel(route.section, { estimates });
   const section = model.current;
-  const backup = section.id === 'backup';
   const [group] = section.groups;
   const send = useMemo(createBillingWriter, []);
   useDocumentTitle(`Settings · ${section.label}`, 1);
@@ -50,7 +50,7 @@ export function SettingsPage({ route, backHref, jobCount, estimateSettings, them
           <h2 id="settings-section-name">{section.label}</h2>
           <p>{section.description}</p>
         </header>
-        {backup ? <BackupSettings /> :
+        {section.id === 'backup' ? <BackupSettings /> : section.id === 'agents' ? <AgentAccessSettings /> :
           <BillingSettings send={send} section={section.id === 'estimates' || section.id === 'appearance' ? null : section} />}
         {section.id === 'estimates' ? <SettingsGroup group={group}>{estimateSettings}</SettingsGroup> : null}
         {section.id === 'appearance' ? <AppearanceSection groups={section.groups} /> : null}

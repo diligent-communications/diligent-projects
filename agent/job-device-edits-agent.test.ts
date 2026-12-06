@@ -18,6 +18,7 @@ import { recordAfterTabBroadcast } from '../src/jobs/reconcile.ts';
 import { withLocalSnapshot, type JobSnapshot, type LocalRecord } from '../src/jobs/revision.ts';
 import { flushJob, loadApiJob, persistRecord, resetSyncForTests, sha256Bytes, useJobStorage } from '../src/jobs/sync.ts';
 import { createDeviceBridgeClient, type DeviceAdapter } from '../src/offline/device-edits-bridge.ts';
+import { pairTestProfile } from '../src/offline/device-pairing-fixture.ts';
 import { createJobDeviceActions, storedJobAdapter, typedText, type JobWorkspace, type TypedRevertTarget } from '../src/offline/job-device-edits.ts';
 import { noPendingEstimateEdits, pendingQuantityMessage, type PendingEstimateEdits } from '../src/estimate/quantity-input.ts';
 
@@ -144,6 +145,8 @@ async function fixture(t: TestContext) {
     pendingLocks.set(subject, work.catch(() => {}));
     return work;
   };
+  // The desktop profile is paired the way the projects CLI and a pairing link pair it.
+  await pairTestProfile(api, backing);
   const bridge = (adapters: Map<string, DeviceAdapter>, origin = api) => createDeviceBridgeClient({
     origin, storage: backing, adapters, lock,
     fetcher: (url, init) => realFetch(`${api}${url}`, { ...init, headers: { ...init?.headers, origin, 'sec-fetch-site': 'same-origin' } }),

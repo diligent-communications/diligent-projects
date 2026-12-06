@@ -14,8 +14,9 @@ import { createDraft, setLineAmount } from '../src/draws/engine.ts';
 import { syntheticDrawBook } from '../src/draws/fixtures.ts';
 import { issueDraw } from '../src/draws/packet.ts';
 import { createDeviceBridgeClient, type DeviceAdapter } from '../src/offline/device-edits-bridge.ts';
+import { pairTestProfile } from '../src/offline/device-pairing-fixture.ts';
 import { billingStoreFor } from './billing-store.ts';
-import { deviceMailboxFor } from './device-edits-mailbox.ts';
+import { deviceMailboxFor, type DevicePageAuth } from './device-edits-mailbox.ts';
 import { drawsStoreFor, type DrawsRecord } from './draws-store.ts';
 import { createJobStore } from './job-store.ts';
 import { runOperation, storeDocument, type OperationAnswer } from './operations.ts';
@@ -2262,15 +2263,22 @@ test('native Windows: a Schedule stage held through every rename answers 423, su
 // Device-edits mailbox stages: the same custody as the store saves, for device-edits.json. Synthetic mailbox only.
 
 const mailboxStageName = /^device-edits\.json\.[0-9a-f-]{36}\.tmp$/;
-const mailboxOwner = { profileId: 'synthetic-profile', sessionId: 'synthetic-page' };
+/** The paired synthetic page: enrolled through the mailbox, or through a listener's own handoff and enroll routes. */
+let mailboxOwner: Record<string, string> = {};
 const mailboxScan = { status: 'ready' as const, subjects: [{ subject: 'schedule/synthetic-job', version: 'v1', value: {}, actions: [{ action: 'check_now', label: 'Check now' }] }] };
-const mailboxSubject = 'synthetic-profile/schedule/synthetic-job';
+let mailboxSubject = '';
+function pairedMailbox(paired: { profileId: string; grant: string; installationId: string }, origin: string) {
+  mailboxOwner = { profileId: paired.profileId, sessionId: 'synthetic-page', grant: paired.grant, installationId: paired.installationId, origin };
+  mailboxSubject = `${paired.profileId}/schedule/synthetic-job`;
+}
 const mailboxRecords = (directory: string) => readdirSync(directory).filter((name) => name.startsWith('.staging-device-edits+'));
 
 /** An app-owned mailbox stage left by a refused choice whose stage Windows would not release, plus earlier stages. */
 function mailboxLeftovers(f: ReturnType<typeof fixture>) {
   const mailbox = deviceMailboxFor(f.jobs);
-  mailbox.exchange(mailboxOwner, mailboxScan);
+  const origin = 'http://127.0.0.1:5199';
+  pairedMailbox(mailbox.enroll(origin, mailbox.handoff().handoff), origin);
+  mailbox.exchange(mailboxOwner as unknown as DevicePageAuth, mailboxScan);
   const mailboxPath = join(f.jobs.directory, 'device-edits.json');
   const offer = (mailbox.read(mailboxSubject) as { actions: { action: string; token: string }[] }).actions[0]!;
   const rename = fs.renameSync;
@@ -2354,6 +2362,16 @@ function devicePage(port: number, route: string, body: Record<string, unknown>) 
   });
 }
 
+/** Pair the synthetic page with a running listener the way the projects CLI and a pairing link do. */
+async function pairListener(port: number) {
+  const origin = `http://127.0.0.1:${port}`;
+  const minted = await fetch(`${origin}/api/device-pairing/handoff`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+  const { handoff } = await minted.json() as { handoff: string };
+  const enrolled = await devicePage(port, 'enroll', { handoff });
+  assert.equal(enrolled.status, 200);
+  pairedMailbox(JSON.parse(enrolled.text) as { profileId: string; grant: string; installationId: string }, origin);
+}
+
 test('native Windows: a held mailbox stage answers 423 for a choice, survives a restart, the exact retry is accepted once, and it is reclaimed after release', {
   timeout: 60000, skip: process.platform !== 'win32' && 'needs native Windows file sharing',
 }, async (t) => {
@@ -2362,6 +2380,7 @@ test('native Windows: a held mailbox stage answers 423 for a choice, survives a 
   const first = f.start(0, '', { PROJECTS_TEST_MAILBOX_NATIVE_HOLD: '1' });
   const firstPort = await first.next('bound');
   assert.match(await first.ready, /local api pid/);
+  await pairListener(firstPort);
   assert.equal((await devicePage(firstPort, 'exchange', { scan: mailboxScan })).status, 200);
   const read = await call(t, firstPort, 'device_edits.read', { subject: mailboxSubject }).answer;
   assert.ok(read.ok, JSON.stringify(read));
@@ -2393,8 +2412,10 @@ test('native Windows: a held mailbox stage answers 423 for a choice, survives a 
     first.stop();
     await first.exited;
 
-    const second = f.start(0, '', { PROJECTS_TEST_IDLE_MS: '100' });
+    // The same origin again: the profile's pairing is kept with the mailbox, so the page needs no new pairing.
+    const second = f.start(firstPort, '', { PROJECTS_TEST_IDLE_MS: '100' });
     const port = await second.next('bound');
+    assert.equal(port, firstPort);
     assert.match(await second.ready, /local api pid/);
     assert.match(second.stderr(), /device mailbox stages kept for a later attempt: 1/);
     // The page's lease lives in the listener; the same page exchanges again with the same draft.
@@ -2434,6 +2455,7 @@ test('native Windows: a held finish after a committed device-applied save answer
   const api = f.start(0, '', { PROJECTS_TEST_MAILBOX_NATIVE_HOLD: '1', PROJECTS_TEST_IDLE_MS: '100' });
   const port = await api.next('bound');
   assert.match(await api.ready, /local api pid/);
+  await pairListener(port);
   assert.equal((await devicePage(port, 'exchange', { scan: mailboxScan })).status, 200);
   const read = await call(t, port, 'device_edits.read', { subject: mailboxSubject }).answer;
   assert.ok(read.ok, JSON.stringify(read));
@@ -2524,9 +2546,11 @@ test('native Windows: the page delivers its computed finish again after a real h
   const finishes: { body: string; status: number }[] = [];
   let release: (() => Promise<void>) | undefined;
   let stage = '';
+  const storage = { getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => { values.set(key, value); }, removeItem: (key: string) => { values.delete(key); } };
+  await pairTestProfile(origin, storage);
   const client = createDeviceBridgeClient({
     origin, adapters: new Map([[adapter.subject, adapter]]), lock: async (_subject, run) => run(),
-    storage: { getItem: (key) => values.get(key) ?? null, setItem: (key, value) => { values.set(key, value); }, removeItem: (key) => { values.delete(key); } },
+    storage,
     fetcher: async (url, init) => {
       const send = () => fetch(`${origin}${url}`, { ...init, headers: { ...init?.headers as Record<string, string>, origin, 'sec-fetch-site': 'same-origin' } });
       if (String(url).endsWith('/claim')) claims.push(1);

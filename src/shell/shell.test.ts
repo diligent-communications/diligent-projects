@@ -91,10 +91,10 @@ test('Settings places replace the app places and carry the selected section and 
   for (const [address, selected] of [
     ['#/settings', 'business'], ['#/settings/documents', 'documents'], ['#/settings/appearance', 'appearance'],
     [themeEditorHref('theme_a0123456789b'), 'appearance'],
-    ['#/settings/backup', 'backup'], ['#/settings/unknown', 'business'], ['#/billing/settings', 'business'],
+    ['#/settings/backup', 'backup'], ['#/settings/agents', 'agents'], ['#/settings/unknown', 'business'], ['#/billing/settings', 'business'],
   ] as const) {
     const nav = navModel(routeFromHash(address), '', stage, 1, { backHref, estimates: true });
-    assert.deepEqual(keys(nav.sections[0]!.entries), ['business', 'invoices', 'documents', 'estimates', 'appearance', 'backup']);
+    assert.deepEqual(keys(nav.sections[0]!.entries), ['business', 'invoices', 'documents', 'estimates', 'appearance', 'backup', 'agents']);
     assert.deepEqual(current(nav.sections[0]!.entries), [selected]);
     assert.deepEqual(current(nav.foot), ['settings']);
     assert.deepEqual(nav.back, { key: 'back-to-app', label: 'Back to app', icon: 'back', href: backHref, current: false });

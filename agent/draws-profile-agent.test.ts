@@ -17,6 +17,7 @@ import { createDrawsSyncController, drawsDraftTransport, syncDrawsOnce, type Dra
 import type { DrawBook } from '../src/draws/model.ts';
 import { enqueue, localFromServer, markSending, type LocalDraws, type OfflineDrawCommand } from '../src/draws/offline-draft.ts';
 import { createDeviceBridgeClient, type DeviceAdapter, type DeviceInventory } from '../src/offline/device-edits-bridge.ts';
+import { pairTestProfile } from '../src/offline/device-pairing-fixture.ts';
 import { createDrawsDeviceActions } from '../src/offline/draws-device-edits.ts';
 import { createDrawsProfile, storedDrawsJobs } from '../src/offline/draws-profile.ts';
 import type { KeyValueStorage } from '../src/offline/device-storage.ts';
@@ -188,6 +189,8 @@ async function fixture(t: TestContext) {
     return record;
   };
 
+  // The desktop profile is paired the way the projects CLI and a pairing link pair it.
+  await pairTestProfile(api, profile.backing);
   /** A tab of the paired profile: its mounted screens, and the shell inventory when it is the elected shell tab. */
   const tab = (shell?: { transport?: DrawsTransport }) => {
     const adapters = new Map<string, DeviceAdapter>();

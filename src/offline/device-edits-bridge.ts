@@ -6,6 +6,7 @@ import {
   type DeviceScan,
   type DeviceSnapshot,
 } from './device-edits.ts';
+import { forgetDevicePairing, readDevicePairing, watchDevicePairing } from './device-pairing.ts';
 import type { KeyValueStorage } from './device-storage.ts';
 
 export type DeviceAdapter = {
@@ -21,7 +22,6 @@ type Lock = <T>(subject: string, action: () => Promise<T>) => Promise<T>;
  */
 export type DeviceInventory = () => Promise<DeviceAdapter[] | null>;
 
-const profileKey = 'diligent.device-edits.profile.v1';
 const subjectLocks = 'diligent.device-edits/';
 /** Held in shared mode by every mounted screen of a subject, in any tab of this browser profile. */
 const screenLocks = 'diligent.device-edits.screen/';
@@ -108,6 +108,11 @@ export const withDeviceSubjectLock: Lock = async (subject, run) => {
   return run();
 };
 
+/**
+ * The bridge for one tab of a paired profile, or null when this profile is not paired here or the page is not on the
+ * local API's origin. Each tab has its own fresh session, and every callback carries the profile's grant: when the
+ * local API answers that the pairing ended, the client stops and, for a revoked pairing, forgets the grant.
+ */
 export function createDeviceBridgeClient(options: {
   origin: string;
   storage: KeyValueStorage;
@@ -120,14 +125,10 @@ export function createDeviceBridgeClient(options: {
   wait?: (ms: number) => Promise<void>;
 }) {
   if (!isDevicePageOrigin(options.origin)) return null;
-  let profileId: string;
-  try {
-    profileId = options.storage.getItem(profileKey) || crypto.randomUUID();
-    options.storage.setItem(profileKey, profileId);
-  } catch {
-    return null;
-  }
-  const session = { profileId, sessionId: crypto.randomUUID() };
+  const pairing = readDevicePairing(options.storage);
+  if (!pairing) return null;
+  const { profileId } = pairing;
+  const session = { profileId, sessionId: crypto.randomUUID(), grant: pairing.grant, installationId: pairing.installationId };
   const fetcher = options.fetcher ?? fetch;
   let open = true;
   let scanning = false;
@@ -149,9 +150,21 @@ export function createDeviceBridgeClient(options: {
     });
   }
 
+  /** The local API no longer accepts this pairing: stop, and forget a grant it revoked. */
+  async function ended(response: Response) {
+    if (response.status !== 403) return;
+    const code = (await response.clone().json().catch(() => null) as { code?: unknown } | null)?.code;
+    if (code !== 'device_not_paired' && code !== 'device_pairing_revoked') return;
+    open = false;
+    if (code === 'device_pairing_revoked' && readDevicePairing(options.storage)?.grant === pairing!.grant) forgetDevicePairing(options.storage);
+  }
+
   async function post<T>(route: string, body: object, keepalive = false): Promise<T> {
     const response = await send(route, JSON.stringify({ ...session, ...body }), keepalive);
-    if (!response.ok) throw new Error(`Device page ${route} returned ${response.status}`);
+    if (!response.ok) {
+      await ended(response);
+      throw new Error(`Device page ${route} returned ${response.status}`);
+    }
     return await response.json() as T;
   }
 
@@ -168,6 +181,7 @@ export function createDeviceBridgeClient(options: {
       try {
         const response = await send('finish', body);
         if (response.ok) return;
+        await ended(response);
         if (response.status === 423) {
           // Reading the body is still transport: an interruption or timeout here is retried like a failed request.
           // Only a body that arrived and is not the mailbox refusal is final.
@@ -253,6 +267,8 @@ export function createDeviceBridgeClient(options: {
       }
     },
     settled: () => handling,
+    /** False once closed, or once the local API ended this profile's pairing. */
+    get open() { return open; },
     async close() {
       open = false;
       await post('close', {}, true).catch(() => {});
@@ -260,27 +276,47 @@ export function createDeviceBridgeClient(options: {
   };
 }
 
-/** Start one bridge per page. The app's existing offline features work without this bridge. */
+/**
+ * Start one bridge per page while this profile is paired. An unpaired profile starts none, so nothing of it is
+ * published; pairing or unpairing in any tab starts or stops it here. The app's offline features work without it.
+ */
 export function startDeviceEdits() {
   if (!isDevicePageOrigin(location.origin) || !navigator.locks) return;
   let client: ReturnType<typeof createDeviceBridgeClient> = null;
   let timer: ReturnType<typeof setInterval> | undefined;
   let pageOpen = true;
-  const start = async () => {
-    await navigator.locks.request(subjectLocks + 'profile', () => {
-      if (!pageOpen) return;
-      client = createDeviceBridgeClient({ origin: location.origin, storage: localStorage, adapters, inventory: allInventories, lock: withDeviceSubjectLock });
-    });
-    if (!pageOpen || !client) return;
-    void client.tick();
-    timer = setInterval(() => void client?.tick(), pollMs);
-  };
-  void start().catch(() => {});
-  window.addEventListener('pagehide', () => {
-    pageOpen = false;
+  const stop = () => {
     clearInterval(timer);
+    timer = undefined;
     void client?.close();
     client = null;
+  };
+  const start = async () => {
+    await navigator.locks.request(subjectLocks + 'profile', () => {
+      if (!pageOpen || client) return;
+      client = createDeviceBridgeClient({ origin: location.origin, storage: localStorage, adapters, inventory: allInventories, lock: withDeviceSubjectLock });
+    });
+    if (!pageOpen || !client || timer !== undefined) return;
+    const running = client;
+    void running.tick();
+    timer = setInterval(() => {
+      if (!running.open) {
+        // The pairing ended: this tab publishes nothing more until the profile is paired again.
+        if (client === running) stop();
+        return;
+      }
+      void running.tick();
+    }, pollMs);
+  };
+  void start().catch(() => {});
+  watchDevicePairing(() => {
+    // A new pairing starts a fresh session with its own grant; an ended one stops here at once.
+    stop();
+    if (pageOpen) void start().catch(() => {});
+  });
+  window.addEventListener('pagehide', () => {
+    pageOpen = false;
+    stop();
   });
   window.addEventListener('pageshow', (event) => {
     if (!event.persisted) return;

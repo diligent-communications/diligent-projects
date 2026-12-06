@@ -19,6 +19,7 @@ import { drawHelperRow } from '../src/draws/engine.ts';
 import { type DrawBook, parsePercent } from '../src/draws/model.ts';
 import { enqueue, localFromServer, recoverStaleSending, shownBook, type LocalDraws, type OfflineDrawCommand } from '../src/draws/offline-draft.ts';
 import { createDeviceBridgeClient, type DeviceAdapter } from '../src/offline/device-edits-bridge.ts';
+import { pairTestProfile } from '../src/offline/device-pairing-fixture.ts';
 import { createDrawsDeviceActions } from '../src/offline/draws-device-edits.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -142,6 +143,8 @@ async function fixture(t: TestContext) {
     pendingLocks.set(subject, work.catch(() => {}));
     return work;
   };
+  // The desktop profile is paired the way the projects CLI and a pairing link pair it.
+  await pairTestProfile(api, backing);
   const bridge = (origin = api) => createDeviceBridgeClient({
     origin, storage: backing, adapters, lock,
     fetcher: (url, init) => fetch(`${api}${url}`, { ...init, headers: { ...init?.headers, origin, 'sec-fetch-site': 'same-origin' } }),

@@ -5,21 +5,30 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { OperationFailure } from './catalog.ts';
-import { deviceMailboxFor, handleDevicePage } from './device-edits-mailbox.ts';
+import { deviceMailboxFor, handleDevicePage, type DevicePageAuth } from './device-edits-mailbox.ts';
 import { createJobStore } from './job-store.ts';
 import { httpStatus, runOperation, type OperationAnswer } from './operations.ts';
 
-const owner = { profileId: 'synthetic-profile', sessionId: 'synthetic-page' };
+const origin = 'http://127.0.0.1:5199';
+/** The paired page: set by `pair` for each fixture's own mailbox, as the projects CLI and a pairing link would. */
+let owner: DevicePageAuth;
 const actor = { kind: 'agent', label: 'Synthetic agent' } as const;
 const localSubject = 'schedule/synthetic-job';
-const subject = `${owner.profileId}/${localSubject}`;
+let subject = '';
 const snapshot = { subject: localSubject, version: 'v1', value: {}, actions: [{ action: 'check_now', label: 'Check now' }] };
+
+function pair(mailbox: ReturnType<typeof deviceMailboxFor>) {
+  const paired = mailbox.enroll(origin, mailbox.handoff().handoff);
+  owner = { profileId: paired.profileId, sessionId: 'synthetic-page', grant: paired.grant, installationId: paired.installationId, origin };
+  subject = `${owner.profileId}/${localSubject}`;
+  return mailbox;
+}
 
 function fixture(t: TestContext) {
   t.mock.timers.enable({ apis: ['Date'] });
   const directory = fs.mkdtempSync(join(tmpdir(), 'projects-mailbox-rename-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
-  const mailbox = deviceMailboxFor(createJobStore(directory));
+  const mailbox = pair(deviceMailboxFor(createJobStore(directory)));
   mailbox.exchange(owner, { status: 'ready', subjects: [snapshot] });
   const offer = mailbox.read(subject).actions[0];
   assert.ok(offer);
@@ -125,7 +134,7 @@ function catalogFixture(t: TestContext) {
   const directory = fs.mkdtempSync(join(tmpdir(), 'projects-mailbox-held-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const store = createJobStore(directory);
-  const mailbox = deviceMailboxFor(store);
+  const mailbox = pair(deviceMailboxFor(store));
   mailbox.exchange(owner, { status: 'ready', subjects: [snapshot] });
   const offer = mailbox.read(subject).actions[0];
   assert.ok(offer);
@@ -267,9 +276,9 @@ function finishWith(t: TestContext, outcome: unknown) {
   const directory = fs.mkdtempSync(join(tmpdir(), 'projects-mailbox-saves-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const store = createJobStore(directory);
-  const page = (route: string, body: Record<string, unknown> = {}) => handleDevicePage(store, route, { ...owner, ...body });
+  const mailbox = pair(deviceMailboxFor(store));
+  const page = (route: string, body: Record<string, unknown> = {}) => handleDevicePage(store, route, { ...owner, ...body }, owner.origin);
   page('exchange', { scan: { status: 'ready', subjects: [snapshot] } });
-  const mailbox = deviceMailboxFor(store);
   const offer = mailbox.read(subject).actions[0]!;
   const requestId = 'synthetic-request';
   mailbox.accept({ subject, action: offer.action, token: offer.token, version: snapshot.version, requestId }, actor);

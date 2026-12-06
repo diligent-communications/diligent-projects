@@ -18,10 +18,11 @@ import { runOperation } from './operations.ts';
 // Accepting a choice keeps device_choice_busy. All data here is synthetic.
 
 const actor = { kind: 'agent', label: 'Synthetic agent' } as const;
-const owner = { profileId: 'synthetic-profile', sessionId: 'synthetic-page' };
+/** The paired page's session and grant: enrolled for each setup through the real handoff and enroll routes. */
+let owner: Record<string, unknown> = {};
 const jobId = 'job-synthetic-1';
 const localSubject = `schedule/${jobId}`;
-const subject = `${owner.profileId}/${localSubject}`;
+let subject = '';
 const scan = (version = 'v1') => ({ status: 'ready', subjects: [{ subject: localSubject, version, value: {}, actions: [{ action: 'keep_device_copy', label: 'Keep my copy' }] }] });
 const stagePattern = /^device-edits\.json\.[0-9a-f-]{36}\.tmp$/;
 
@@ -57,6 +58,10 @@ async function setup(t: TestContext) {
   });
   const page = (route: string, body: Record<string, unknown> = {}, who = owner) => send(`/api/device-page/${route}`, { ...who, ...body },
     { origin: `http://127.0.0.1:${port}`, 'sec-fetch-site': 'same-origin' });
+  const minted = await send('/api/device-pairing/handoff', {});
+  const paired = (await page('enroll', { handoff: minted.body.handoff }, {})).body;
+  owner = { profileId: paired.profileId, sessionId: 'synthetic-page', grant: paired.grant, installationId: paired.installationId };
+  subject = `${owner.profileId as string}/${localSubject}`;
   const operation = async (name: string, input: Record<string, unknown>) => (await send(`/api/operations/${name}`, { input, actor })).body as { ok: boolean; result?: Record<string, unknown>; error?: { code: string } };
   const mailboxPath = join(directory, 'device-edits.json');
   const files = {

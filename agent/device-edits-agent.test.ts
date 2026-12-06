@@ -14,6 +14,7 @@ import { createJobStore } from '../server/job-store.ts';
 import { handleApi } from '../server/local-api.ts';
 import { findOperation, type OperationAnswer } from '../server/operations.ts';
 import { createDeviceBridgeClient, type DeviceAdapter } from '../src/offline/device-edits-bridge.ts';
+import { pairTestProfile } from '../src/offline/device-pairing-fixture.ts';
 import { createScheduleDeviceActions } from '../src/offline/schedule-device-edits.ts';
 import { httpScheduleTransport } from '../src/schedule/http-transport.ts';
 import type { ScheduleDocument } from '../src/schedule/model.ts';
@@ -109,6 +110,8 @@ async function fixture(
   const adapters = new Map<string, DeviceAdapter>();
   const appTransport = httpScheduleTransport((url, init) => fetch(`${api}${url}`, init));
   const lock = async <T>(_subject: string, run: () => Promise<T>) => run();
+  // The desktop profile is paired the way the projects CLI and a pairing link pair it.
+  await pairTestProfile(api, backing);
   const bridge = (origin = api) => createDeviceBridgeClient({
     origin, storage: backing, adapters, lock,
     fetcher: async (url, init) => {

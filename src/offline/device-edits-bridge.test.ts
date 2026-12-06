@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import { createDeviceBridgeClient, type DeviceAdapter } from './device-edits-bridge.ts';
+import { seedTestPairing } from './device-pairing-fixture.ts';
 import type { DeviceCommand, DeviceOutcome } from './device-edits.ts';
 
 // The page delivers an already computed device outcome (`finish`) again, unchanged, only after a held mailbox
@@ -59,6 +60,7 @@ function page(t: TestContext, finishReplies: Reply[], options: { claim?: Reply; 
   };
   let finishIndex = 0;
   const storage = memory();
+  seedTestPairing(storage);
   const fetcher = (async (url: string | URL | Request, init?: RequestInit) => {
     const route = String(url).split('/').pop()!;
     const body = String(init?.body);
