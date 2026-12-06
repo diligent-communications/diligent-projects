@@ -5,6 +5,7 @@ import test from 'node:test';
 import { createDrawsDraftStorage } from './draft-storage.ts';
 import { syntheticDrawBook } from './fixtures.ts';
 import { readDrawsStanding } from './http-transport.ts';
+import { localFromServer } from './offline-draft.ts';
 import { changeLogDay } from './owner-items.ts';
 
 const ownerItems = new URL('./owner-items.ts', import.meta.url).href;
@@ -98,4 +99,22 @@ test('the Draws workspace hands the device copy’s host days to the change log'
   assert.match(workspace, /ownerItemDays=\{record\.base\.ownerItemDays\}/);
   const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8');
   assert.match(screen, /<OwnerItemChangeLog[^>]*hostDays=\{ownerItemDays \?\? \{\}\}/);
+});
+
+test('a device copy keeps only well-formed host days, as a network read does', () => {
+  const backing = new Map<string, string>();
+  const device = { getItem: (key: string) => backing.get(key) ?? null, setItem: (key: string, value: string) => void backing.set(key, value),
+    removeItem: (key: string) => void backing.delete(key) };
+  const book = syntheticDrawBook();
+  const days = { kept: '2026-12-04', number: 20261204, markup: '<b>4 Dec</b>', partial: '2026-12' } as unknown as Record<string, string>;
+  createDrawsDraftStorage(device).save(localFromServer(book.jobId, { book, revision: 3, invoices: {}, ownerItemDays: days }));
+  const loaded = createDrawsDraftStorage(device).load(book.jobId);
+  assert.equal(loaded.status, 'loaded');
+  if (loaded.status !== 'loaded') return;
+  assert.deepEqual(loaded.record.base.ownerItemDays, { kept: '2026-12-04' });
+  assert.equal(JSON.stringify(loaded.record.base.book), JSON.stringify(book));
+  // A copy saved before host days existed still has none.
+  createDrawsDraftStorage(device).save(localFromServer(book.jobId, { book, revision: 3, invoices: {} }));
+  const older = createDrawsDraftStorage(device).load(book.jobId);
+  assert.equal(older.status === 'loaded' && 'ownerItemDays' in older.record.base, false);
 });
