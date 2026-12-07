@@ -13,13 +13,21 @@ export const jobColumns: SheetColumn[] = [
   { key: 'stage', title: 'Stage', type: 'text', width: 128 },
 ];
 
-// "Accepted", the longest stage, plus the cell's horizontal padding.
+// "Accepted" and "Warranty", the longest stages, plus the cell's horizontal padding.
 export const jobNarrow = { main: 'job', side: 'stage', sideWidth: 76 };
 
-const stageWords = { prospect: 'Prospect', accepted: 'Accepted', signed: 'Signed' } as const;
+const stageWords = { prospect: 'Prospect', accepted: 'Accepted', signed: 'Signed', warranty: 'Warranty' } as const;
 
 export function stageText(stage: JobListEntry['stage']): string | null {
   return stage === null ? null : stageWords[stage];
+}
+
+export type StageChoice = 'All' | (typeof stageWords)[keyof typeof stageWords];
+export const stageChoices: readonly StageChoice[] = ['All', ...Object.values(stageWords)];
+
+/** The jobs the Stage choice shows, by the stage each row reads. */
+export function jobsInStage(jobs: readonly JobListEntry[], choice: StageChoice): readonly JobListEntry[] {
+  return choice === 'All' ? jobs : jobs.filter((job) => stageText(job.stage) === choice);
 }
 
 /** One grid row per job. Missing details are a muted dash, never an empty cell that reads as blank on purpose. */

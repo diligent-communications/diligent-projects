@@ -84,7 +84,7 @@ import {
 } from '../src/jobs/limits.ts';
 import { readContract } from '../src/draws/contract.ts';
 import { buildPacket, contractorChargeLabel, detailsReady, packetAmountLabels } from '../src/jobs/packet.ts';
-import { canonicalJson, readEstimateSnapshot, type Actor, type JobDocument, type JobSnapshot, type SubmitResult } from '../src/jobs/revision.ts';
+import { canonicalJson, readEstimateSnapshot, type Actor, type JobDocument, type JobSnapshot, type JobWarranty, type SubmitResult } from '../src/jobs/revision.ts';
 import { findScheduleTemplate } from '../src/schedule/templates.ts';
 import {
   OperationFailure,
@@ -92,6 +92,7 @@ import {
   historyView,
   idPattern,
   invalid,
+  isCalendarDate,
   jobIdField,
   readJobOrThrow,
   requestHash,
@@ -171,6 +172,7 @@ const estimateRefusals: Record<string, number> = {
   attachment_publication_busy: 423,
   job_save_busy: 423,
   imported_scope_conflict: 409,
+  warranty_unchanged: 409,
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -693,6 +695,19 @@ function requireDraft(snapshot: JobSnapshot) {
   const problem = snapshotProblem(snapshot.jobId, snapshot);
   if (problem) badSnapshot(problem);
   return readEstimateDraft(snapshot.draft);
+}
+
+/** The warranty designation an import carries, or undefined when it carries none. An unknown start date stays null. */
+function importedWarranty(value: unknown): JobWarranty | undefined {
+  if (value === undefined) return undefined;
+  const fields = value as Record<string, unknown>;
+  const extra = Object.keys(fields).find((key) => key !== 'startDate');
+  if (extra) invalid(`warranty.${extra}`, 'is not a warranty field');
+  const startDate = fields.startDate ?? null;
+  if (startDate !== null && (typeof startDate !== 'string' || !isCalendarDate(startDate))) {
+    invalid('warranty.startDate', 'must be a real date written YYYY-MM-DD, or null when it is not known');
+  }
+  return { startDate };
 }
 
 function upgradeForSave(snapshot: JobSnapshot, previous: JobSnapshot | null) {
@@ -1306,7 +1321,7 @@ export const estimateOperations: readonly OperationDefinition[] = [
     name: 'estimate.import',
     tool: 'estimate_import',
     title: 'Create a job with its complete working Estimate',
-    description: 'Create a new job and its whole working Estimate together as saved revision 1, with no template rows. The estimate uses the stored units: whole cents, basis points and thousandths; send null for a value that is not known. Every field is checked before anything is saved, and a value that cannot be stored exactly as sent is refused. Needs the customer name and site address. Later edits keep an allowance budget tied to its line and a customer-furnished item at an explicit zero, or are refused with imported_scope_conflict. Sending the same import again returns the same job; a different import for an existing job ID is refused with job_exists.',
+    description: 'Create a new job and its whole working Estimate together as saved revision 1, with no template rows. The estimate uses the stored units: whole cents, basis points and thousandths; send null for a value that is not known. Every field is checked before anything is saved, and a value that cannot be stored exactly as sent is refused. Needs the customer name and site address. Later edits keep an allowance budget tied to its line and a customer-furnished item at an explicit zero, or are refused with imported_scope_conflict. A warranty record also sends warranty, which is saved in the same step and lists the job as Warranty without accepting, signing or billing anything. Sending the same import again returns the same job; a different import for an existing job ID is refused with job_exists.',
     access: 'write',
     revisioned: false,
     idempotent: true,
@@ -1324,6 +1339,10 @@ export const estimateOperations: readonly OperationDefinition[] = [
           type: 'object',
           description: 'The working Estimate: defaultMarkupBps, taxRateBps (or null), categories [{categoryId, code, name}], items [{itemId, categoryId, code, name, grouped?, allowance?, specification?, allowanceBudget? {lineId, quantityThousandths, unit, unitCostCents} naming the allowance line that holds it, customerFurnished?: true}], lines [{lineId, itemId, name, unit, quantityThousandths, unitCostCents, markupBps, markupMicroPercent?, taxable, note?, allowance?: true}] and optional exclusions [{rowId, text, costCents?}]. Lists keep the order sent. See docs/AGENT_OPERATIONS.md.',
         },
+        warranty: {
+          type: 'object',
+          description: 'Only for a warranty record: {startDate?: "YYYY-MM-DD" or null}. Leave startDate out or null when it is not known. Without warranty the job is not designated.',
+        },
       },
       required: ['jobId', 'customerName', 'siteLabel', 'estimate'],
     },
@@ -1334,6 +1353,7 @@ export const estimateOperations: readonly OperationDefinition[] = [
         customerPhone: (input.customerPhone as string | undefined) ?? '',
         siteLabel: input.siteLabel as string,
       };
+      const warranty = importedWarranty(input.warranty);
       let built: JobSnapshot;
       try {
         built = buildImportedSnapshot(jobId, details, input.estimate, findTemplate('rough-bid-starter'));
@@ -1346,13 +1366,14 @@ export const estimateOperations: readonly OperationDefinition[] = [
       const snapshot = checkSnapshotTransition(context.store, jobId, null, built);
       let created: ReturnType<JobStore['createJob']>;
       try {
-        created = context.store.createJob(jobId, snapshot, { actor: context.actor, at: context.now() });
+        created = context.store.createJob(jobId, snapshot, { actor: context.actor, at: context.now() }, warranty);
       } catch (error) {
         throw jobSaveRefusal(error, jobId);
       }
       if (!created.created) {
         const first = context.store.readRevision(jobId, 1);
-        if (!first || canonicalJson(first.snapshot) !== canonicalJson(snapshot)) {
+        if (!first || canonicalJson(first.snapshot) !== canonicalJson(snapshot)
+          || canonicalJson(first.warranty ?? null) !== canonicalJson(warranty ?? null)) {
           throw new OperationFailure('job_exists', `Job ${jobId} already exists at saved revision ${created.revision}. Nothing was changed.`, { serverRevision: created.revision });
         }
       }
@@ -1365,6 +1386,7 @@ export const estimateOperations: readonly OperationDefinition[] = [
         latestRevision: job.revision,
         createdBy: job.createdBy ?? null,
         snapshot: context.store.readRevision(jobId, 1)?.snapshot ?? created.snapshot,
+        ...(warranty ? { warranty } : {}),
       };
     },
   },
@@ -1372,7 +1394,7 @@ export const estimateOperations: readonly OperationDefinition[] = [
     name: 'job.read',
     tool: 'job_read',
     title: 'Read a job',
-    description: 'Read the latest saved revision of a job: customer details, documents, estimate draft, and the revision history with who (person or agent) saved each revision.',
+    description: 'Read the latest saved revision of a job: customer details, documents, estimate draft, and the revision history with who (person or agent) saved each revision. A job designated Warranty also returns warranty with its start date, or null when that is not known.',
     access: 'read',
     revisioned: false,
     idempotent: true,
@@ -1390,6 +1412,7 @@ export const estimateOperations: readonly OperationDefinition[] = [
         createdBy: job.createdBy ?? null,
         createdAt: job.createdAt ?? null,
         history: job.history.map((entry) => historyView(entry)),
+        ...(job.warranty ? { warranty: job.warranty } : {}),
       };
     },
   },
@@ -1414,6 +1437,7 @@ export const estimateOperations: readonly OperationDefinition[] = [
         snapshot: found.snapshot,
         savedBy: found.revision === 1 ? found.createdBy ?? null : found.entry?.actor ?? null,
         history: historyView(found.entry),
+        ...(found.warranty ? { warranty: found.warranty } : {}),
       };
     },
   },
@@ -1450,6 +1474,50 @@ export const estimateOperations: readonly OperationDefinition[] = [
         ...(typeof input.customerEmail === 'string' ? { customerEmail: input.customerEmail } : {}),
         ...(typeof input.notes === 'string' ? { notes: input.notes } : {}),
       }));
+    },
+  },
+  {
+    name: 'job.set_warranty',
+    tool: 'job_set_warranty',
+    title: 'Set or remove the Warranty stage',
+    description: 'Designate a saved job Warranty, correct its warranty start date, or remove the designation. It changes only the listed stage: the estimate, any acceptance or signing, Draws, Billing and papers stay as they are, with the same rules as before. Removing it returns the job to Prospect, Accepted or Signed.',
+    access: 'write',
+    revisioned: true,
+    idempotent: true,
+    destructive: true,
+    subject: 'job',
+    app: 'No screen: the owner or an agent sets it here. Jobs and the Job page then show Warranty.',
+    appRoutes: [],
+    input: {
+      properties: writeFields({
+        warranty: { type: 'boolean', description: 'True to designate the job Warranty, false to remove the designation.' },
+        startDate: { type: 'string', format: 'date', nullable: true, description: 'Known warranty start (YYYY-MM-DD), or null for not known. Left out, a saved date is kept. Only with warranty true.' },
+      }),
+      required: ['jobId', 'baseRevision', 'requestId', 'warranty'],
+    },
+    run(context, input) {
+      const jobId = input.jobId as string;
+      const startDate = input.startDate as string | null | undefined;
+      if (!input.warranty && startDate != null) invalid('startDate', 'is only kept while the job is designated Warranty');
+      let applied: ApplyResult;
+      try {
+        applied = context.store.apply(jobId, {
+          opId: input.requestId as string,
+          baseRevision: input.baseRevision as number,
+          contentHash: requestHash('job.set_warranty', input, context.actor),
+          meta: { actor: context.actor, operation: 'job.set_warranty', at: context.now() },
+        }, (current) => current, (existing) => {
+          const next = input.warranty ? { startDate: startDate === undefined ? existing?.startDate ?? null : startDate } : null;
+          if (canonicalJson(next) === canonicalJson(existing)) {
+            throw new OperationFailure('warranty_unchanged', `Job ${jobId} already has that warranty setting. Nothing was saved.`);
+          }
+          return next;
+        });
+      } catch (error) {
+        throw jobSaveRefusal(error, jobId);
+      }
+      const answer = writeAnswer(context.store, jobId, applied, input);
+      return { ...answer, warranty: applied.status === 'accepted' ? applied.warranty : null };
     },
   },
   {

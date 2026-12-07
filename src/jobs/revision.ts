@@ -73,7 +73,21 @@ export type ServerJob = {
   snapshots?: Record<string, JobSnapshot>;
   createdBy?: Actor;
   createdAt?: string;
+  /**
+   * The warranty designation, keyed by each revision that set (or, with null, removed) it. It is a fact about the job
+   * kept beside the snapshot, so an app sync of a whole snapshot cannot drop it. Absent on a job never designated.
+   */
+  warrantyChanges?: Record<string, JobWarranty | null>;
 };
+
+/** A job designated Warranty. A start date that is not known stays null. */
+export type JobWarranty = { startDate: string | null };
+
+/** The designation as of one saved revision, or null. */
+export function warrantyAt(job: ServerJob, revision = job.revision): JobWarranty | null {
+  const changed = Object.keys(job.warrantyChanges ?? {}).map(Number).filter((at) => at <= revision);
+  return changed.length ? job.warrantyChanges![Math.max(...changed)] ?? null : null;
+}
 
 export type WriteMeta = { actor: Actor; operation: string; at: string };
 
@@ -664,7 +678,7 @@ export function canonicalJson(value: unknown): string {
   return JSON.stringify(value);
 }
 
-export function createServerJob(snapshot: JobSnapshot, meta?: { actor: Actor; at: string }): ServerJob {
+export function createServerJob(snapshot: JobSnapshot, meta?: { actor: Actor; at: string }, warranty?: JobWarranty): ServerJob {
   const job: ServerJob = {
     revision: 1,
     snapshot: structuredClone(snapshot),
@@ -676,6 +690,7 @@ export function createServerJob(snapshot: JobSnapshot, meta?: { actor: Actor; at
     job.createdBy = meta.actor;
     job.createdAt = meta.at;
   }
+  if (warranty) job.warrantyChanges = { 1: { ...warranty } };
   return job;
 }
 

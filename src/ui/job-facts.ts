@@ -6,7 +6,8 @@ import type { JobSnapshot } from '../jobs/revision.ts';
 import { needsConfirmation } from '../schedule/engine.ts';
 import type { ScheduleDocument } from '../schedule/model.ts';
 
-export function jobMoney(snapshot: JobSnapshot, standing: DrawsStanding | null, stage: JobListEntry['stage']) {
+/** The stage here is the acceptance and signing standing. A Warranty designation is not one and says nothing about money. */
+export function jobMoney(snapshot: JobSnapshot, standing: DrawsStanding | null, stage: Exclude<JobListEntry['stage'], 'warranty'>) {
   if (standing?.kind === 'accepted') {
     const summary = drawJobSummary(standing.state.book);
     return { kind: 'contract' as const, summary };

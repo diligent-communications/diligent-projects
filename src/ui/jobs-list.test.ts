@@ -31,6 +31,47 @@ after(async () => {
 
 type ListModule = typeof import('./jobs-list.tsx');
 type PacketModule = typeof import('./PacketPreview.tsx');
+type JobPageModule = typeof import('./JobPage.tsx');
+
+test('a Warranty job lists as Warranty, and the Stage choice shows only the jobs in that stage', async () => {
+  const { jobRows, jobsInStage, stageChoices } = await vite.ssrLoadModule('/src/ui/jobs-list.tsx') as ListModule;
+  const job = (jobId: string, stage: 'prospect' | 'accepted' | 'signed' | null) => ({ jobId, customerName: 'Sample Customer', siteLabel: '12 Test Lane', stage });
+  const warranty = { jobId: 'SYN-JOB-W', customerName: 'Sample Customer', siteLabel: null, stage: 'warranty' as const, contractStage: 'signed' as const, warranty: { startDate: null } };
+  const jobs = [job('SYN-JOB-P', 'prospect'), job('SYN-JOB-A', 'accepted'), job('SYN-JOB-S', 'signed'), warranty, job('SYN-JOB-U', null)];
+
+  assert.equal(jobRows([warranty])[0]!.values.stage, 'Warranty');
+  assert.deepEqual(stageChoices, ['All', 'Prospect', 'Accepted', 'Signed', 'Warranty']);
+  assert.deepEqual(stageChoices.map((choice) => jobsInStage(jobs, choice).map(({ jobId }) => jobId)), [
+    ['SYN-JOB-P', 'SYN-JOB-A', 'SYN-JOB-S', 'SYN-JOB-W', 'SYN-JOB-U'],
+    ['SYN-JOB-P'],
+    ['SYN-JOB-A'],
+    // A signed job designated Warranty is listed as Warranty, not as Signed.
+    ['SYN-JOB-S'],
+    ['SYN-JOB-W'],
+  ]);
+});
+
+test('the Job page shows Warranty over the money facts the job already had', async () => {
+  const { JobPage } = await vite.ssrLoadModule('/src/ui/JobPage.tsx') as JobPageModule;
+  const record = {
+    snapshot: { jobId: 'SYN-JOB-W', customerName: 'Sample Customer', customerPhone: '', siteLabel: '12 Test Lane', templateId: 'rough-bid-starter', draft: null, documents: [] },
+    baseRevision: 2, documentSync: {},
+  } as unknown as Parameters<JobPageModule['JobPage']>[0]['record'];
+  const nothing = async () => {};
+  const page = (contractStage: 'prospect' | 'signed') => renderToStaticMarkup(createElement(JobPage, {
+    record, standing: null, stage: 'warranty', contractStage, schedule: null,
+    onStart() {}, onDetail() {}, onOpen: nothing, onRemove: nothing, onAttach: nothing, preview: null, fileError: '',
+  }));
+
+  const unaccepted = page('prospect');
+  assert.match(unaccepted, /<span>Stage<\/span><strong>Warranty<\/strong>/);
+  assert.match(unaccepted, /<span>Estimate<\/span><strong>No estimate yet<\/strong>/);
+  assert.doesNotMatch(unaccepted, /<span>(Contract|Billed|Left)<\/span>/, 'no contract or billing facts for a job never accepted');
+
+  const signed = page('signed');
+  assert.match(signed, /<span>Stage<\/span><strong>Warranty<\/strong>/);
+  assert.match(signed, /<span>Contract<\/span><strong>Unavailable<\/strong>/);
+});
 
 test('Jobs is a grid of job, customer, site and stage; a phone shows the job on two lines and its stage', async () => {
   const { jobRows, jobColumns, jobNarrow } = await vite.ssrLoadModule('/src/ui/jobs-list.tsx') as ListModule;

@@ -1,10 +1,13 @@
-import type { LocalRecord } from './revision.ts';
+import type { JobWarranty, LocalRecord } from './revision.ts';
 
 export type JobListEntry = {
   jobId: string;
   customerName: string | null;
   siteLabel: string | null;
-  stage: 'prospect' | 'accepted' | 'signed' | null;
+  stage: 'prospect' | 'accepted' | 'signed' | 'warranty' | null;
+  /** Only on a Warranty job: its acceptance and signing standing, which the designation does not change. */
+  contractStage?: 'prospect' | 'accepted' | 'signed';
+  warranty?: JobWarranty;
 };
 
 /** The Jobs grid and the agent tools read the same catalog operation. Null leaves the last good list in place. */
