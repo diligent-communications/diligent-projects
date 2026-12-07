@@ -572,14 +572,14 @@ export function lineMarkupMicroPercent(line: DraftLine, defaultMarkupBps: number
 }
 
 /**
- * The line's rate in whole basis points, for paths that keep only whole basis points (the Draw book and its terms).
- * A finer line rate is refused by name rather than rounded.
+ * The rate an accepted line keeps on the Draw book: an exact rate exactly as the estimate holds it, with no whole
+ * basis-point copy, or a whole rate (the line's own or the default) in basis points. It is never rounded. The accepted
+ * amount itself is the estimate's line total, which already used this same rate.
  */
-export function effectiveMarkup(line: DraftLine, defaultMarkupBps: number): number {
-  if (line.markupMicroPercent !== undefined) {
-    throw new EstimateInputError('estimate_markup_draft_only', `Line ${line.lineId} has a markup finer than a hundredth of a percent, which only a working estimate keeps.`);
-  }
-  return line.markupBps ?? defaultMarkupBps;
+export function acceptedLineMarkup(line: DraftLine, defaultMarkupBps: number): { markupBps: number } | { markupBps: null; markupMicroPercent: number } {
+  return line.markupMicroPercent === undefined
+    ? { markupBps: line.markupBps ?? defaultMarkupBps }
+    : { markupBps: null, markupMicroPercent: line.markupMicroPercent };
 }
 
 export function formatQuantity(thousandths: StoredQuantity): string {

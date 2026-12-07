@@ -9,7 +9,7 @@ import {
   calculationText,
   chargeBeforeTaxCents,
   chargeBeforeTaxCentsAtMicroPercent,
-  effectiveMarkup,
+  acceptedLineMarkup,
   estimateRows,
   estimateTotalLabel,
   formatMarkupMicroPercent,
@@ -165,11 +165,11 @@ test('rows, calculation text and grouped amounts read the exact rate; whole-rate
   assert.equal(groupedEstimateAmounts(grouped, wholeOnly).totalCents, 112_350 + Math.round(112_350 * 0.1025));
 });
 
-test('paths that need a whole basis point refuse an exact rate by name instead of rounding it', () => {
+test('an accepted line keeps an exact rate as it is, never rounded and never the default', () => {
   const estimate = draft();
-  assert.throws(() => effectiveMarkup(line(estimate, 'syn-fine'), estimate.defaultMarkupBps), { code: 'estimate_markup_draft_only' });
-  assert.equal(effectiveMarkup(line(estimate, 'syn-whole'), estimate.defaultMarkupBps), 1235);
-  assert.equal(effectiveMarkup(line(estimate, 'syn-default'), estimate.defaultMarkupBps), 1000);
+  assert.deepEqual(acceptedLineMarkup(line(estimate, 'syn-fine'), estimate.defaultMarkupBps), { markupBps: null, markupMicroPercent: fine });
+  assert.deepEqual(acceptedLineMarkup(line(estimate, 'syn-whole'), estimate.defaultMarkupBps), { markupBps: 1235 });
+  assert.deepEqual(acceptedLineMarkup(line(estimate, 'syn-default'), estimate.defaultMarkupBps), { markupBps: 1000 });
 });
 
 test('the percent text shows every decimal place the rate has, and line entry accepts up to six', () => {

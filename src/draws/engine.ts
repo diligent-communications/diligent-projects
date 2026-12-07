@@ -1,3 +1,4 @@
+import { chargeBeforeTaxCentsAtMicroPercent, checkMarkupMicroPercent, EstimateInputError } from '../estimate/model.ts';
 import { contractOpensBilling, type ContractAcceptance } from './contract.ts';
 import { grossFromNetCents, groupedTaxablePart, legacyTaxCredits, priceCostPlusGrossCents, splitDrawBilling, splitGrossCents, type BilledRow } from './line-tax.ts';
 import {
@@ -5,6 +6,7 @@ import {
   checkedAdd,
   checkedSum,
   DrawsError,
+  exactLineMarkup,
   isBps,
   isDrawsId,
   isWholeCents,
@@ -303,6 +305,24 @@ export function targetBeforeTaxCents(costCents: number | null, markupBps: number
   return applyBps(costCents, 10000 + markupBps);
 }
 
+type LineRate = Pick<DrawLine, 'markupBps' | 'markupMicroPercent'>;
+
+/**
+ * A line's target before tax, `cost × (100% + markup)`. An exact accepted rate goes through the estimate's own exact
+ * charge formula, the one that produced the accepted amount; it equals the basis-point rule for every whole rate.
+ */
+export function lineTargetBeforeTaxCents(costCents: number | null, line: LineRate): number | null {
+  const exact = exactLineMarkup(line);
+  if (exact === undefined) return targetBeforeTaxCents(costCents, line.markupBps);
+  if (costCents == null) return null;
+  try {
+    return chargeBeforeTaxCentsAtMicroPercent(costCents, exact);
+  } catch (error) {
+    if (error instanceof EstimateInputError && error.code === 'amount_out_of_range') throw new DrawsError('amount_out_of_range');
+    throw error;
+  }
+}
+
 /** Fixed-price suggestion from percent complete: approved × percent − prior billing, never below $0. */
 export function percentCompleteSuggestionCents(approvedCents: number, percentCompleteBps: number, priorCents: number): number {
   if (!isBps(percentCompleteBps, 10000)) throw new DrawsError('percent_out_of_range');
@@ -357,6 +377,8 @@ export type DrawHelperRow = {
   /** Cost used for the target and suggestion: the override when there is one, otherwise recorded cost. */
   basisCostCents: number | null;
   markupBps: number | null;
+  /** The line's exact accepted rate, when it is finer than a basis point (`markupBps` is then null). */
+  markupMicroPercent?: number;
   /** Target from the calculation basis (override or recorded cost). Drives the suggestion. */
   targetBeforeTaxCents: number | null;
   /** Target from actual recorded cost. Drives the status, so an override never hides a loss. */
@@ -391,7 +413,7 @@ export function drawHelperRow(book: DrawBook, drawId: string, lineId: string, ch
   const toDate = checkedAdd(prior, actual);
   const recorded = recordedCostCents(book, lineId);
   const basis = line.overrideCostCents ?? recorded;
-  const target = targetBeforeTaxCents(basis, line.markupBps);
+  const target = lineTargetBeforeTaxCents(basis, line);
   const taxable = (choices ?? drawLineTaxChoices(book, draw)).get(lineId) ?? null;
   const ceiling = lineCeilingCents(book, line);
   const approved = lineContractCents(line, recorded, ceiling);
@@ -411,7 +433,7 @@ export function drawHelperRow(book: DrawBook, drawId: string, lineId: string, ch
     return inclusive ? splitGrossCents(taxableGross, rate).taxCents : taxOnCharge(cents, rate);
   };
   const suggestedTax = suggested === null ? null : lineTax(suggested);
-  const recordedTarget = targetBeforeTaxCents(recorded, line.markupBps);
+  const recordedTarget = lineTargetBeforeTaxCents(recorded, line);
   const frozenGroupNet = line.group && draw.issue?.snapshot.invoiceLines?.find((entry) => entry.lineId === lineId);
   const actualTax = frozenGroupNet ? actual - frozenGroupNet.amountCents
     : draw.issue && !inclusive && draw.issue.snapshot.totals.taxableCents === undefined && rate !== null
@@ -446,6 +468,7 @@ export function drawHelperRow(book: DrawBook, drawId: string, lineId: string, ch
     overrideCostCents: line.overrideCostCents,
     basisCostCents: basis,
     markupBps: line.markupBps,
+    ...(exactLineMarkup(line) === undefined ? {} : { markupMicroPercent: exactLineMarkup(line) }),
     targetBeforeTaxCents: target,
     recordedTargetBeforeTaxCents: recordedTarget,
     suggestedBillCents: suggested,
@@ -892,15 +915,15 @@ export function transferLineFinish(
  * Refuse a cost Draws could not turn into a target: `cost × (100% + markup)` must stay a safe integer.
  * Checked when the value is written, so a typo can never be saved and then break every read.
  */
-export function assertCostInRange(costCents: number | null, markupBps: number | null) {
+export function assertCostInRange(costCents: number | null, rate: LineRate) {
   if (costCents == null) return;
-  applyBps(costCents, 10000 + (markupBps ?? 0));
+  lineTargetBeforeTaxCents(costCents, exactLineMarkup(rate) === undefined ? { markupBps: rate.markupBps ?? 0 } : rate);
 }
 
 export function setManualCost(book: DrawBook, lineId: string, manualCostCents: number | null): DrawBook {
   if (manualCostCents !== null) requireCents(manualCostCents);
   const line = findLine(book, lineId);
-  assertCostInRange(manualCostCents, line.markupBps);
+  assertCostInRange(manualCostCents, line);
   const next = cloneBook(book);
   const target = findLine(next, lineId);
   if (target.manualCostCents === manualCostCents) return next;
@@ -937,7 +960,7 @@ export function setManualCost(book: DrawBook, lineId: string, manualCostCents: n
 export function setCostOverride(book: DrawBook, lineId: string, overrideCostCents: number | null): DrawBook {
   if (overrideCostCents !== null) requireCents(overrideCostCents);
   const line = findLine(book, lineId);
-  assertCostInRange(overrideCostCents, line.markupBps);
+  assertCostInRange(overrideCostCents, line);
   const next = cloneBook(book);
   findLine(next, lineId).overrideCostCents = overrideCostCents;
   return next;
@@ -947,10 +970,13 @@ export function setMarkup(book: DrawBook, lineId: string, markupBps: number | nu
   if (markupBps !== null && !isBps(markupBps)) throw new DrawsError('markup_not_whole_bps');
   const line = findLine(book, lineId);
   if (line.pricing === 'cost_plus') throw new DrawsError('cost_plus_markup_fixed', { lineId });
-  assertCostInRange(line.overrideCostCents, markupBps);
-  assertCostInRange(line.manualCostCents, markupBps);
+  assertCostInRange(line.overrideCostCents, { markupBps });
+  assertCostInRange(line.manualCostCents, { markupBps });
   const next = cloneBook(book);
-  findLine(next, lineId).markupBps = markupBps;
+  const target = findLine(next, lineId);
+  target.markupBps = markupBps;
+  // A markup entered on Draws replaces an exact accepted rate; it is the line's only rate from then on.
+  delete target.markupMicroPercent;
   return next;
 }
 
@@ -1062,8 +1088,8 @@ export function removeDraft(book: DrawBook, drawId: string): DrawBook {
 export function assertBookComputable(book: DrawBook): void {
   for (const line of book.lines) {
     const recorded = recordedCostCents(book, line.lineId);
-    assertCostInRange(recorded, line.markupBps);
-    assertCostInRange(line.overrideCostCents, line.markupBps);
+    assertCostInRange(recorded, line);
+    assertCostInRange(line.overrideCostCents, line);
     if (line.pricing === 'cost_plus') lineCeilingCents(book, line);
   }
   contingencyLedger(book);
@@ -1106,6 +1132,19 @@ export function parseNewBook(value: unknown): DrawBook {
     const categoryId = typeof line.categoryId === 'string' ? line.categoryId.trim() : line.categoryId;
     if (typeof categoryId !== 'string' || !categoryIds.has(categoryId)) throw new DrawsError('book_unknown_category', { lineId });
     if (line.markupBps != null && !isBps(line.markupBps)) throw new DrawsError('markup_not_whole_bps', { lineId });
+    const exact = line.markupMicroPercent;
+    if (exact !== undefined) {
+      // The estimate's own rule: a whole number of millionths of a percent that is not a whole number of basis points,
+      // as the line's only rate, on Fixed-Price terms.
+      try {
+        checkMarkupMicroPercent(exact);
+      } catch {
+        throw new DrawsError('book_field_invalid', { field: 'markupMicroPercent', lineId });
+      }
+      if (line.markupBps != null || readPricing(line.pricing ?? pricing) !== 'fixed_price') {
+        throw new DrawsError('book_field_invalid', { field: 'markupMicroPercent', lineId });
+      }
+    }
     if (line.taxable !== undefined && typeof line.taxable !== 'boolean') throw new DrawsError('book_field_invalid', { field: 'taxable', lineId });
     for (const cents of [line.manualCostCents, line.overrideCostCents]) {
       if (cents != null && !isWholeCents(cents)) throw new DrawsError('money_not_whole_cents', { lineId });
@@ -1118,6 +1157,7 @@ export function parseNewBook(value: unknown): DrawBook {
       label: requireText(line.label, 'book_field_invalid'),
       approvedCents: requireCents(line.approvedCents),
       markupBps: line.markupBps ?? null,
+      ...(exact === undefined ? {} : { markupMicroPercent: exact }),
       manualCostCents: line.manualCostCents ?? null,
       overrideCostCents: line.overrideCostCents ?? null,
       done: line.done === true,
