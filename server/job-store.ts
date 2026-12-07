@@ -6,11 +6,13 @@ import {
   canonicalJson,
   createServerJob,
   submitSnapshot,
+  warrantyAt,
   type AcceptedAck,
   type Actor,
   type HistoryEntry,
   type JobDocument,
   type JobSnapshot,
+  type JobWarranty,
   type ServerJob,
   type SubmitResult,
   type WriteMeta,
@@ -30,28 +32,34 @@ export type StoredJob = {
   history: ServerJob['history'];
   createdBy?: Actor;
   createdAt?: string;
+  /** Present only while the job is designated Warranty. */
+  warranty?: JobWarranty;
 };
+
+/** The designation after a write: given the current one, return the next (null removes it), or throw to refuse. */
+export type WarrantyChange = (current: JobWarranty | null) => JobWarranty | null;
 
 /** A revisioned write. It is replayed when its op ID was already saved with the same content hash, and refused when its base revision is stale. */
 export type ApplyRequest = { opId: string; baseRevision: number; contentHash: string; meta?: WriteMeta };
 
 export type ApplyResult =
-  | { status: 'accepted'; ack: AcceptedAck; snapshot: JobSnapshot | null; entry: HistoryEntry | null; replayed: boolean }
+  | { status: 'accepted'; ack: AcceptedAck; snapshot: JobSnapshot | null; entry: HistoryEntry | null; replayed: boolean; warranty: JobWarranty | null }
   | { status: 'conflict'; serverRevision: number; prior: JobSnapshot }
   | { status: 'rejected'; reason: 'op_id_content_mismatch' | 'unknown_job' };
 
 export type JobStore = {
   directory: string;
-  createJob: (jobId: string, snapshot: JobSnapshot, meta?: { actor: Actor; at: string }) => { created: boolean; revision: number; snapshot: JobSnapshot };
+  createJob: (jobId: string, snapshot: JobSnapshot, meta?: { actor: Actor; at: string }, warranty?: JobWarranty) => { created: boolean; revision: number; snapshot: JobSnapshot };
   readJob: (jobId: string) => StoredJob | null;
-  listJobs: () => Array<Pick<JobSnapshot, 'jobId' | 'customerName' | 'siteLabel'>>;
+  listJobs: () => Array<Pick<JobSnapshot, 'jobId' | 'customerName' | 'siteLabel'> & { warranty?: JobWarranty }>;
   /** The saved snapshot of one revision, or null when that revision is unknown or was saved before revisions were kept. */
-  readRevision: (jobId: string, revision: number) => { revision: number; snapshot: JobSnapshot; entry: HistoryEntry | null; createdBy?: Actor } | null;
+  readRevision: (jobId: string, revision: number) => { revision: number; snapshot: JobSnapshot; entry: HistoryEntry | null; createdBy?: Actor; warranty?: JobWarranty } | null;
   /**
    * Read, check and write one job in a single step. `next` runs only after the replay and base-revision checks pass,
-   * and may throw to refuse the write; nothing is written then.
+   * and may throw to refuse the write; nothing is written then. `designate` changes the warranty designation in the
+   * same step, under the same checks; without it the designation is kept.
    */
-  apply: (jobId: string, request: ApplyRequest, next: (current: JobSnapshot) => JobSnapshot) => ApplyResult;
+  apply: (jobId: string, request: ApplyRequest, next: (current: JobSnapshot) => JobSnapshot, designate?: WarrantyChange) => ApplyResult;
   /** A whole-snapshot write. `prepare` can upgrade the copy after replay and revision checks or throw to refuse it. */
   submit: (
     jobId: string,
@@ -267,7 +275,7 @@ export function createJobStore(directory: string): JobStore {
     return stored;
   }
 
-  function apply(jobId: string, request: ApplyRequest, next: (current: JobSnapshot) => JobSnapshot): ApplyResult {
+  function apply(jobId: string, request: ApplyRequest, next: (current: JobSnapshot) => JobSnapshot, designate?: WarrantyChange): ApplyResult {
     requireId(jobId);
     if (!isStorageId(request.opId)) throw new Error('invalid_id');
     const database = read();
@@ -277,31 +285,37 @@ export function createJobStore(directory: string): JobStore {
     if (saved) {
       if (saved.contentHash !== request.contentHash) return { status: 'rejected', reason: 'op_id_content_mismatch' };
       const entry = existing.history.find((item) => item.opId === request.opId) ?? null;
-      return { status: 'accepted', ack: saved.ack, snapshot: revisionSnapshot(existing, saved.ack.revision), entry, replayed: true };
+      return {
+        status: 'accepted', ack: saved.ack, snapshot: revisionSnapshot(existing, saved.ack.revision), entry, replayed: true,
+        warranty: warrantyAt(existing, saved.ack.revision),
+      };
     }
     if (existing.revision !== request.baseRevision) {
       return { status: 'conflict', serverRevision: existing.revision, prior: existing.snapshot };
     }
     const snapshot = next(structuredClone(existing.snapshot));
+    const warranty = designate?.(warrantyAt(existing));
     const submitted = submitSnapshot(existing, { opId: request.opId, baseRevision: request.baseRevision, snapshot }, request.contentHash, request.meta);
     // The replay and revision checks above ran on this same read, so anything but an accepted write is refused unwritten.
     if (submitted.result.status !== 'accepted') throw new Error('store_write_refused');
-    database.jobs[jobId] = submitted.job;
+    const job = warranty === undefined ? submitted.job
+      : { ...submitted.job, warrantyChanges: { ...submitted.job.warrantyChanges, [submitted.job.revision]: warranty } };
+    database.jobs[jobId] = job;
     write(database);
-    const entry = submitted.job.history[submitted.job.history.length - 1] ?? null;
-    return { status: 'accepted', ack: submitted.result, snapshot: submitted.job.snapshot, entry, replayed: false };
+    const entry = job.history[job.history.length - 1] ?? null;
+    return { status: 'accepted', ack: submitted.result, snapshot: job.snapshot, entry, replayed: false, warranty: warrantyAt(job) };
   }
 
   return {
     directory,
-    createJob(jobId, snapshot, meta) {
+    createJob(jobId, snapshot, meta, warranty) {
       requireId(jobId);
       const database = read();
       const existing = own(database.jobs, jobId);
       if (existing) return { created: false, revision: existing.revision, snapshot: existing.snapshot };
       const stored = structuredClone(snapshot);
       stored.jobId = jobId;
-      database.jobs[jobId] = createServerJob(stored, meta);
+      database.jobs[jobId] = createServerJob(stored, meta, warranty);
       write(database);
       return { created: true, revision: 1, snapshot: stored };
     },
@@ -312,12 +326,16 @@ export function createJobStore(directory: string): JobStore {
       const job: StoredJob = { revision: existing.revision, snapshot: existing.snapshot, history: existing.history };
       if (existing.createdBy) job.createdBy = existing.createdBy;
       if (existing.createdAt) job.createdAt = existing.createdAt;
+      const warranty = warrantyAt(existing);
+      if (warranty) job.warranty = warranty;
       return job;
     },
     listJobs() {
-      return Object.values(read().jobs).map(({ snapshot: { jobId, customerName, siteLabel } }) => ({
-        jobId, customerName, siteLabel,
-      }));
+      return Object.values(read().jobs).map((job) => {
+        const { jobId, customerName, siteLabel } = job.snapshot;
+        const warranty = warrantyAt(job);
+        return { jobId, customerName, siteLabel, ...(warranty ? { warranty } : {}) };
+      });
     },
     readRevision(jobId, revision) {
       requireId(jobId);
@@ -326,8 +344,10 @@ export function createJobStore(directory: string): JobStore {
       const snapshot = revisionSnapshot(existing, revision);
       if (!snapshot) return null;
       const entry = existing.history.find((item) => item.revision === revision) ?? null;
-      const found: { revision: number; snapshot: JobSnapshot; entry: HistoryEntry | null; createdBy?: Actor } = { revision, snapshot, entry };
+      const found: NonNullable<ReturnType<JobStore['readRevision']>> = { revision, snapshot, entry };
       if (revision === 1 && existing.createdBy) found.createdBy = existing.createdBy;
+      const warranty = warrantyAt(existing, revision);
+      if (warranty) found.warranty = warranty;
       return found;
     },
     apply,

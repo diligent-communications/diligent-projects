@@ -544,7 +544,8 @@
   min-width: 0;
 }
 
-:root[data-dilli-grid="on"] .estimate-screen .sheet-tools {
+:root[data-dilli-grid="on"] .estimate-screen .sheet-tools,
+:root[data-dilli-grid="on"] .jobs-shell .sheet-bar .sheet-tools {
   margin: 0;
 }
 

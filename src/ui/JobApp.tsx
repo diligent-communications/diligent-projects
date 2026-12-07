@@ -26,9 +26,10 @@ import { useEstimateLock } from './estimate-lock-read';
 import type { PacketView } from './PacketPreview';
 import { HistoricalLinkUnavailable, HistoricalPapers } from './HistoricalPapers';
 import { PreviewScreen } from './PreviewScreen';
-import { jobColumns, jobNarrow, jobRows } from './jobs-list';
+import { jobColumns, jobNarrow, jobRows, jobsInStage, stageChoices, type StageChoice } from './jobs-list';
 import { NewJobDialog, emptyJobDetails, type JobCreateInput } from './NewJobDialog';
-import { SheetGrid, SheetJobContext } from '../grid/SheetGrid';
+import { SheetChoice, SheetChoices, SheetCount } from '../grid/SheetBar';
+import { SheetGrid, SheetJobContext, useNarrowScreen } from '../grid/SheetGrid';
 import { BillingRoute } from '../billing/BillingRoute';
 import { SettingsPage } from '../settings/SettingsPage';
 import type { ThemeNavigationGuard } from '../shell/routes.ts';
@@ -89,6 +90,9 @@ export function JobApp() {
   const [writerId] = useState(() => `tab-${crypto.randomUUID()}`);
   const [sessions, setSessions] = useState(() => new Map<string, LocalRecord | null>(activeJob ? [[activeJob, null]] : []));
   const [savedJobs, setSavedJobs] = useState<JobListEntry[] | null>(null);
+  // Like the other sheets' Show, the Stage choice lasts for the visit.
+  const [stageChoice, setStageChoice] = useState<StageChoice>('All');
+  const narrow = useNarrowScreen();
   const [listChecked, setListChecked] = useState(false);
   const [deviceRecords, setDeviceRecords] = useState<LocalRecord[]>([]);
   const [openRecords, setOpenRecords] = useState(new Map<string, LocalRecord>());
@@ -198,6 +202,7 @@ export function JobApp() {
   }, [storedOnly]);
   const jobs = visibleJobs(savedJobs ?? [], local.values());
   const allJobs = jobs.length;
+  const shownJobs = jobsInStage(jobs, stageChoice);
   const rootStage = { hasEstimate: false, accepted: false };
   const settingsOpen = route.name === 'settings';
   const settingsJob = settingsJobId ? local.get(settingsJobId) : undefined;
@@ -212,6 +217,7 @@ export function JobApp() {
             route={'jobId' in route && route.jobId === jobId ? route : null}
             jobCount={allJobs}
             jobStage={jobs.find((job) => job.jobId === jobId)?.stage ?? null}
+            jobContractStage={jobs.find((job) => job.jobId === jobId)?.contractStage}
             initialRecord={initialRecord}
             writerId={writerId}
             reportRecord={reportRecord}
@@ -242,7 +248,14 @@ export function JobApp() {
           }} /> : null}
           <div className="estimate-app jobs-shell">
             {jobs.length > 0 ? (
-              <SheetGrid table="jobs" label="Jobs" columns={jobColumns} narrow={jobNarrow} rows={jobRows(jobs)} rowNoun="jobs" empty="No jobs yet." />
+              <SheetGrid table="jobs" label="Jobs" columns={jobColumns} narrow={jobNarrow} rows={jobRows(shownJobs)} rowNoun="jobs"
+                empty={stageChoice === 'All' ? 'No jobs yet.' : `No ${stageChoice} jobs.`}
+                toolbarActions={<>
+                  <SheetChoices narrow={narrow}>
+                    <SheetChoice label="Stage" value={stageChoice} options={stageChoices} onChange={setStageChoice} />
+                  </SheetChoices>
+                  <SheetCount shown={shownJobs.length} total={allJobs} noun="jobs" />
+                </>} />
             ) : (
               <p className="page-state">{savedJobs ? 'No jobs yet.' : listChecked ? 'Jobs unavailable.' : 'Loading jobs…'}</p>
             )}
@@ -266,11 +279,12 @@ function UnsentJobStatus({ record }: { record: LocalRecord }) {
 }
 
 /** Keep a visited job's draft and recovery state in its own workspace when another job or area is on screen. */
-function JobWorkspace({ jobId, route, jobCount, jobStage, initialRecord, writerId, reportRecord }: {
+function JobWorkspace({ jobId, route, jobCount, jobStage, jobContractStage, initialRecord, writerId, reportRecord }: {
   jobId: string;
   route: JobRoute | null;
   jobCount: number;
   jobStage: JobListEntry['stage'];
+  jobContractStage: JobListEntry['contractStage'];
   initialRecord: LocalRecord | null;
   writerId: string;
   reportRecord: (record: LocalRecord) => void;
@@ -875,7 +889,7 @@ function JobWorkspace({ jobId, route, jobCount, jobStage, initialRecord, writerI
             onOwnerAdjusted={estimateLock?.canAdjustOwnerItems && drawsStanding?.kind === 'accepted' && drawsStanding.source === 'server' ? reloadDraws : undefined} /></TypedRevertChoices.Provider>
             : <p className="page-state">The accepted estimate is unavailable.</p>
         ) : (
-          <JobPage record={record} standing={drawsStanding} stage={jobStage} schedule={schedule}
+          <JobPage record={record} standing={drawsStanding} stage={jobStage} contractStage={jobContractStage} schedule={schedule}
             onStart={startEstimate}
             onDetail={(field, value) => updateSnapshot((snapshot) => ({ ...snapshot, [field]: value }))}
             onOpen={reopenDocument} onRemove={removeDocument} onAttach={attachFile} preview={preview} fileError={fileError} />
