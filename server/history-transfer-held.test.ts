@@ -10,7 +10,11 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { cedarEstimateImport, cedarHistory, cedarJobId, files, pineEstimateImport, pineHeldHistory, pineJobId } from '../checks/history-transfer-fixture.ts';
+import { drawHelperRows } from '../src/draws/engine.ts';
+import { drawSheetRows, drawSheetView } from '../src/draws/draws-sheet.ts';
 import type { Actor } from '../src/draws/model.ts';
+import { drawColumnAmounts, sheetDraws } from '../src/draws/sheet-figures.ts';
+import { jobMoney } from '../src/ui/job-facts.ts';
 import { billingStoreFor } from './billing-store.ts';
 import { catchUpDrawInvoices } from './draw-invoices.ts';
 import { drawsStoreFor } from './draws-store.ts';
@@ -297,4 +301,60 @@ test('the held draft shows profit Not calculated where carried gross hides unkno
   assert.deepEqual((after.helperRows as Row[]).map((item) => [item.lineId, item.priorBilledCents, item.toDateCents, item.ceilingCents]),
     (before.helperRows as Row[]).map((item) => [item.lineId, item.priorBilledCents, item.toDateCents, item.ceilingCents]));
   refused(pine.write('draws.issue_draw', { drawId: 'pine-draw-4', issueDate: today }), 'carried_billing_held');
+});
+
+test('a held job reads its archived figures as history, billed to date as submitted, and no contract total or balance', (t) => {
+  const { store, pine } = setup(t);
+  const cedar = prepare(store, cedarJobId, cedarEstimateImport(), Object.keys(files) as (keyof typeof files)[]);
+  const history = pineHeldHistory();
+  history.draws[1].entries.find((entry: Row) => entry.lineId === 'p6').currentCents = 60000; // closed p6 keeps 40000 unbilled
+  history.draws[1].customerChargeCents -= 40000;
+  const expected = ok(pine.check(history)).expected;
+  ok(pine.importIt('pine-1', history));
+  const ordinaryExpected = ok(cedar.check(cedarHistory())).expected;
+  ok(cedar.importIt('cedar-1', cedarHistory()));
+  const figures = history.archivedFigures as Row[];
+  const standing = (status: string) => figures.filter((figure) => figure.status === status);
+  const held = {
+    billingHold: { reason: 'contract_and_funding_basis_pending', at: now },
+    billedToDateCents: 799000,
+    archived: standing('recorded'), approved: standing('approved'), pending: standing('pending'),
+    closedLineIds: ['p1', 'p2', 'p4', 'p5', 'p6', 'p7'],
+    computedLimits: 'Line limits, left amounts and the Contingency balance on a held job are computed from the carried rows only to keep the saved draft within them. They are not a contract total, a balance or money available to bill.',
+  };
+  assert.deepEqual([held.archived.length, held.approved.map((figure) => figure.cents), held.pending.map((figure) => figure.cents)], [3, [-39000], [12000, -3000]],
+    'the approved deficit and the pending projections stay apart and are never summed');
+  assert.deepEqual(expected.heldHistory, held, 'the transfer summary reads the same');
+
+  const book = ok(pine.call('draws.get_book')).data;
+  assert.deepEqual(book.summary, { contractCents: null, billedCents: 799000, leftCents: null, billingHeld: true });
+  assert.deepEqual(book.heldHistory, held);
+  const draw = ok(pine.call('draws.get_draw', { drawId: 'pine-draw-4' })).data;
+  assert.deepEqual(draw.wholeJob, { approvedCents: null, finalCents: null, differenceCents: null, leftCents: null });
+  assert.deepEqual(draw.heldHistory, held);
+  // Gross and closed-line state stay exact underneath.
+  const p6 = (draw.helperRows as Row[]).find((row) => row.lineId === 'p6')!;
+  assert.deepEqual([p6.priorBilledCents, p6.actualDrawCents, p6.done, p6.unusedAllowanceCents], [60000, 3000, true, 37000]);
+
+  // The sheet's Left to bill leaves out a closed line of a held job; the Closed view still lists it.
+  const record = pine.record().book;
+  const rows = drawHelperRows(record, 'pine-draw-4');
+  const sheet = drawSheetRows(record, rows, sheetDraws(record), drawColumnAmounts(record, sheetDraws(record)), true);
+  const lines = (show: 'Left to bill' | 'Closed') => drawSheetView(sheet, record, 'pine-draw-4', drawColumnAmounts(record, sheetDraws(record)), '', show).sheet
+    .filter((row) => row.kind === 'line').map((row) => row.key);
+  assert.deepEqual(lines('Left to bill'), []);
+  assert.ok(lines('Closed').includes('line:p6'));
+  const facts = jobMoney({ jobId: pineJobId } as never, { kind: 'accepted', state: { book: record } } as never, 'contract' as never);
+  assert.deepEqual(facts, { kind: 'contract', summary: { contractCents: null, billedCents: 799000, leftCents: null, billingHeld: true } });
+
+  // An ordinary job reads exactly as before: no held figures, a contract total and a balance.
+  const ordinary = ok(cedar.call('draws.get_book')).data;
+  assert.equal('heldHistory' in ordinary, false);
+  assert.equal('billingHeld' in ordinary.summary, false);
+  assert.equal(typeof ordinary.summary.contractCents, 'number');
+  assert.equal(typeof ordinary.summary.leftCents, 'number');
+  const ordinaryDraw = ok(cedar.call('draws.get_draw', { drawId: 'draw-4' })).data;
+  assert.equal('heldHistory' in ordinaryDraw, false);
+  assert.equal(typeof ordinaryDraw.wholeJob.leftCents, 'number');
+  assert.equal('heldHistory' in ordinaryExpected, false);
 });

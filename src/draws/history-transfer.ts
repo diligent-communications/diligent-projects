@@ -25,6 +25,7 @@
  * draft is kept exactly, with any amount past a limit listed as held. Any of these, a missing original or an unstated
  * tax fact sets the book's billing hold: no Draw issues and no invoice is issued for the job, with no release yet.
  */
+import { heldHistoryView } from './sheet-figures.ts';
 import { addContingencyRow, assertBookComputable, contingencyLedger, createDraft, entryCents, findDraw, issueBlockers, lineCeilingCents, priorBilledCents, setLineAmount, setLineNote } from './engine.ts';
 import {
   changeOrdersCategoryId, checkedAdd, checkedSum, DrawsError, isBps, isDrawsId, isWholeCents, maxBillDocumentBytes,
@@ -830,6 +831,7 @@ function summarize(book: DrawBook, estimateCents: ReadonlyMap<string, number>, r
     billingHold: holdReasons.length ? { reason: 'contract_and_funding_basis_pending' as const, because: holdReasons } : null,
     archivedFigures: book.transfer?.archivedFigures ?? [],
     closedLines: book.transfer?.closedLines ?? [],
+    ...(book.transfer?.billingHold ? { heldHistory: heldHistoryView(book) } : {}),
     notCarried: ['acceptance date', 'accepted proposal or contract paper', 'contract signing', 'invoices', 'payments and balances', 'progress waivers', 'draft change orders'],
   };
 }

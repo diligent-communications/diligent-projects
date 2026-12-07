@@ -286,7 +286,7 @@ export function drawSheetView(sheet: readonly DrawSheetRow[], book: DrawBook, dr
       matching.add(row.key);
       const billed = line ? column?.get(line.lineId) : row.kind === 'contingency' && row.drawId === drawId ? row.row.amountCents : undefined;
       if (show === 'All' || (show === 'Billed on this Draw' && billed !== undefined && billed !== 0)
-        || (show === 'Left to bill' && line && line.unusedAllowanceCents > 0) || (show === 'Closed' && line?.done)) visible.add(row.key);
+        || (show === 'Left to bill' && line && line.unusedAllowanceCents > 0 && !(line.done && book.transfer?.billingHold)) || (show === 'Closed' && line?.done)) visible.add(row.key);
     }
   }
   // A displayed child follows its parent, so this also retains ancestors of nested changes, without changing their order.

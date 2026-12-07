@@ -307,6 +307,8 @@ function DraftPaperView({ book, draw }: { book: DrawBook; draw: Draw }) {
     };
   }, [attempt]);
 
+  // A held job prepares no packet: its computed limits are not a contract total or a balance to put on paper.
+  if (book.transfer?.billingHold) return <p className="draws-meta" role="note">Billing on this job is held until a contract and funding basis is approved, so no packet is prepared for this draft.</p>;
   if (!profile) return error ? (
     <p className="draws-error is-banner alert-strip is-danger" role="alert">
       {error}{' '}
