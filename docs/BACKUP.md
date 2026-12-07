@@ -43,7 +43,9 @@ Uncommitted staging files stay outside the backup. If any committed file is miss
 CLI `--out` all refuse with `backup_incomplete_invoice_paper` (HTTP 503), naming the invoice or Draw and the SHA-256,
 and Settings shows the same reason. The check only reads: it does not make the PDF again or change any file. Put back
 the named folder from an earlier backup, then export again. Invoices and Draws issued before kept PDFs refer to no
-kept PDF and back up as before. While the ZIP streams, each entry must still have the bytes the export listed, or the
+kept PDF and back up as before. A Draw carried from earlier records keeps its filed original, and those of its
+earlier versions, under `bill-documents/<jobId>/<sha256>`. The export checks each one the same way, and a missing or
+damaged one refuses with `backup_incomplete_draw_original` (HTTP 503), naming the job, Draw, file and SHA-256. While the ZIP streams, each entry must still have the bytes the export listed, or the
 download stops before the ZIP is complete.
 
 The manifest lists any excluded `device-edits.json`, `*.tmp`, `.staging-*` and `.meta-*` paths it finds. The live

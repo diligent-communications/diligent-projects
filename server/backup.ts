@@ -428,6 +428,32 @@ function checkCommittedPapers(
   if (promotedAny) kept.sort((a, b) => a.path < b.path ? -1 : Number(a.path > b.path));
 }
 
+/**
+ * Refuse the whole backup unless each filed original that a Draw carried from earlier records refers to, for its
+ * current submission and each earlier version, is in the backup with the recorded SHA-256 and length.
+ */
+function checkCarriedOriginals(entries: Map<string, KeptEntry>, draws: Record<string, unknown>) {
+  for (const [jobId, value] of Object.entries(table(draws.jobs))) {
+    const book = table(table(value).book);
+    for (const drawValue of Array.isArray(book.draws) ? book.draws : []) {
+      const draw = table(drawValue);
+      const issue = table(draw.issue);
+      const priors = Array.isArray(draw.priorIssues) ? draw.priorIssues.map((prior) => table(prior).original) : [];
+      for (const original of [issue.original, ...priors]) {
+        if (original === undefined) continue;
+        const { sha256, byteLength, fileName } = table(original);
+        const entry = typeof sha256 === 'string' && /^[a-f0-9]{64}$/.test(sha256) ? entries.get('bill-documents/' + jobId + '/' + sha256) : undefined;
+        if (!entry || entry.unclaimed || entry.sha256 !== sha256 || entry.byteLength !== byteLength) {
+          throw new OperationFailure('backup_incomplete_draw_original',
+            'The backup was not made: the filed original ' + String(fileName) + ' of Draw ' + String(issue.drawNumber) + ' of job ' + jobId
+              + ' is missing or damaged. Put back that file from an earlier backup, then try again.',
+            { jobId, drawId: draw.drawId, drawNumber: issue.drawNumber, fileName, sha256 });
+        }
+      }
+    }
+  }
+}
+
 function snapshot(directory: string, madeAt: string) {
   // Inventory and preflight are synchronous like the stores' writes. Every byte
   // is checked before a response can advertise the backup as a whole.
@@ -444,6 +470,7 @@ function snapshot(directory: string, madeAt: string) {
   const draws = record(byPath, drawsBackupFiles.record);
   const billing = record(byPath, billingBackupFiles.record);
   checkCommittedPapers(directory, byPath, kept, excluded, billing, draws);
+  checkCarriedOriginals(byPath, draws);
   const names = new Set(kept.filter((entry) => !entry.unclaimed).map((entry) => entry.path));
   const count = (value: unknown) => Object.keys(table(value)).length;
   const manifest: BackupManifest = {

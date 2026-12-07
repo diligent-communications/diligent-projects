@@ -248,7 +248,8 @@ export function requireVoidDrawInvoice(billing: BillingStore, draw: Draw) {
   const issue = draw.issue;
   if (draw.status !== 'issued' || !issue) return; // the engine refuses with draw_not_issued
   if (!issue.invoiceId) {
-    throw new OperationFailure('invoice_not_void', `Draw ${issue.drawNumber} was issued before Draw invoices and has no invoice to void, so it cannot be reopened.`, { drawId: draw.drawId });
+    const why = issue.original ? 'was carried from earlier records' : 'was issued before Draw invoices';
+    throw new OperationFailure('invoice_not_void', `Draw ${issue.drawNumber} ${why} and has no invoice to void, so it cannot be reopened.`, { drawId: draw.drawId });
   }
   const invoice = ownValue(billing.read().invoices, issue.invoiceId);
   if (!invoice || invoice.status !== 'void') {

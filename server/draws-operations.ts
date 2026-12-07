@@ -23,6 +23,7 @@ import { customerDrawSources } from '../src/draws/customer-draws.ts';
 import { errorMessage } from '../src/draws/model.ts';
 import { changeOrdersCategoryId, checkedAdd, drawItemFields, DrawsError, drawsIdPattern, formatMoney, isDrawsId, localBusinessDate, maxBillDocumentBytes, maxChangeOrderScopeLength, maxLineNoteLength, messageForCode, type AcceptedEstimatePacket, type Actor, type BillDocument, type DrawAuthorization, type DrawBook, type DrawGroup, type DrawPricing, type DrawLine, type OwnerItemAdjustment } from '../src/draws/model.ts';
 import { buildDraftPacketPreview, reprintPacket, sha256Hex, sha256HexBytes, verifyPacket } from '../src/draws/packet.ts';
+import { isTransferredDraw } from '../src/draws/history-transfer.ts';
 import { checkedContractDocument } from '../src/draws/contract.ts';
 import { applyOwnerItemAdjustment, ownerContractAmounts, ownerItemHostDays } from '../src/draws/owner-items.ts';
 import { drawJobSummary, lineFinish, wholeJobFigures } from '../src/draws/sheet-figures.ts';
@@ -63,6 +64,8 @@ import { scheduleStoreFor } from './schedule-operations.ts';
 // The store opener lives beside the store, so Billing's Draw invoice glue opens the same store (see draw-invoices.ts).
 export { drawsStoreFor };
 export { revisionedWrite, storeBillBytes };
+// The Draw history transfer (history-transfer-operations.ts) builds on the same estimate book, write path and refusals.
+export { bookFromEstimate, drawsContext, drawsFailure, guarded, heldDrawsSave, maxBase64Length, readOperation, requireOwner, writeAnswer, writeRequest };
 
 // ---------------------------------------------------------------------------------------------------------------
 // Refusals
@@ -132,6 +135,7 @@ const drawsRefusals: Record<string, number> = {
   draws_save_busy: 423,
   draw_invoice_not_saved: 503,
   paper_not_saved: 503,
+  draw_transferred_original: 409,
 };
 
 /** Turn a Draws engine refusal into an operation refusal; anything else is thrown as it is. */
@@ -1010,6 +1014,9 @@ function mergeAcceptedBook(
     }
     const oldPrice = priorPrices.get(line.lineId) ?? (current.amountsIncludeTax ? null : line.approvedCents);
     const samePrice = Boolean(accepted.amountsIncludeTax && next && oldPrice === prices.get(line.lineId));
+    // A transferred book's approved cents came from the carried records, not from this calculation. While the line's
+    // before-tax price, tax choice and the tax rate are unchanged, they stay as carried.
+    const keepCarried = Boolean(current.transfer && samePrice && next?.taxable === line.taxable && accepted.taxRateBps === current.taxRateBps);
     if (customerDrawUsage(current, line.lineId) > 0 && (!next || next.approvedCents !== line.approvedCents
         || next.pricing === 'cost_plus' || accepted.pricing === 'cost_plus')) {
       throw new DrawsRefusal('estimate_line_in_use', `Reverse the customer draws on ${line.label} before changing its allocation.`, { lineId: line.lineId });
@@ -1027,6 +1034,11 @@ function mergeAcceptedBook(
     if (billed.has(line.lineId) && next?.approvedCents !== line.approvedCents && !samePrice) {
       throw new DrawsRefusal('estimate_line_billed', `${line.label} already has billing. Keep its approved amount at ${formatMoney(line.approvedCents)} before accepting again.`, { lineId: line.lineId, approvedCents: line.approvedCents });
     }
+    // A carried billed line keeps its carried approved cents. Changing its tax choice or the rate would recalculate them,
+    // possibly below what was already billed, so it is refused like a changed price.
+    if (current.transfer && billed.has(line.lineId) && next && !keepCarried && next.approvedCents !== line.approvedCents) {
+      throw new DrawsRefusal('estimate_line_billed', `${line.label} was carried from earlier records with billing. Keep its price, tax choice and the tax rate, so its approved amount stays at ${formatMoney(line.approvedCents)}, before accepting again.`, { lineId: line.lineId, approvedCents: line.approvedCents });
+    }
     if (!next && (
       current.bills.some((bill) => bill.attachedLineId === line.lineId) ||
       current.draws.some((draw) => draw.entries.some((entry) => entry.lineId === line.lineId) ||
@@ -1037,7 +1049,8 @@ function mergeAcceptedBook(
     if (!next) return [];
     const label = next.label === previousNames.get(line.lineId) ? line.label : next.label;
     const markupBps = line.pricing === 'cost_plus' ? next.markupBps : line.markupBps;
-    return [{ ...line, ...drawItemFields(next), ...(next.group ? { group: next.group } : {}), label, categoryId: next.categoryId, approvedCents: next.approvedCents, costCode: next.costCode, taxable: next.taxable, markupBps }];
+    const approvedCents = keepCarried ? line.approvedCents : next.approvedCents;
+    return [{ ...line, ...drawItemFields(next), ...(next.group ? { group: next.group } : {}), label, categoryId: next.categoryId, approvedCents, costCode: next.costCode, taxable: next.taxable, markupBps }];
   });
   const knownCategories = new Set(current.categories.map((category) => category.categoryId));
   const acceptedCategories = new Map(accepted.categories.map((category) => [category.categoryId, category]));
@@ -1740,9 +1753,14 @@ export const drawsOperations: readonly OperationDefinition[] = [
       };
     },
   ),
-  readOperation('draws.reprint_packet', 'Reprint an issued packet', 'Reprint an issued Draw packet exactly as issued.', "Draws: an issued Draw's Invoice in the header line (its packet under the face)", { drawId: drawIdField }, (record, input) =>
-    reprintPacket(record.book, input.drawId as string),
-  ),
+  readOperation('draws.reprint_packet', 'Reprint an issued packet', 'Reprint an issued Draw packet exactly as issued. A Draw carried from earlier records is refused with draw_transferred_original: read its filed original with draws.read_history_original.', "Draws: an issued Draw's Invoice in the header line (its packet under the face)", { drawId: drawIdField }, (record, input) => {
+    const draw = findDraw(record.book, input.drawId as string);
+    if (isTransferredDraw(draw)) {
+      const { drawNumber, original } = draw.issue!;
+      throw new DrawsRefusal('draw_transferred_original', `Draw ${drawNumber} was carried from earlier records, so Projects has no packet of its own to reprint. Its filed original is ${original!.fileName} (SHA-256 ${original!.sha256}); read it with draws.read_history_original.`, { drawId: draw.drawId, drawNumber, fileName: original!.fileName, sha256: original!.sha256 });
+    }
+    return reprintPacket(record.book, draw.drawId);
+  }),
   readOperation('draws.read_change_order_document', 'Read a signed change order', 'Read the signed copy and its bytes (base64), checked against its SHA-256.', 'Draws: Change order pane, Open', { changeOrderId: changeOrderIdField }, (record, input, context) => {
     const { changeOrderId, document } = findChangeOrder(record.book, input.changeOrderId as string);
     const missing = 'That change order’s signed copy is not stored.';

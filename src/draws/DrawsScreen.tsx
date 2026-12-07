@@ -786,7 +786,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
             </button>
             {draw ? (
               <button type="button" className="button" aria-pressed={view === 'packet'} onClick={() => setView(view === 'packet' ? 'sheet' : 'packet')}>
-                {locked && (!draw.issue?.paper || draw.issue.preparedInvoice?.invoicePaper || draw.issue.preparedInvoice?.invoiceLayout) ? 'Invoice' : 'Packet'}
+                {locked && !draw.issue?.original && (!draw.issue?.paper ||draw.issue.preparedInvoice?.invoicePaper || draw.issue.preparedInvoice?.invoiceLayout) ? 'Invoice' : 'Packet'}
               </button>
             ) : null}
             {draw && !locked && !activeConfirm ? (

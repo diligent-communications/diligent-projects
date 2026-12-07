@@ -109,10 +109,24 @@ export type IssueRecord = {
   paper?: KeptDrawPaper;
   /** The invoice write can be completed after a process stop using its already reserved fields. */
   preparedInvoice?: PreparedDrawInvoice;
+  /**
+   * Only on a Draw carried from earlier records by `draws.import_history`: the submitted paper as it was filed, kept
+   * byte for byte by SHA-256 in the bill document store. Such a Draw has no invoice and no paper Projects made, and
+   * its snapshot holds the submitted cents for the ledger; the original is the record of what was sent.
+   */
+  original?: DrawOriginal;
 };
 
+/** A filed original carried from earlier records: its file details and the SHA-256 its bytes are kept under. */
+export type DrawOriginal = BillDocument & { sourceRevision?: string };
+
 /** An earlier issue of a Draw that was voided and reopened. Kept so the voided invoice stays linked to its Draw. */
-export type PriorIssue = { invoiceId: string | null; drawNumber: number; issueDate: string; requestId: string };
+export type PriorIssue = {
+  invoiceId: string | null; drawNumber: number; issueDate: string; requestId: string;
+  /** Only on an earlier submitted version carried from earlier records: its filed original and its stated total, when the file states one. */
+  original?: DrawOriginal;
+  customerChargeCents?: number | null;
+};
 
 export type Draw = {
   drawId: string;
@@ -238,7 +252,14 @@ export type LineFinishMovement = {
 } & ({ kind: 'release' } | { kind: 'return'; releaseRequestId: string });
 
 export type EstimateLockEvent =
-  | { kind: 'accepted'; estimateRevision: number | null; actor: Actor; at: string }
+  | {
+      kind: 'accepted'; estimateRevision: number | null; actor: Actor; at: string;
+      /**
+       * Set when the lock came from `draws.import_history`: the saved revision became the billing basis when the Draw
+       * history was carried in at `at`. It is not a customer acceptance and carries no acceptance date.
+       */
+      transferred?: true;
+    }
   | { kind: 'unlocked'; reason: string; actor: Actor; at: string };
 
 export type ContractSigning = {
@@ -334,6 +355,18 @@ export type DrawBook = {
   estimateHistory?: EstimateLockEvent[];
   acceptedPackets?: AcceptedEstimatePacket[];
   contract?: { signings: ContractSigning[] };
+  /** Present on a book created by `draws.import_history`. Its approved cents came from the carried records. */
+  transfer?: HistoryTransfer;
+};
+
+/** The one write that carried a job's submitted Draw history in. `sourceAcceptedOn` stays null: no acceptance date is invented. */
+export type HistoryTransfer = {
+  requestId: string;
+  at: string;
+  actor: Actor;
+  estimateRevision: number;
+  historyDigest: string;
+  sourceAcceptedOn: null;
 };
 
 export type PacketLine = DrawItemFields & {
@@ -796,6 +829,18 @@ const messages: Record<string, string> = {
   packet_digest_mismatch: 'This issued packet no longer matches its fingerprint, so it is not shown. Contact support before reprinting.',
   invalid_id: 'An ID has characters IDs do not allow.',
   book_exists: 'This job already has a Draw book.',
+  history_job_changed: 'The job’s saved estimate is not at the revision this history was mapped to. Nothing was saved. Check the history against the current revision.',
+  history_draw_numbers: 'Carried Draws must be numbered 1, 2, 3 and so on, each once. Nothing was saved.',
+  history_lines: 'Every billable estimate line needs exactly one approved amount, and every billed row must name one of those lines or an approved change order. Nothing was saved.',
+  history_totals: 'A carried Draw does not add up: its rows must equal its stated total, and its subtotal plus tax must equal that total. Nothing was saved.',
+  history_over_approved: 'The carried billing and draft would bill past an approved amount or the Contingency pool. Nothing was saved.',
+  history_change_order: 'Each carried change order needs a unique number, a description, an amount, a tax choice, the approver and the approval date, and must be approved before any Draw bills it. Nothing was saved.',
+  history_original: 'Every carried Draw and earlier version needs its filed original stored first with the same SHA-256 and size (draws.keep_history_original). Nothing was saved.',
+  history_unsupported: 'This history has something the transfer does not carry yet, such as tax added on the Draw total, grouped rows, credits or a Final Draw. Nothing was saved.',
+  history_date: 'Each carried date must be a real day, no later than today, in Draw order. Nothing was saved.',
+  history_review_changed: 'The history differs from the one that was checked. Nothing was saved. Run draws.check_history again and review its result.',
+  history_original_unavailable: 'The filed original for this Draw is not available: its file is missing or does not match its SHA-256. Nothing was changed.',
+  draw_transferred_original: 'This Draw was carried from earlier records. Projects did not make its paper, so open its filed original instead.',
   estimate_not_accepted: 'This job is still a Prospect. Accept its estimate before creating Draws.',
   cost_plus_markup_exact: 'Cost-Plus terms keep markups with at most two decimal places. Keep a line with a finer markup on Fixed-Price terms, or set its markup to at most two decimal places. Nothing was saved.',
   estimate_incomplete: 'The estimate is not ready to accept. Every line needs an amount, and the job needs a customer and site.',

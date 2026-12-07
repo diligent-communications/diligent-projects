@@ -358,6 +358,10 @@ A job whose Draws have been opened can reopen from its device copy while the loc
 | `draws.read_bill_document` | read | Vendor bills: file | `POST /api/operations/draws.read_bill_document` (the app) | `projects draws.read_bill_document` | `draws_read_bill_document` |
 | `draws.unresolved_costs` | read | Vendor bills: unresolved | `POST /api/operations/draws.unresolved_costs` | `projects draws.unresolved_costs` | `draws_unresolved_costs` |
 | `draws.history` | read | Agents only for now | `POST /api/operations/draws.history` | `projects draws.history` | `draws_history` |
+| `draws.keep_history_original` | write | Agents only (owner) | `POST /api/operations/draws.keep_history_original` | `projects draws.keep_history_original` | `draws_keep_history_original` |
+| `draws.check_history` | read | Agents only | `POST /api/operations/draws.check_history` | `projects draws.check_history` | `draws_check_history` |
+| `draws.import_history` | write | Agents only (owner) | `POST /api/operations/draws.import_history` | `projects draws.import_history` | `draws_import_history` |
+| `draws.read_history_original` | read | Draws: a carried Draw's Packet view, Open or Download a filed original | `POST /api/operations/draws.read_history_original` (the app) | `projects draws.read_history_original` | `draws_read_history_original` |
 
 **Finish and reopen a fixed-price bid line.** Read `draws.line_finish_quote` with the saved `drawId` and `lineId`. Show the owner the quoted `confirmedCents` and action. For the confirmed action, send the same IDs, `confirmedCents`, `confirmedRevision` as both the confirmation revision and `baseRevision`, and a `requestId`. Keep the entire request unchanged for an uncertain save. If the saved revision or amount has changed, read a new quote and get confirmation again.
 
@@ -378,6 +382,21 @@ Finishing moves the original bid less issued billing and every saved draft amoun
 `draws.get_book` includes the register with `billedCents` and `leftToBillCents` for each order. Draft capacity is null and a void order has zero left. `draws.get_draw` includes each row's `changeOrderId`, `pricing` and `ceilingCents`, and `totals.charges` lists the nonzero amounts that make up the gross Draw charge. `totals.invoiceCharges` gives the grouped before-tax figures by kind and Tax choice. `invoiceLines` gives the named rows printed on the invoice. The Change orders band holds the add row and opens the change order pane.
 
 A v2 packet freezes each approved order's approval, document name and fingerprint, and billing figures. Its nonzero charges print on the Draw invoice. An earlier v1 packet keeps its saved digest and the invoice's two original charge kinds.
+
+### Carrying Draw history
+
+A job whose Draws were submitted before Projects can carry them into a new Draw book. The transfer keeps each Draw's ID, number, submitted date, billed cents, earlier versions and filed original exactly as declared. It makes no invoice, signing, acceptance date, waiver or new paper. The transfer is for synthetic or separately approved records only.
+
+1. Import the estimate with `estimate.import`, and note its saved `revision`.
+2. Keep every filed original with `draws.keep_history_original`: `jobId`, `sha256`, `byteLength` and `documentBase64`. Files are stored by SHA-256, and keeping the same file again answers `alreadyKept: true`.
+3. Read `draws.check_history` with `jobId`, `expectedEstimateRevision` and `history`. It checks the whole declared history and writes nothing. It returns `historyDigest` and `expected`, which shows per-line approved, billed, draft and left cents, each Draw's totals and prior billing, the tax difference from a rebuild, and the next working Draw with its issue blockers. Show this to the owner.
+4. Send `draws.import_history` with the same `history`, `expectedEstimateRevision`, the reviewed `historyDigest` as `reviewedDigest`, and a `requestId`. It writes the book once. The same request replays, and a different history under the same `requestId` is refused with `request_id_reused`.
+
+Only `taxBasis: "line_amounts_include_tax"`, one tax rate matching the estimate, and `sourceAcceptedOn: null` are supported. Grouped and Cost-Plus lines, Final Draws, negative amounts and a changing tax rate are refused with `history_unsupported`. Other refusals name the problem: `history_draw_numbers`, `history_lines`, `history_totals`, `history_over_approved`, `history_change_order`, `history_date`, `history_original` (with `reason` `missing`, `damaged` or `size`), `history_job_changed` (a different saved estimate revision), `history_review_changed` (the history no longer matches the reviewed digest) and `book_exists`. A refused import writes nothing.
+
+A Draw's `approvedThen` lists every estimate line or is left out; a partial list is refused with `history_lines` (`reason: approved_then_incomplete`), because it would mix that date's approvals with today's. Left out, the Draw is checked against today's approvals. Billing through each Draw must stay within the approvals in force on its date, the change orders approved by then and the pool funded then (`history_over_approved`, `reason: over_approved_then` or `over_funded_then`).
+
+A carried Draw has no invoice. `draws.reprint_packet` refuses it with `draw_transferred_original`, `paper.draw` with `paper_not_kept`, and `draws.reopen_draw` with `invoice_not_void`. Read its filed original with `draws.read_history_original` (`jobId`, `drawId`, and an earlier version's `sha256`). A missing or damaged file is refused with `history_original_unavailable` and is never shown. The estimate history records the transfer as an `accepted` event with `transferred: true`; its `at` is the transfer time, not an acceptance date. A later `estimate.accept` keeps the carried approved cents of unchanged lines. It refuses with `estimate_line_billed` when a carried line with billing would be recalculated: a changed price, tax choice or tax rate. The new acceptance's proposal and contract print the estimate's own figures, while the Draw book keeps the carried cents. In the synthetic Cedar job, the proposal shows roof at $6,495.00 and Draws show $6,494.99 approved. The carried Draws and their originals stay as they were. The next working Draw still needs a signed contract and the usual issue checks.
 
 ### Draw invoices
 

@@ -85,7 +85,7 @@ export function EstimateUnlockSettings({ jobId, lock, onChange }: {
           <ul>
             {[...lock.history].reverse().map((event, index) => (
               <li key={index}>
-                {event.kind === 'accepted' ? (event.estimateRevision === null ? 'Accepted' : `Accepted revision ${event.estimateRevision}`) : `Unlocked · ${event.reason}`}
+                {event.kind === 'accepted' ? acceptedText(event) : `Unlocked · ${event.reason}`}
                 {' · '}{event.actor.label ?? (event.actor.kind === 'person' ? 'Person' : 'Agent')}
                 {' · '}<time dateTime={event.at}>{new Date(event.at).toLocaleString()}</time>
               </li>
@@ -95,4 +95,10 @@ export function EstimateUnlockSettings({ jobId, lock, onChange }: {
       </div>
     </section>
   );
+}
+
+/** An acceptance line, or the history transfer line: a transfer records no acceptance date, so it never reads as one. */
+function acceptedText(event: Extract<EstimateLockStatus['history'][number], { kind: 'accepted' }>): string {
+  if (event.transferred) return event.estimateRevision === null ? 'Draws carried from earlier records' : `Draws carried from earlier records on revision ${event.estimateRevision}`;
+  return event.estimateRevision === null ? 'Accepted' : `Accepted revision ${event.estimateRevision}`;
 }
