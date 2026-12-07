@@ -5,7 +5,7 @@ import { newRequestId } from './client.ts';
 import { customerDrawsActive, customerDrawSources, maxCustomerDrawDescriptionLength, validateCustomerDrawPurchase, type CustomerDrawCommand, type RecordCustomerDraw } from './customer-draws.ts';
 import type { Apply } from './draws-screen-shared.ts';
 import { customerDrawUsage } from './engine.ts';
-import { DrawsError, errorMessage, formatMoney, localBusinessDate, parseMoney, type DrawBook } from './model.ts';
+import { DrawsError, errorMessage, formatMoney, isBillingHeld, localBusinessDate, parseMoney, type DrawBook } from './model.ts';
 
 type PurchaseForm = {
   customerDrawId: string;
@@ -32,6 +32,7 @@ export function CustomerDraws({ book, revision, owner, blocked, busy, apply, vis
   const selector = useRef<HTMLSelectElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const focusBack = useRef<HTMLElement | null>(null);
+  const held = isBillingHeld(book);
   const entries = book.customerDraws ?? [];
   const sources = customerDrawSources(book);
   const source = sources.find(({ sourceLineId }) => sourceLineId === form?.sourceLineId);
@@ -124,7 +125,7 @@ export function CustomerDraws({ book, revision, owner, blocked, busy, apply, vis
         <option value="" disabled>Add customer draw from…</option>
         {sources.map((item) => <option key={item.sourceLineId ?? ''} value={`:${item.sourceLineId ?? ''}`}>{item.label} · {formatMoney(item.availableCents)} available</option>)}
       </select>}
-      {owner && form && !purchaseSaved && !dialogOpen && !blocked && <button type="button" className="button" onClick={(event) => {
+      {owner && !held && form && !purchaseSaved && !dialogOpen && !blocked && <button type="button" className="button" onClick={(event) => {
         focusBack.current = event.currentTarget;
         setEditing(true);
       }}>Continue customer draw</button>}
@@ -133,7 +134,7 @@ export function CustomerDraws({ book, revision, owner, blocked, busy, apply, vis
       {entries.map((entry) => <li key={entry.customerDrawId}>
         <strong>{formatMoney(entry.amountCents)}</strong> <span>{entry.sourceLabel}</span> <span>{entry.description}</span>
         <time dateTime={entry.date}>{displayDate(entry.date)}</time>
-        {entry.reversal ? <span>Reversed {displayDate(entry.reversal.at)}</span> : owner && <button type="button"
+        {entry.reversal ? <span>Reversed {displayDate(entry.reversal.at)}</span> : owner && !held && <button type="button"
           className="button" disabled={busy || Boolean(blocked)} title={blocked} aria-label={`Reverse ${entry.description}`} onClick={(event) => {
             focusBack.current = event.currentTarget;
             setError(null);

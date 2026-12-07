@@ -12,6 +12,7 @@
  * a wrong one is voided and a corrected one issued under a new number that points back to it.
  */
 import { matchesInvoiceQuery } from '../src/billing/invoice-search.ts';
+import { isBillingHeld } from '../src/draws/model.ts';
 import { invoicePaper } from '../src/documents/invoice-paper.ts';
 import { createHash } from 'node:crypto';
 import { buildStandaloneFace, checkInvoiceIssueDate, emptyDraft, faceDigest, invoiceLineAmount, invoiceTotals, issueBlockers, putLine, removeLine, requireDraft, verifyFace } from '../src/billing/engine.ts';
@@ -833,6 +834,11 @@ const issueInvoice = writeOperation(
     requireDraft(invoice);
     checkBase('invoice', invoice.revision, input.baseRevision);
     const { draft } = invoice;
+    // A job whose Draw history was carried with its contract and funding basis unsettled takes no new invoice either.
+    const heldBook = draft.jobId ? drawsStoreFor(context.store).read(draft.jobId)?.book : undefined;
+    if (heldBook && isBillingHeld(heldBook)) {
+      throw new BillingError('carried_billing_held', { jobId: draft.jobId });
+    }
     const blockers = issueBlockers(draft);
     if (blockers.length > 0) throw new BillingError(blockers[0]!, { blockers });
     const customer = findCustomer(database, draft.customerId as string);

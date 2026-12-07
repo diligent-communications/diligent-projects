@@ -58,9 +58,10 @@ function HelperWord({ overridden, manualLabel = 'Manual cost', quiet = false }: 
   return overridden ? <span className="status-word tone-red">{manualLabel}</span> : <span className={quiet ? "visually-hidden" : "helper-word"}>Calculated</span>;
 }
 
-export function EstimateHeaderFacts({ draft, locked, previouslyAccepted = false, onChange }: {
+export function EstimateHeaderFacts({ draft, locked, billingHeld = false, previouslyAccepted = false, onChange }: {
   draft: EstimateDraft;
   locked: boolean;
+  billingHeld?: boolean;
   previouslyAccepted?: boolean;
   onChange: (recipe: (draft: EstimateDraft) => EstimateDraft) => void;
 }) {
@@ -82,7 +83,9 @@ export function EstimateHeaderFacts({ draft, locked, previouslyAccepted = false,
     <EstimatePercentFact label={taxRateBps === null ? 'Tax rate not set' : `Tax ${formatMarkup(taxRateBps)}`}
       inputLabel="Tax rate" bps={taxRateBps} locked={locked}
       saveValue={(value) => onChange((current) => applyEstimateEdit(current, { kind: 'taxRate', value }))} />
-    {locked ? <a href="#/settings/estimates">Accepted, locked</a>
+    {billingHeld && locked ? <a href="#/settings/estimates">Historic estimate · billing held</a>
+      : billingHeld && previouslyAccepted ? <span>Unlocked · billing held</span>
+      : locked ? <a href="#/settings/estimates">Accepted, locked</a>
       : previouslyAccepted ? <span>Unlocked</span> : null}
     <span className="estimate-item-count">{items.length} {items.length === 1 ? 'item' : 'items'}</span>
     <span className="estimate-head-figures head-figure" role="group" aria-label={incompleteCount ? 'Partial estimate amounts' : 'Estimate amounts'}>

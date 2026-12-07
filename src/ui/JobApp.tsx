@@ -40,6 +40,16 @@ import { jobHref, routeFromHash, type JobRoute, type Route } from '../shell/rout
 import { estimateStatus, removeStatusItem, setStatusItem } from '../shell/status';
 
 
+export function estimateLockFooterLabel(estimateLock: { locked: boolean; billingHeld?: boolean } | null | undefined): string {
+  if (estimateLock?.locked === true) {
+    return estimateLock.billingHeld ? 'Historic estimate · billing held' : 'Accepted estimate';
+  }
+  if (estimateLock) {
+    return estimateLock.billingHeld ? 'Unlocked working copy · billing held' : 'Unlocked working copy';
+  }
+  return 'Acceptance status unavailable';
+}
+
 const template = freezeTemplate(templateData as EstimateTemplate);
 
 const routeTitles: Record<Route['name'], string> = {
@@ -754,7 +764,7 @@ function JobWorkspace({ jobId, route, jobCount, jobStage, jobContractStage, init
   const onEstimateScreen = screen === 'estimate';
   const jobPage = screen === 'job';
   const amountLocked = estimateLock?.locked === true;
-  const lockLabel = amountLocked ? 'Accepted estimate' : estimateLock ? 'Unlocked working copy' : 'Acceptance status unavailable';
+  const lockLabel = estimateLockFooterLabel(estimateLock);
   // The job record's item shows on the screens that show that record: the Job page, Estimate and Preview.
   const jobRecordOpen = screen === 'job' || screen === 'estimate' || screen === 'preview';
   screenOpenRef.current = jobRecordOpen;
@@ -840,9 +850,11 @@ function JobWorkspace({ jobId, route, jobCount, jobStage, jobContractStage, init
           groupedItems={workingNames?.items.filter((item) => item.grouped)}
           hasOwnerItems={workingDraft?.lines.some((line) => line.ownerSupplied)}
           existingBook={drawsStanding?.kind === 'accepted' ? drawsStanding.state.book : undefined}
-          blocked={estimateLock.drawRevision !== null && drawsStanding?.kind !== 'accepted'
-            ? 'The saved Draw book is unavailable.'
-            : canPinPreview(record, unsavedEdit) ? null : 'Accept uses the estimate saved on the local API. Finish your edits and let it save first.'}
+          blocked={estimateLock.billingHeld
+            ? 'Billing on this job is held until a contract and funding basis is approved.'
+            : estimateLock.drawRevision !== null && drawsStanding?.kind !== 'accepted'
+              ? 'The saved Draw book is unavailable.'
+              : canPinPreview(record, unsavedEdit) ? null : 'Accept uses the estimate saved on the local API. Finish your edits and let it save first.'}
           onAccepted={() => {
             reloadDraws();
             const current = routeFromHash(window.location.hash);
@@ -898,7 +910,7 @@ function JobWorkspace({ jobId, route, jobCount, jobStage, jobContractStage, init
     </>,
     onEstimate ? estimateActions : jobActions,
     onPreview ? null : onEstimate ? 'Estimate' : 'Job',
-    onEstimate && screenDraft ? <EstimateHeaderFacts draft={screenDraft} locked={amountLocked} previouslyAccepted={Boolean(estimateLock?.history.length)} onChange={updateDraft} />
+    onEstimate && screenDraft ? <EstimateHeaderFacts draft={screenDraft} locked={amountLocked} billingHeld={Boolean(estimateLock?.billingHeld)} previouslyAccepted={Boolean(estimateLock?.history.length)} onChange={updateDraft} />
       : undefined,
   );
 }

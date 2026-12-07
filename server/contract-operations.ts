@@ -2,7 +2,7 @@ import {
   attachContractCopy, liveContractSigning, readContract, recordContractSigning, voidContractSigning,
   type ContractAcceptance,
 } from '../src/draws/contract.ts';
-import { DrawsError, type DrawBook } from '../src/draws/model.ts';
+import { DrawsError, isBillingHeld, messageForCode, type DrawBook } from '../src/draws/model.ts';
 import { ownerContractAmounts } from '../src/draws/owner-items.ts';
 import {
   baseRevisionField, idPattern, jobIdField, OperationFailure, readJobOrThrow, writeFields,
@@ -47,6 +47,7 @@ const copyFields = {
 } satisfies Record<string, FieldSchema>;
 
 function attachCopy(book: DrawBook, acceptance: ContractAcceptance, context: DrawsContext, input: Record<string, unknown>) {
+  if (isBillingHeld(book)) throw new DrawsError('carried_billing_held');
   const metadata = input.document as Record<string, unknown> | undefined;
   if (input.documentBase64 === undefined || !metadata || Object.keys(metadata).some((key) => key !== 'fileName' && key !== 'mediaType')) {
     throw new DrawsError('document_invalid');
@@ -88,10 +89,10 @@ function writeOperation(
 }
 
 export const contractOperations: readonly OperationDefinition[] = [
-  readOperation('contract.read', 'Read contract standing', 'Read the current contract status, accepted estimate revision, packet digest and signing history.', {},
+  readOperation('contract.read', 'Read contract standing', 'Read the current contract status, accepted estimate revision, packet digest and signing history. On a job whose carried billing is held, billingHeld is true and billingHold explains the hold.', {},
     (record, acceptance) => ({ ...readContract(record?.book ?? null, acceptance),
       ...(record?.book.ownerItemAdjustments?.length ? { ownerContract: ownerContractAmounts(record.book) } : {}) })),
-  writeOperation('contract.record_signed', 'Record a contract signing', 'Record a customer’s signing of the latest accepted contract. Optionally bind exact packetDigest and contractPaperSha256 so a stale or damaged candidate cannot sign a different paper. A signed copy can be included now or attached later.', {
+  writeOperation('contract.record_signed', 'Record a contract signing', 'Record a customer’s signing of the latest accepted contract. Optionally bind exact packetDigest and contractPaperSha256 so a stale or damaged candidate cannot sign a different paper. A signed copy can be included now or attached later. Refused with carried_billing_held when carried billing is held.', {
     signedBy: { type: 'string', description: 'Name of the customer who signed, up to 200 characters.' },
     signedOn: { type: 'string', description: 'Actual signing date (YYYY-MM-DD), today or earlier.' },
     estimateRevision: { type: 'integer', minimum: 1, description: 'Accepted estimate revision the customer signed. If omitted, use the latest acceptance.' },
@@ -135,7 +136,7 @@ export const contractOperations: readonly OperationDefinition[] = [
     name: 'contract.keep_paper',
     tool: 'contract_keep_paper',
     title: 'Keep a verified contract PDF',
-    description: 'Compose, verify, and keep the immutable contract PDF (contract-composed v1) for the current locked estimate acceptance, bound by accepted revision, packet digest, and its kept proposal PDF. Refuses missing or sample setup, stale revisions, or duplicate keeps; replays the exact receipt by requestId.',
+    description: 'Compose, verify, and keep the immutable contract PDF (contract-composed v1) for the current locked estimate acceptance, bound by accepted revision, packet digest, and its kept proposal PDF. Refuses missing or sample setup, carried_billing_held when carried billing is held, stale revisions, or duplicate keeps; replays the exact receipt by requestId.',
     access: 'write',
     revisioned: true,
     idempotent: true,
@@ -163,7 +164,7 @@ export const contractOperations: readonly OperationDefinition[] = [
       const jobId = input.jobId as string;
       const requestId = input.requestId as string;
       const existing = draws.store.read(jobId);
-      if (existing && !ownValue(existing.journal, requestId) && existing.revision === input.baseRevision) {
+      if (existing && !isBillingHeld(existing.book) && !ownValue(existing.journal, requestId) && existing.revision === input.baseRevision) {
         const target = existing.book.acceptedPackets?.slice().reverse().find((item) => item.estimateRevision === input.estimateRevision);
         const alreadySigned = target && liveContractSigning(existing.book, {
           acceptedRevision: target.estimateRevision,
@@ -173,6 +174,9 @@ export const contractOperations: readonly OperationDefinition[] = [
         if (target?.proposalPaperStaged && !alreadySigned) finishProposalPaper(draws.store, jobId, target);
       }
       return revisionedWrite(context.store, draws, 'contract.keep_paper', input, (book) => {
+        if (isBillingHeld(book)) {
+          throw new DrawsRefusal('carried_billing_held', messageForCode('carried_billing_held'), { jobId });
+        }
         const job = readJobOrThrow(context.store, jobId);
         const lock = estimateLockState(context.store, draws.store.read(jobId), job);
         if (!lock.locked) {

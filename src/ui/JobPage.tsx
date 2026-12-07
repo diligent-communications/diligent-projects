@@ -62,18 +62,24 @@ function JobFacts({ snapshot, standing, stage, contractStage, schedule, onStart 
   const ownerAmounts = book?.ownerItemAdjustments?.length ? ownerContractAmounts(book) : null;
   const status = typeof schedule === 'object' ? schedule : null;
   const next = status?.next;
+  const held = Boolean(summary && 'billingHeld' in summary);
   return <nav className="job-facts no-print" aria-label="Job facts">
-    <Fact label="Stage" href={contract ? drawsHref : estimateHref}>{stageText(stage) ?? 'Unavailable'}</Fact>
+    <Fact label="Stage" href={contract ? drawsHref : estimateHref}>{held && stage === 'accepted' ? 'Historic estimate · held' : stageText(stage) ?? 'Unavailable'}</Fact>
     {contract ? <>
       {ownerAmounts && <>
         <Fact label={ownerContractLabel(ownerAmounts.basis)} href={jobHref(jobId, 'preview')}>{money(ownerAmounts.signedCents)}</Fact>
         <Fact label={operativeContractLabel} href={drawsHref}>{money(ownerAmounts.operativeCents)}</Fact>
       </>}
-      <Fact label={ownerAmounts ? workingDrawAllocationLabel : 'Contract'} href={drawsHref}>{money(summary?.contractCents)}</Fact>
-      <Fact label="Billed" href={drawsHref}>{money(summary?.billedCents)}
-        {summary?.contractCents != null && summary.contractCents > 0 ? ` (${Math.round(summary.billedCents / summary.contractCents * 100)}%)` : ''}
-      </Fact>
-      <Fact label="Left" href={drawsHref}>{money(summary?.leftCents)}</Fact>
+      {summary && 'billingHeld' in summary ? <>
+        <Fact label="Billing" href={drawsHref}>Held</Fact>
+        <Fact label="Billed to date" href={drawsHref}>{money(summary.billedCents)}</Fact>
+      </> : <>
+        <Fact label={ownerAmounts ? workingDrawAllocationLabel : 'Contract'} href={drawsHref}>{money(summary?.contractCents)}</Fact>
+        <Fact label="Billed" href={drawsHref}>{money(summary?.billedCents)}
+          {summary?.contractCents != null && summary.contractCents > 0 ? ` (${Math.round(summary.billedCents / summary.contractCents * 100)}%)` : ''}
+        </Fact>
+        <Fact label="Left" href={drawsHref}>{money(summary?.leftCents)}</Fact>
+      </>}
     </> : <Fact label="Estimate" href={estimateHref} disabled={figures.kind === 'no-estimate' && !detailsReady(snapshot)}
       onClick={figures.kind === 'no-estimate' ? (event) => {
         event.preventDefault();

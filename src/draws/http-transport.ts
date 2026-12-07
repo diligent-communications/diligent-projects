@@ -10,7 +10,7 @@ import type { Customer } from '../billing/model.ts';
 import { readBilling, type InvoiceRow, type Reprint, type SettingsView } from '../billing/http-transport.ts';
 import type { EstimateDraft } from '../estimate/model.ts';
 import type { Packet } from '../jobs/packet.ts';
-import type { DrawBook, DrawPricing, EstimateLockEvent } from './model.ts';
+import type { DrawBook, DrawPricing, EstimateLockEvent, HistoryTransfer } from './model.ts';
 import { sha256HexBytes } from './packet.ts';
 import { browserDrawsDraftStorage } from './draft-storage.ts';
 import { adoptNewerServer, canRunOnline, localFromServer, type DrawsBase } from './offline-draft.ts';
@@ -88,6 +88,8 @@ export type AcceptanceEntry = { estimateRevision: number; packetDigest: string; 
 
 export type EstimateLockStatus = {
   locked: boolean;
+  billingHeld?: true;
+  billingHold?: NonNullable<HistoryTransfer['billingHold']>;
   canSetOwnerItems?: boolean;
   canAdjustOwnerItems?: boolean;
   acceptedRevision: number | null;

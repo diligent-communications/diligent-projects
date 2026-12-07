@@ -83,6 +83,7 @@ import {
   mediaTypePattern,
 } from '../src/jobs/limits.ts';
 import { readContract } from '../src/draws/contract.ts';
+import { isBillingHeld } from '../src/draws/model.ts';
 import { buildPacket, contractorChargeLabel, detailsReady, packetAmountLabels } from '../src/jobs/packet.ts';
 import { canonicalJson, readEstimateSnapshot, type Actor, type JobDocument, type JobSnapshot, type JobWarranty, type SubmitResult } from '../src/jobs/revision.ts';
 import { findScheduleTemplate } from '../src/schedule/templates.ts';
@@ -1858,6 +1859,7 @@ export const estimateOperations: readonly OperationDefinition[] = [
         currentAcceptance,
         views: ['proposal', 'contract'],
         signed: signing.status,
+        ...(book && isBillingHeld(book) ? { billingHeld: true as const, billingHold: book.transfer!.billingHold! } : {}),
         packet,
         labels: { ...packetAmountLabels({ ...packet, contract: null }), contractorCharge: contractorChargeLabel(packet.contractorChargeCents) },
       };

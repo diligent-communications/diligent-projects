@@ -21,12 +21,12 @@ import { findChangeOrder, readChangeOrders } from '../src/draws/change-orders.ts
 import { acceptedDrawTaxRate, activeLineRelease, assertBookComputable, bookLineTaxChoices, contingencyLedger, costPlusEntries, customerDrawUsage, drawHelperRows, drawTotals, entryCents, findDraw, findLine, issueBlockers, lineFinishTransferCents, parseNewBook } from '../src/draws/engine.ts';
 import { customerDrawSources } from '../src/draws/customer-draws.ts';
 import { errorMessage } from '../src/draws/model.ts';
-import { changeOrdersCategoryId, checkedAdd, drawItemFields, DrawsError, drawsIdPattern, formatMoney, isDrawsId, localBusinessDate, maxBillDocumentBytes, maxChangeOrderScopeLength, maxLineNoteLength, messageForCode, type AcceptedEstimatePacket, type Actor, type BillDocument, type DrawAuthorization, type DrawBook, type DrawGroup, type DrawPricing, type DrawLine, type OwnerItemAdjustment } from '../src/draws/model.ts';
+import { changeOrdersCategoryId, checkedAdd, drawItemFields, DrawsError, drawsIdPattern, formatMoney, isBillingHeld, isDrawsId, isFiledOriginal, localBusinessDate, maxBillDocumentBytes, maxChangeOrderScopeLength, maxLineNoteLength, messageForCode, type AcceptedEstimatePacket, type Actor, type BillDocument, type DrawAuthorization, type DrawBook, type DrawGroup, type DrawPricing, type DrawLine, type OwnerItemAdjustment } from '../src/draws/model.ts';
 import { buildDraftPacketPreview, reprintPacket, sha256Hex, sha256HexBytes, verifyPacket } from '../src/draws/packet.ts';
 import { isTransferredDraw } from '../src/draws/history-transfer.ts';
 import { checkedContractDocument } from '../src/draws/contract.ts';
 import { applyOwnerItemAdjustment, ownerContractAmounts, ownerItemHostDays } from '../src/draws/owner-items.ts';
-import { drawJobSummary, lineFinish, wholeJobFigures } from '../src/draws/sheet-figures.ts';
+import { drawJobSummary, heldHistoryView, lineFinish, wholeJobFigures } from '../src/draws/sheet-figures.ts';
 import { lookupBills, preflightBill, suggestMatches, unresolvedBills } from '../src/draws/vendor-bills.ts';
 import { acceptedLineMarkup, emptyAllowanceItems, estimateProjectCost, estimateRows, formatCents, groupedEstimateAmounts, maxUnlockReasonLength, projectLine, readEstimateDraft, type StructuredEstimate } from '../src/estimate/model.ts';
 import { canonicalJson } from '../src/jobs/revision.ts';
@@ -1195,6 +1195,7 @@ function ownerAcceptanceJob<T extends Pick<StoredJob, 'snapshot'>>(jobs: JobStor
 
 function ownerItemPlan(jobs: JobStore, record: DrawsRecord, lineId: string, action: OwnerItemAdjustment['action']) {
   const { book } = record;
+  if (isBillingHeld(book)) throw new DrawsError('carried_billing_held');
   const job = readJobOrThrow(jobs, book.jobId);
   const { locked, acceptedRevision } = estimateLockState(jobs, record, job);
   const frozen = locked && readAcceptedEstimatePacket(book, acceptedRevision);
@@ -1366,6 +1367,9 @@ const acceptEstimate: OperationDefinition = {
     const existing = context.store.read(jobId);
     const request = writeRequest(context, 'estimate.accept', input);
     const accept = (current?: DrawBook): DrawsChange => guarded(() => {
+      if (current && isBillingHeld(current)) {
+        throw new DrawsRefusal('carried_billing_held', messageForCode('carried_billing_held'), { jobId });
+      }
       const job = readJobOrThrow(operationContext.store, jobId);
       const lock = estimateLockState(operationContext.store, existing, job);
       if (lock.locked) throw new DrawsRefusal('book_exists', 'This estimate is already accepted. Unlock it in Settings before accepting again.');
@@ -1547,8 +1551,9 @@ const readEstimateLock: OperationDefinition = {
       ? ownerAcceptanceJob(context.store, saved, record, frozen.ownerAdjustmentCount) : saved;
     return {
       ...lock,
+      ...(record && isBillingHeld(record.book) ? { billingHeld: true as const, billingHold: record.book.transfer!.billingHold! } : {}),
       canSetOwnerItems: context.owner === true && record === null,
-      canAdjustOwnerItems: context.owner === true && lock.locked && frozen?.packet.schema === 'estimate-packet/v2'
+      canAdjustOwnerItems: context.owner === true && lock.locked && (!record || !isBillingHeld(record.book)) && frozen?.packet.schema === 'estimate-packet/v2'
         && frozen.packet.contract.terms.pricing === 'fixed_price' && !frozen.packet.contract.terms.costPlusLines.length,
       drawRevision: record?.revision ?? null,
       contingencyCents: record?.book.contingency.fundedCents ?? null,
@@ -1677,6 +1682,7 @@ const finishInvoice: OperationDefinition = {
     const { book, revision } = readRecord(operationContext.store, context.store, input.jobId as string);
     const drawId = input.drawId as string;
     try {
+      if (isBillingHeld(book)) throw new DrawsRefusal('carried_billing_held', messageForCode('carried_billing_held'), { jobId: book.jobId, drawId });
       const draw = findDraw(book, drawId);
       if (draw.status !== 'issued') throw new DrawsRefusal('draw_not_issued');
       if (draw.issue?.invoiceId !== input.invoiceId) throw new DrawsRefusal('draw_invoice_changed');
@@ -1713,7 +1719,7 @@ export const drawsOperations: readonly OperationDefinition[] = [
   readOperation(
     'draws.get_book',
     'Read the Draw book',
-    'Read the Draw book, including the host business day of each owner-item change (ownerItemDays, derived, not stored), each Cost-Plus cost entry and its counted gross, markup, Tax choice and rate when priced, accepted line items and category codes when saved, its revision, the job summary (contractCents, billedCents and leftCents), the Contingency balance, each change order with billedCents and leftToBillCents, and the invoice of each issued Draw. An invoice status of missing can be finished with draws.finish_invoice. A job whose estimate is not accepted is refused with estimate_not_accepted.',
+    'Read the Draw book, including the host business day of each owner-item change (ownerItemDays, derived, not stored), each Cost-Plus cost entry and its counted gross, markup, Tax choice and rate when priced, accepted line items and category codes when saved, its revision, the job summary (contractCents, billedCents and leftCents), the Contingency balance, each change order with billedCents and leftToBillCents, and the invoice of each issued Draw. On a job whose carried billing is held, summary.contractCents and leftCents are null with billingHeld true, and heldHistory gives billed to date (submitted, not payments) and the archived figures kept apart as archived, approved and pending. An invoice status of missing can be finished with draws.finish_invoice. A job whose estimate is not accepted is refused with estimate_not_accepted.',
     "Draws (with each issued Draw's invoice number and status); Billing: Reopen Draw N reads its revision",
     {},
     (record, _input, context) => ({
@@ -1721,6 +1727,7 @@ export const drawsOperations: readonly OperationDefinition[] = [
       ...(record.book.ownerItemAdjustments?.length ? { ownerContract: ownerContractAmounts(record.book), ownerItemDays: ownerItemHostDays(record.book) } : {}),
       costEntries: costPlusEntries(record.book),
       summary: drawJobSummary(record.book),
+      ...(isBillingHeld(record.book) ? { heldHistory: heldHistoryView(record.book) } : {}),
       customerDrawSources: context.lineTransferOwner ? customerDrawSources(record.book) : [],
       changeOrders: readChangeOrders(record.book),
       contingency: contingencyLedger(record.book),
@@ -1731,7 +1738,7 @@ export const drawsOperations: readonly OperationDefinition[] = [
   readOperation(
     'draws.get_draw',
     'Read one Draw',
-    'Read one Draw with accepted item details, including grouped rows with approved cents and taxable gross cents, Note, Final and Difference on each Draw Helper row, whole-job figures, Draw totals, Cost-Plus costs and prices, issue blockers, invoice lines and status, and invoices voided before a reopen.',
+    'Read one Draw with accepted item details, including grouped rows with approved cents and taxable gross cents, Note, Final and Difference on each Draw Helper row, whole-job figures, Draw totals, Cost-Plus costs and prices, issue blockers, invoice lines and status, and invoices voided before a reopen. On a job whose carried billing is held, the whole-job figures are null and heldHistory states that its line limits and balances are computed, not available to bill.',
     'Draws sheet and the Draw Helper pane',
     { drawId: drawIdField },
     (record, input, context) => {
@@ -1747,6 +1754,7 @@ export const drawsOperations: readonly OperationDefinition[] = [
         costEntries: costPlusEntries(record.book),
         helperRows: rows.map((row) => ({ ...row, ...lineFinish(row), ...drawItemFields(lines.get(row.lineId) ?? {}) })),
         wholeJob: wholeJobFigures(record.book, rows),
+        ...(isBillingHeld(record.book) ? { heldHistory: heldHistoryView(record.book) } : {}),
         totals: drawTotals(record.book, drawId),
         blockers: issueBlockers(record.book, drawId),
         contingency: contingencyLedger(record.book),
@@ -1757,6 +1765,9 @@ export const drawsOperations: readonly OperationDefinition[] = [
     const draw = findDraw(record.book, input.drawId as string);
     if (isTransferredDraw(draw)) {
       const { drawNumber, original } = draw.issue!;
+      if (!isFiledOriginal(original)) {
+        throw new DrawsRefusal('draw_transferred_original', `Draw ${drawNumber} was carried from earlier records, so Projects has no packet of its own to reprint. The source records hold no original for revision ${original!.sourceRevision}, and Projects makes none in its place.`, { drawId: draw.drawId, drawNumber, originalUnavailable: true, sourceRevision: original!.sourceRevision });
+      }
       throw new DrawsRefusal('draw_transferred_original', `Draw ${drawNumber} was carried from earlier records, so Projects has no packet of its own to reprint. Its filed original is ${original!.fileName} (SHA-256 ${original!.sha256}); read it with draws.read_history_original.`, { drawId: draw.drawId, drawNumber, fileName: original!.fileName, sha256: original!.sha256 });
     }
     return reprintPacket(record.book, draw.drawId);

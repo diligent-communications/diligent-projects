@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { Window } from 'happy-dom';
 import { act, createElement } from 'react';
 import { createServer, type ViteDevServer } from 'vite';
-import { cedarEstimateImport, cedarHistory, cedarJobId, files } from '../../checks/history-transfer-fixture.ts';
+import { cedarEstimateImport, cedarGrossHistory, cedarHistory, cedarJobId, files, grossOnlyFiles } from '../../checks/history-transfer-fixture.ts';
 import { drawsStoreFor } from '../../server/draws-store.ts';
 import { createJobStore } from '../../server/job-store.ts';
 import { runOperation, type OperationAnswer } from '../../server/operations.ts';
@@ -51,17 +51,16 @@ function ok(answer: OperationAnswer) {
 }
 
 /** A disposable store holding the transferred synthetic Cedar book, and a fetch that answers through the real catalog. */
-function seed(t: TestContext) {
+function seed(t: TestContext, history: Record<string, any> = cedarHistory(), kept: readonly (keyof typeof files)[] = Object.keys(files)) {
   const directory = mkdtempSync(join(tmpdir(), 'projects-carried-original-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const store = createJobStore(directory);
   const run = (name: string, input: Record<string, unknown>) =>
     runOperation(store, name, input, { kind: 'agent', label: 'Synthetic transfer agent' }, () => '2026-12-06T12:00:00.000Z', () => '2026-12-06', true);
   const revision = ok(run('estimate.import', cedarEstimateImport())).revision as number;
-  for (const file of Object.values(files)) {
+  for (const file of kept.map((name) => files[name]!)) {
     ok(run('draws.keep_history_original', { jobId: cedarJobId, sha256: file.document.sha256, byteLength: file.document.byteLength, documentBase64: file.bytes.toString('base64') }));
   }
-  const history = cedarHistory();
   const reviewedDigest = ok(run('draws.check_history', { jobId: cedarJobId, expectedEstimateRevision: revision, history })).historyDigest;
   ok(run('draws.import_history', { jobId: cedarJobId, requestId: 'import-1', expectedEstimateRevision: revision, reviewedDigest, history }));
   const calls: string[] = [];
@@ -133,4 +132,26 @@ test('a missing filed original shows the server’s exact refusal and nothing is
   await press(host, 'Download cedar-d1.pdf');
   assert.equal(host.querySelector('[role="alert"]')?.textContent, 'The filed original cedar-d1.pdf of Draw 1 is not stored. Restore it from a backup.');
   assert.equal(opened.mock.callCount(), 0);
+});
+
+test('a Draw carried without its original says so, offers nothing to open, and states its missing tax split', async (t) => {
+  const { book, calls } = seed(t, cedarGrossHistory(), grossOnlyFiles);
+  t.mock.method(URL, 'createObjectURL', () => assert.fail('no substitute file is shown'));
+  const first = await render(t, book, 'draw-1');
+  const text = first.textContent ?? '';
+  assert.match(text, /The source records hold no original for this submission, so none is shown/);
+  assert.match(text, /Its tax split was not stated in the source records; only its total is carried\./);
+  const rows = [...first.querySelectorAll('.draws-carried-files > li')].map((row) => row.textContent);
+  assert.deepEqual(rows, ['As submitted9/15/2026 · $5,799.00No original in the source records · synthetic-rev-d1']);
+  assert.equal(first.querySelectorAll('button').length, 0, 'nothing to open or download');
+  assert.equal(first.querySelector('.paper-preview'), null, 'no Projects-made packet is drawn');
+
+  // Draw 2: its filed original still opens; its earlier version without a file is listed and marked.
+  const second = await render(t, book, 'draw-2');
+  const listed = [...second.querySelectorAll('.draws-carried-files > li')].map((row) => row.textContent);
+  assert.match(listed[0]!, /As submitted.*cedar-d2\.pdf/);
+  assert.equal(listed[1], 'Earlier version10/10/2026 · $7,800.00No original in the source records · synthetic-rev-d2-v1');
+  assert.deepEqual([...second.querySelectorAll('button')].map((button) => button.getAttribute('aria-label')), ['Open cedar-d2.pdf', 'Download cedar-d2.pdf']);
+  assert.match(second.textContent ?? '', /Its tax split was not stated/);
+  assert.deepEqual(calls, []);
 });

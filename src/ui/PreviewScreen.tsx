@@ -165,8 +165,10 @@ export function PreviewScreen({
   );
   const keptAcceptedProposal = view === 'proposal' && !!lock?.locked && expectedKeptSha !== null;
   const needProposalPaper = view === 'proposal' && (working || keptAcceptedProposal);
-  const composedContract = contractView && !!lock?.locked && expectedKeptSha !== null && !liveUnboundSigning;
+  const billingHeld = Boolean(lock?.billingHeld);
+  const composedContract = contractView && !!lock?.locked && expectedKeptSha !== null && !liveUnboundSigning && (!billingHeld || expectedContractSha !== null);
   const keptContract = composedContract && expectedContractSha !== null;
+  const heldContractBlocked = contractView && billingHeld && !keptContract;
   const standingReadyForUnkeptDraft = keptContract || (contractStandingChecked && Boolean(contractStanding));
   const standingUnavailableForUnkeptDraft = composedContract && !keptContract && contractStandingChecked && !contractStanding;
   const acceptanceKey = `${jobId}:${revision ?? ''}:${expectedDigest ?? ''}`;
@@ -340,8 +342,8 @@ export function PreviewScreen({
 
   const readFailed = checked && attempt?.failed;
   const packet = wrongPacket || (readFailed && pinned?.revision !== revision) ? null : pinned?.packet;
-  const lockLabel = lock?.locked ? 'Accepted estimate'
-    : lock ? lock.acceptedRevision === null ? 'Not accepted' : 'Unlocked working copy' : 'Acceptance status unavailable';
+  const lockLabel = lock?.locked ? (billingHeld ? 'Historic estimate · billing held' : 'Accepted estimate')
+    : lock ? lock.acceptedRevision === null ? 'Not accepted' : (billingHeld ? 'Unlocked working copy · billing held' : 'Unlocked working copy') : 'Acceptance status unavailable';
   const laterEdits = !lock?.locked && pinned && !sameJobSnapshot(record.snapshot, pinned.snapshot);
   const digest = previewPacketDigest(packet);
   const sampleContract = view === 'contract' && !digest && packet?.contract?.wording.startsWith(`${sampleWordingNotice}\n`);
@@ -459,7 +461,7 @@ export function PreviewScreen({
     onKeep() { void handleKeepContract(); },
   } : null;
 
-  const canPrint = !condensedProposal && !useComposedContract && !!packet && !sampleContract;
+  const canPrint = !condensedProposal && !useComposedContract && !heldContractBlocked && !!packet && !sampleContract;
   const paperStatus = view === 'contract' && digest ? `Accepted estimate · ${digest}`
     : view === 'contract' && lock?.locked === false ? 'Not accepted' : lockLabel;
   const emptyState = readFailed || (currentVisit && !lock && baseRevision !== null) ? 'Preview needs the local API.'
@@ -506,22 +508,26 @@ export function PreviewScreen({
       {view === 'contract' && <ContractBar key={jobId} jobId={jobId} refreshKey={currentVisit?.key ?? 0}
         locked={lock?.locked ?? null} acceptedRevision={lock?.acceptedRevision ?? null}
         signingLock={signingLock}
-        paper={packet && !working ? {
+        paper={!heldContractBlocked && packet && !working ? {
           acceptedRevision: packet.revision,
           packetDigest: digest,
           ...(useComposedContract ? { contractPaperSha256: verifiedKeptContract?.sha256 ?? null } : {}),
         } : null}
-        verifiedPaper={signingLock && checked && attempt.verifiedPaper
+        verifiedPaper={!heldContractBlocked && signingLock && checked && attempt.verifiedPaper
           ? (useComposedContract
               ? (verifiedKeptContract ? { ...attempt.verifiedPaper, contractPaperSha256: verifiedKeptContract.sha256 } : null)
               : attempt.verifiedPaper)
           : null}
-        contractKeep={contractKeepControls}
+        contractKeep={heldContractBlocked ? null : contractKeepControls}
         onRefreshPreview={() => setFocus((count) => count + 1)}
         draft={recordDraft} setDraft={setRecordDraft} />}
       <div className="estimate-app preview-shell">
         {view === 'contract' && contractStanding?.data.ownerContract && <OwnerContractFacts amounts={contractStanding.data.ownerContract} />}
-        {condensedProposal ? (
+        {heldContractBlocked ? (
+          <p className="draws-meta" role="note" data-contract-held="">
+            Billing on this job is held until a contract and funding basis is approved, so no new contract is prepared or signed against this carried estimate.
+          </p>
+        ) : condensedProposal ? (
           proposalPaperError || displayedProposalPaper ? (
             <div className="draws-paper">
               {proposalPaperError ? (
