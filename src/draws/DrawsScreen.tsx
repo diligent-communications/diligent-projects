@@ -50,7 +50,7 @@ import { OwnerContractFacts, OwnerItemChangeLog } from './OwnerItemAdjustment.ts
 import { ownerContractAmounts, workingDrawAllocationLabel } from './owner-items.ts';
 import { useDocumentTitle } from '../ui/document-title.ts';
 import { contingencyLedger, drawHelperRows, drawTotals, issueBlockers, issuedDraws, lineFinishTransferCents, type DrawHelperRow } from './engine.ts';
-import { errorMessage, formatMoney, localBusinessDate, messageForCode, parseMoney, type Actor, type BillDocument, type Draw, type DrawBook } from './model.ts';
+import { errorMessage, formatMoney, isBillingHeld, localBusinessDate, messageForCode, parseMoney, type Actor, type BillDocument, type Draw, type DrawBook } from './model.ts';
 import { groupLinesForPacket } from './packet.ts';
 import { drawsStatus, removeStatusItem, setStatusItem, type StatusItem } from '../shell/status.ts';
 import { drawNoteProps, LineFields, PanelNote, sheetRowsFor } from './DrawsSheet.tsx';
@@ -473,6 +473,10 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
   function requestLineFinish(line: DrawHelperRow) {
     if (!draw || locked || busy) return;
     const current = stateRef.current;
+    if (isBillingHeld(current.book)) {
+      setError(messageForCode('carried_billing_held'));
+      return;
+    }
     const pendingBilling = current.book.draws.some(({ drawId: id }) =>
       ['amount', 'percent'].some((field) => drafts[draftKey(field, id, line.lineId)]?.state != null));
     if (issueDisabledReason || pendingBilling) {
@@ -743,7 +747,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
       row={paneLine}
       locked={locked}
       busy={busy}
-      lineFields={narrow ? <LineFields row={paneLine} drawId={draw.drawId} locked={locked} busy={busy} apply={apply} costPlusJob={costPlusJob} requestLineFinish={requestLineFinish} /> : null}
+      lineFields={narrow ? <LineFields row={paneLine} drawId={draw.drawId} locked={locked} busy={busy} apply={apply} costPlusJob={costPlusJob} requestLineFinish={requestLineFinish} finishHeld={isBillingHeld(book) && (paneLine.transfersOnFinish || Boolean(book.transfer?.closedLines?.some((entry) => entry.lineId === paneLine.lineId)))} /> : null}
       lineNote={<PanelNote {...drawNoteProps(draw, paneLine.lineId, locked, apply)} />}
       changeOrder={Boolean(paneOrder)}
       onUseSuggestion={(lineId) => apply({ type: 'apply_suggestion', drawId: draw.drawId, lineId })}

@@ -865,8 +865,15 @@ export function setLineNote(book: DrawBook, drawId: string, lineId: string, note
 /**
  * Set Done on a line outside the transfer rule, or reopen a legacy finished line with no recorded release.
  */
+export function isCarriedClosedLine(book: DrawBook, lineId: string): boolean {
+  return Boolean(book.transfer?.closedLines?.some((entry) => entry.lineId === lineId));
+}
+
 export function markLineDone(book: DrawBook, lineId: string, done: boolean): DrawBook {
   const line = findLine(book, lineId);
+  if (isBillingHeld(book) && (usesLineFinishTransfer(book, line) || isCarriedClosedLine(book, lineId))) {
+    throw new DrawsError('carried_billing_held');
+  }
   if (done && usesLineFinishTransfer(book, line)) {
     throw new DrawsError('line_finish_quote_required', { lineId });
   }
@@ -893,6 +900,7 @@ export function activeLineRelease(book: DrawBook, lineId: string) {
 
 /** Preview and save use the same saved Draw and ledger. */
 export function lineFinishTransferCents(book: DrawBook, drawId: string, lineId: string, finish: boolean): number {
+  if (isBillingHeld(book)) throw new DrawsError('carried_billing_held');
   findDraft(book, drawId);
   const line = findLine(book, lineId);
   if (!usesLineFinishTransfer(book, line)) throw new DrawsError('line_finish_ineligible', { lineId });
@@ -913,6 +921,7 @@ export function transferLineFinish(
 ): DrawBook {
   const { drawId, lineId, confirmedCents, confirmedRevision } = confirmation;
   if (context.lineTransferOwner !== true) throw new DrawsError('line_finish_owner_required');
+  if (isBillingHeld(book)) throw new DrawsError('carried_billing_held');
   if (confirmedRevision !== context.baseRevision) throw new DrawsError('line_finish_confirmation_stale', { confirmedRevision });
   const cents = lineFinishTransferCents(book, drawId, lineId, finish);
   if (cents !== confirmedCents) throw new DrawsError('line_finish_amount_changed', { lineId, confirmedCents, savedCents: cents });

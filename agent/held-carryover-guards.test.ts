@@ -79,6 +79,11 @@ function seedPineAndCedar(directory: string) {
     documentBase64: files.d2!.bytes.toString('base64'),
   }));
   const pineHistory = pineHeldHistory();
+  // Positive unused closed-line variant: carried closed p6 has 17000 unused and open p8 has 15000 unused.
+  pineHistory.draws[1].entries = pineHistory.draws[1].entries.map((entry: Record<string, any>) => entry.lineId === 'p6' ? { ...entry, currentCents: 80000 } : entry);
+  pineHistory.draws[1].customerChargeCents -= 20000;
+  pineHistory.draws[2].entries = pineHistory.draws[2].entries.map((entry: Record<string, any>) => entry.lineId === 'p8' ? { ...entry, currentCents: 80000 } : entry);
+  pineHistory.draws[2].customerChargeCents -= 20000;
   const pineDigest = ok<{ historyDigest: string }>(
     call('draws.check_history', { jobId: pineJobId, expectedEstimateRevision: pineRev, history: pineHistory }),
   ).historyDigest;
@@ -186,6 +191,14 @@ test('HTTP, CLI, and MCP refuse held signing (with and without copy), keep_paper
     ['draws.finish_invoice', { jobId: pineJobId, drawId: 'pine-draw-3', invoiceId: 'inv-synthetic-missing' }],
     ['billing.issue_invoice', { invoiceId: 'inv-pine-1', baseRevision: 3, requestId: 'http-inv-1', issueDate: today() }],
     ['draws.fund_contingency', { jobId: pineJobId, baseRevision: rev, requestId: 'http-fund-1', fundedCents: 40000 }],
+    ['draws.line_finish_quote', { jobId: pineJobId, drawId: 'pine-draw-4', lineId: 'p6' }],
+    ['draws.reopen_line', { jobId: pineJobId, baseRevision: rev, requestId: 'http-reopen-p6', drawId: 'pine-draw-4', lineId: 'p6', confirmedRevision: rev, confirmedCents: 0 }],
+    ['draws.finish_line', { jobId: pineJobId, baseRevision: rev, requestId: 'http-finish-p6', drawId: 'pine-draw-4', lineId: 'p6', confirmedRevision: rev, confirmedCents: 17000 }],
+    ['draws.finish_line', { jobId: pineJobId, baseRevision: rev, requestId: 'http-finish-p8', drawId: 'pine-draw-4', lineId: 'p8', confirmedRevision: rev, confirmedCents: 15000 }],
+    ['draws.mark_line_done', { jobId: pineJobId, baseRevision: rev, requestId: 'http-mark-p6-false', lineId: 'p6', done: false }],
+    ['draws.mark_line_done', { jobId: pineJobId, baseRevision: rev, requestId: 'http-mark-p6-true', lineId: 'p6', done: true }],
+    ['draws.record_customer_draw', { jobId: pineJobId, baseRevision: rev, requestId: 'http-cd-p8', customerDrawId: 'cd-http-1', sourceLineId: 'p8', amountCents: 5000, description: 'Synthetic held HTTP draw', date: today(), confirmedRevision: rev, confirmedAvailableCents: 15000 }],
+    ['draws.reverse_customer_draw', { jobId: pineJobId, baseRevision: rev, requestId: 'http-cd-rev', customerDrawId: 'cd-http-1', confirmedRevision: rev, confirmedCents: 5000 }],
     ['estimate.accept', { jobId: pineJobId, requestId: 'http-accept-1', contingencyCents: 40000 }],
   ];
   for (const [op, input] of httpCases) {
@@ -210,6 +223,12 @@ test('HTTP, CLI, and MCP refuse held signing (with and without copy), keep_paper
     ['paper.contract', ['paper.contract', '--api', api, '--jobId', pineJobId, '--out', contractOut]],
     ['paper.draw', ['paper.draw', '--api', api, '--jobId', pineJobId, '--drawId', 'pine-draw-4', '--out', drawOut]],
     ['draws.issue_draw', ['draws.issue_draw', '--api', api, '--jobId', pineJobId, '--baseRevision', String(rev), '--requestId', 'cli-issue-1', '--drawId', 'pine-draw-4', '--issueDate', today()]],
+    ['draws.line_finish_quote', ['draws.line_finish_quote', '--api', api, '--jobId', pineJobId, '--drawId', 'pine-draw-4', '--lineId', 'p6']],
+    ['draws.reopen_line', ['draws.reopen_line', '--api', api, '--jobId', pineJobId, '--baseRevision', String(rev), '--requestId', 'cli-reopen-p6', '--drawId', 'pine-draw-4', '--lineId', 'p6', '--confirmedRevision', String(rev), '--confirmedCents', '0']],
+    ['draws.finish_line', ['draws.finish_line', '--api', api, '--jobId', pineJobId, '--baseRevision', String(rev), '--requestId', 'cli-finish-p6', '--drawId', 'pine-draw-4', '--lineId', 'p6', '--confirmedRevision', String(rev), '--confirmedCents', '17000']],
+    ['draws.mark_line_done', ['draws.mark_line_done', '--api', api, '--jobId', pineJobId, '--baseRevision', String(rev), '--requestId', 'cli-mark-p6', '--lineId', 'p6', '--done', 'false']],
+    ['draws.record_customer_draw', ['draws.record_customer_draw', '--api', api, '--jobId', pineJobId, '--baseRevision', String(rev), '--requestId', 'cli-cd-p8', '--customerDrawId', 'cd-cli-1', '--sourceLineId', 'p8', '--amountCents', '5000', '--description', 'Synthetic held CLI draw', '--date', today(), '--confirmedRevision', String(rev), '--confirmedAvailableCents', '15000']],
+    ['draws.reverse_customer_draw', ['draws.reverse_customer_draw', '--api', api, '--jobId', pineJobId, '--baseRevision', String(rev), '--requestId', 'cli-cd-rev', '--customerDrawId', 'cd-cli-1', '--confirmedRevision', String(rev), '--confirmedCents', '5000']],
     ['billing.issue_invoice', ['billing.issue_invoice', '--api', api, '--invoiceId', 'inv-pine-1', '--baseRevision', '3', '--requestId', 'cli-inv-1', '--issueDate', today()]],
   ];
   for (const [label, args] of cliCases) {
@@ -232,6 +251,12 @@ test('HTTP, CLI, and MCP refuse held signing (with and without copy), keep_paper
     ['paper_contract', { jobId: pineJobId, preview: true }],
     ['paper_draw', { jobId: pineJobId, drawId: 'pine-draw-4' }],
     ['draws_issue_draw', { jobId: pineJobId, baseRevision: rev, requestId: 'mcp-issue-1', drawId: 'pine-draw-4', issueDate: today() }],
+    ['draws_line_finish_quote', { jobId: pineJobId, drawId: 'pine-draw-4', lineId: 'p6' }],
+    ['draws_reopen_line', { jobId: pineJobId, baseRevision: rev, requestId: 'mcp-reopen-p6', drawId: 'pine-draw-4', lineId: 'p6', confirmedRevision: rev, confirmedCents: 0 }],
+    ['draws_finish_line', { jobId: pineJobId, baseRevision: rev, requestId: 'mcp-finish-p6', drawId: 'pine-draw-4', lineId: 'p6', confirmedRevision: rev, confirmedCents: 17000 }],
+    ['draws_mark_line_done', { jobId: pineJobId, baseRevision: rev, requestId: 'mcp-mark-p6', lineId: 'p6', done: false }],
+    ['draws_record_customer_draw', { jobId: pineJobId, baseRevision: rev, requestId: 'mcp-cd-p8', customerDrawId: 'cd-mcp-1', sourceLineId: 'p8', amountCents: 5000, description: 'Synthetic held MCP draw', date: today(), confirmedRevision: rev, confirmedAvailableCents: 15000 }],
+    ['draws_reverse_customer_draw', { jobId: pineJobId, baseRevision: rev, requestId: 'mcp-cd-rev', customerDrawId: 'cd-mcp-1', confirmedRevision: rev, confirmedCents: 5000 }],
     ['billing_issue_invoice', { invoiceId: 'inv-pine-1', baseRevision: 3, requestId: 'mcp-inv-1', issueDate: today() }],
   ];
   for (const [tool, args] of mcpCases) {
@@ -264,8 +289,8 @@ test('HTTP, CLI, and MCP refuse held signing (with and without copy), keep_paper
     assert.equal(sha256(Buffer.from(b64, 'base64')), files.d2!.document.sha256);
   }
 
-  // 5. Ordinary unheld Cedar job still signs with copy, exports draft packet PDF, and issues Draw 4.
-  const cedarRev = drawsStoreFor(store).read(cedarJobId)!.revision;
+  // 5. Ordinary unheld Cedar job still signs with copy, performs line finish/reopen and customer-draw post/reverse, exports draft packet PDF, and issues Draw 4.
+  let cedarRev = drawsStoreFor(store).read(cedarJobId)!.revision;
   const cedarSign = await postOp(api, 'contract.record_signed', {
     jobId: cedarJobId, baseRevision: cedarRev, requestId: 'cedar-sign-1',
     signedBy: 'Synthetic Cedar Customer', signedOn: '2026-12-01',
@@ -273,11 +298,22 @@ test('HTTP, CLI, and MCP refuse held signing (with and without copy), keep_paper
   });
   assert.equal(cedarSign.status, 200);
   assert.equal(cedarSign.body.ok, true);
+  cedarRev = drawsStoreFor(store).read(cedarJobId)!.revision;
+  assert.equal((await postOp(api, 'draws.set_line_amount', { jobId: cedarJobId, baseRevision: cedarRev, requestId: 'cedar-lower-roof', drawId: 'draw-4', lineId: 'roof', currentCents: 100000 })).status, 200);
+  cedarRev = drawsStoreFor(store).read(cedarJobId)!.revision;
+  assert.equal((await postOp(api, 'draws.finish_line', { jobId: cedarJobId, baseRevision: cedarRev, requestId: 'cedar-finish-roof', drawId: 'draw-4', lineId: 'roof', confirmedRevision: cedarRev, confirmedCents: 49499 })).status, 200);
+  cedarRev = drawsStoreFor(store).read(cedarJobId)!.revision;
+  assert.equal((await postOp(api, 'draws.reopen_line', { jobId: cedarJobId, baseRevision: cedarRev, requestId: 'cedar-reopen-roof', drawId: 'draw-4', lineId: 'roof', confirmedRevision: cedarRev, confirmedCents: 49499 })).status, 200);
+  cedarRev = drawsStoreFor(store).read(cedarJobId)!.revision;
+  assert.equal((await postOp(api, 'draws.record_customer_draw', { jobId: cedarJobId, baseRevision: cedarRev, requestId: 'cedar-cd-1', customerDrawId: 'cd-cedar-http', sourceLineId: 'roof', amountCents: 5000, description: 'Synthetic Cedar draw', date: today(), confirmedRevision: cedarRev, confirmedAvailableCents: 49499 })).status, 200);
+  cedarRev = drawsStoreFor(store).read(cedarJobId)!.revision;
+  assert.equal((await postOp(api, 'draws.reverse_customer_draw', { jobId: cedarJobId, baseRevision: cedarRev, requestId: 'cedar-cd-rev', customerDrawId: 'cd-cedar-http', confirmedRevision: cedarRev, confirmedCents: 5000 })).status, 200);
+  cedarRev = drawsStoreFor(store).read(cedarJobId)!.revision;
   const cedarDraftPdf = await postOp(api, 'paper.draw', { jobId: cedarJobId, drawId: 'draw-4' });
   assert.equal(cedarDraftPdf.status, 200);
   assert.equal(cedarDraftPdf.body.ok, true);
   const cedarIssue = await postOp(api, 'draws.issue_draw', {
-    jobId: cedarJobId, baseRevision: cedarRev + 1, requestId: 'cedar-issue-1', drawId: 'draw-4', issueDate: today(),
+    jobId: cedarJobId, baseRevision: cedarRev, requestId: 'cedar-issue-1', drawId: 'draw-4', issueDate: today(),
   });
   assert.equal(cedarIssue.status, 200);
   assert.equal(cedarIssue.body.ok, true);

@@ -422,6 +422,7 @@ A Draw's `approvedThen` lists every estimate line or is left out; a partial list
   - `paper.draw` on a working draft is refused with `carried_billing_held` (HTTP 422) without preparing or writing a PDF.
   - `contract.record_signed` (including sign-and-attach), `contract.attach_signed_copy`, `contract.keep_paper`, and `paper.contract` (when no verified historic kept contract PDF exists) are refused with `carried_billing_held` (HTTP 422) before any supporting file or record is written.
   - `estimate.accept` and `draws.fund_contingency` are refused with `carried_billing_held` (HTTP 422); the billing hold cannot be escaped by re-accepting or funding.
+  - `draws.line_finish_quote`, `draws.finish_line`, `draws.reopen_line`, `draws.mark_line_done` (for fixed-price transfer lines and carried closed lines), `draws.record_customer_draw`, and `draws.reverse_customer_draw` are refused with `carried_billing_held` (HTTP 422), preserving carried closures and blocking operative Contingency or customer-draw balance movements (`customerDrawSources` is empty while held).
   - There is no release from the hold yet.
   - A complete history (every original kept, every split stated, nothing above) is not held and signs and bills as before.
 - **Reading a held job.**

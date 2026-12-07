@@ -427,3 +427,117 @@ test('a held job reads its archived figures as history, billed to date as submit
   assert.equal(typeof ordinaryDraw.wholeJob.leftCents, 'number');
   assert.equal('heldHistory' in ordinaryExpected, false);
 });
+
+test('held carryover preserves closures and blocks fixed-price finish/reopen and customer-draw balance movements while ordinary jobs stay unchanged', (t) => {
+  const { directory, store, pine } = setup(t);
+  const cedar = prepare(store, cedarJobId, cedarEstimateImport(), Object.keys(files) as (keyof typeof files)[]);
+
+  // Positive unused closed-line variant: carried closed p6 has 17000 unused (100000 - 80000 - 3000) and open p8 has 15000 unused.
+  const positiveHeld = pineHeldHistory();
+  positiveHeld.draws[1].entries = positiveHeld.draws[1].entries.map((entry: Row) => entry.lineId === 'p6' ? { ...entry, currentCents: 80000 } : entry);
+  positiveHeld.draws[1].customerChargeCents -= 20000;
+  positiveHeld.draws[2].entries = positiveHeld.draws[2].entries.map((entry: Row) => entry.lineId === 'p8' ? { ...entry, currentCents: 80000 } : entry);
+  positiveHeld.draws[2].customerChargeCents -= 20000;
+  ok(pine.importIt('import-pine-positive-closed', positiveHeld));
+  ok(cedar.importIt('import-cedar-ordinary-control', cedarHistory()));
+
+  const beforeBook = ok(pine.call('draws.get_book'));
+  assert.equal(beforeBook.data.contingency.fundedCents, null);
+  assert.equal(beforeBook.data.contingency.releasedCents, 0);
+  assert.equal(beforeBook.data.contingency.allocatedCents, null);
+  assert.equal(beforeBook.data.contingency.remainingCents, null);
+  assert.deepEqual(beforeBook.data.customerDrawSources, []);
+
+  const beforeRevision = pine.record().revision;
+  const beforeBytes = storeBytes(directory);
+  const rev = beforeRevision;
+
+  // Every fixed-price finish/reopen, carried-closure mark_line_done, and customer-draw path refuses carried_billing_held.
+  for (const [op, input] of [
+    ['draws.line_finish_quote', { drawId: 'pine-draw-4', lineId: 'p6' }],
+    ['draws.line_finish_quote', { drawId: 'pine-draw-4', lineId: 'p8' }],
+    ['draws.reopen_line', { baseRevision: rev, requestId: 'reopen-p6', drawId: 'pine-draw-4', lineId: 'p6', confirmedRevision: rev, confirmedCents: 0 }],
+    ['draws.finish_line', { baseRevision: rev, requestId: 'finish-p6', drawId: 'pine-draw-4', lineId: 'p6', confirmedRevision: rev, confirmedCents: 17000 }],
+    ['draws.finish_line', { baseRevision: rev, requestId: 'finish-p8', drawId: 'pine-draw-4', lineId: 'p8', confirmedRevision: rev, confirmedCents: 15000 }],
+    ['draws.mark_line_done', { baseRevision: rev, requestId: 'mark-p6-false', lineId: 'p6', done: false }],
+    ['draws.mark_line_done', { baseRevision: rev, requestId: 'mark-p6-true', lineId: 'p6', done: true }],
+    ['draws.mark_line_done', { baseRevision: rev, requestId: 'mark-p8-true', lineId: 'p8', done: true }],
+    ['draws.record_customer_draw', { baseRevision: rev, requestId: 'cd-p8', customerDrawId: 'cd-pine-p8', sourceLineId: 'p8', amountCents: 5000, description: 'Synthetic held line draw', date: today, confirmedRevision: rev, confirmedAvailableCents: 15000 }],
+    ['draws.record_customer_draw', { baseRevision: rev, requestId: 'cd-pool', customerDrawId: 'cd-pine-pool', sourceLineId: null, amountCents: 1000, description: 'Synthetic held pool draw', date: today, confirmedRevision: rev, confirmedAvailableCents: 0 }],
+    ['draws.reverse_customer_draw', { baseRevision: rev, requestId: 'cd-rev', customerDrawId: 'cd-missing', confirmedRevision: rev, confirmedCents: 5000 }],
+  ] as [string, Row][]) {
+    refused(pine.call(op, input), 'carried_billing_held');
+  }
+
+  // Bytes, revision, Contingency ledger, and carried closure are completely untouched.
+  assert.deepEqual(storeBytes(directory), beforeBytes);
+  const afterHeld = pine.record();
+  assert.equal(afterHeld.revision, beforeRevision);
+  assert.equal(afterHeld.book.lines.find((line) => line.lineId === 'p6')?.done, true);
+  assert.ok(afterHeld.book.transfer?.closedLines?.some((entry) => entry.lineId === 'p6'));
+  assert.equal(afterHeld.book.contingency.fundedCents, null);
+  assert.equal(afterHeld.book.lineFinishMovements ?? undefined, undefined);
+  assert.equal(afterHeld.book.customerDraws ?? undefined, undefined);
+
+  // Unrelated editable fields (notes, manual cost) remain editable on the held book.
+  ok(pine.write('draws.set_line_note', { drawId: 'pine-draw-4', lineId: 'p8', note: 'Synthetic held working note' }));
+  ok(pine.write('draws.set_manual_cost', { lineId: 'p8', manualCostCents: 45000 }));
+  assert.equal(pine.record().book.lines.find((line) => line.lineId === 'p8')?.manualCostCents, 45000);
+
+  // Persisted historical customer-draw and line-release records stay readable on a held book, while reversal stays refused.
+  const drawsPath = join(directory, 'draws.json');
+  const persisted = JSON.parse(readFileSync(drawsPath, 'utf8')) as Row;
+  persisted.jobs[pineJobId].book.lineFinishMovements = [{
+    kind: 'release', lineId: 'p7', drawId: 'pine-draw-4', cents: 1200,
+    actor: agent, at: now, requestId: 'hist-rel-1',
+  }];
+  persisted.jobs[pineJobId].book.customerDraws = [{
+    customerDrawId: 'cd-hist-1', sourceLineId: 'p8', sourceLabel: 'Synthetic p8',
+    amountCents: 2500, description: 'Synthetic historic customer draw', date: '2026-11-01',
+    actor: agent, at: now, requestId: 'hist-cd-1',
+  }];
+  writeFileSync(drawsPath, `${JSON.stringify(persisted)}\n`, 'utf8');
+  const beforeHistoricRefusal = storeBytes(directory);
+  const historicRev = pine.record().revision;
+  refused(pine.call('draws.reverse_customer_draw', {
+    baseRevision: historicRev, requestId: 'rev-hist-cd-1', customerDrawId: 'cd-hist-1',
+    confirmedRevision: historicRev, confirmedCents: 2500,
+  }), 'carried_billing_held');
+  refused(pine.call('draws.reopen_line', {
+    baseRevision: historicRev, requestId: 'reopen-hist-p7', drawId: 'pine-draw-4', lineId: 'p7',
+    confirmedRevision: historicRev, confirmedCents: 1200,
+  }), 'carried_billing_held');
+  assert.deepEqual(storeBytes(directory), beforeHistoricRefusal);
+  const historicRead = ok(pine.call('draws.get_draw', { drawId: 'pine-draw-4' })).data;
+  assert.equal((historicRead.helperRows as Row[]).find((row) => row.lineId === 'p7')?.releasedCents, 1200);
+  assert.equal(pine.record().book.customerDraws?.[0]?.reversal, undefined);
+
+  // Ordinary control (unheld Cedar): cost entry, line release, reopening, and customer-draw post/reverse stay unchanged.
+  ok(cedar.write('draws.set_manual_cost', { lineId: 'roof', manualCostCents: 400000 }));
+  ok(cedar.write('draws.set_line_amount', { drawId: 'draw-4', lineId: 'roof', currentCents: 100000 }));
+  const finishQuote = ok(cedar.call('draws.line_finish_quote', { drawId: 'draw-4', lineId: 'roof' })).data;
+  assert.deepEqual([finishQuote.action, finishQuote.confirmedCents], ['finish_line', 49499]);
+  ok(cedar.write('draws.finish_line', {
+    drawId: 'draw-4', lineId: 'roof', confirmedRevision: finishQuote.confirmedRevision, confirmedCents: finishQuote.confirmedCents,
+  }));
+  assert.equal(ok(cedar.call('draws.get_book')).data.contingency.releasedCents, 49499);
+  const reopenQuote = ok(cedar.call('draws.line_finish_quote', { drawId: 'draw-4', lineId: 'roof' })).data;
+  assert.deepEqual([reopenQuote.action, reopenQuote.confirmedCents], ['reopen_line', 49499]);
+  ok(cedar.write('draws.reopen_line', {
+    drawId: 'draw-4', lineId: 'roof', confirmedRevision: reopenQuote.confirmedRevision, confirmedCents: reopenQuote.confirmedCents,
+  }));
+  assert.equal(ok(cedar.call('draws.get_book')).data.contingency.releasedCents, 0);
+  const cedarBook = ok(cedar.call('draws.get_book'));
+  const roofSource = (cedarBook.data.customerDrawSources as Row[]).find((src) => src.sourceLineId === 'roof');
+  assert.equal(roofSource?.availableCents, 49499);
+  ok(cedar.write('draws.record_customer_draw', {
+    customerDrawId: 'cd-cedar-1', sourceLineId: 'roof', amountCents: 5000,
+    description: 'Synthetic Cedar fixture', date: today,
+    confirmedRevision: cedarBook.revision, confirmedAvailableCents: roofSource!.availableCents,
+  }));
+  const afterCedarDraw = cedar.record().revision;
+  ok(cedar.write('draws.reverse_customer_draw', {
+    customerDrawId: 'cd-cedar-1', confirmedRevision: afterCedarDraw, confirmedCents: 5000,
+  }));
+  assert.ok(cedar.record().book.customerDraws?.[0]?.reversal);
+});

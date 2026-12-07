@@ -43,6 +43,9 @@ let createRoot: typeof import('react-dom/client').createRoot;
 let ChangeOrderPane: typeof import('./ChangeOrderPane.tsx').ChangeOrderPane;
 let DrawsScreen: typeof import('./DrawsScreen.tsx').DrawsScreen;
 let PoolPane: typeof import('./DrawsPanes.tsx').PoolPane;
+let CustomerDraws: typeof import('./CustomerDraws.tsx').CustomerDraws;
+let DraftContext: typeof import('./useDraft.ts').DraftContext;
+let LineFields: typeof import('./DrawsSheet.tsx').LineFields;
 let sheetRowsFor: typeof import('./DrawsSheet.tsx').sheetRowsFor;
 let ContractBar: typeof import('../ui/ContractBar.tsx').ContractBar;
 let contractBarState: typeof import('../ui/ContractBar.tsx').contractBarState;
@@ -64,7 +67,9 @@ before(async () => {
   ({ ChangeOrderPane } = await vite.ssrLoadModule('/src/draws/ChangeOrderPane.tsx'));
   ({ DrawsScreen } = await vite.ssrLoadModule('/src/draws/DrawsScreen.tsx'));
   ({ PoolPane } = await vite.ssrLoadModule('/src/draws/DrawsPanes.tsx'));
-  ({ sheetRowsFor } = await vite.ssrLoadModule('/src/draws/DrawsSheet.tsx'));
+  ({ CustomerDraws } = await vite.ssrLoadModule('/src/draws/CustomerDraws.tsx'));
+  ({ DraftContext } = await vite.ssrLoadModule('/src/draws/useDraft.ts'));
+  ({ LineFields, sheetRowsFor } = await vite.ssrLoadModule('/src/draws/DrawsSheet.tsx'));
   ({ ContractBar, contractBarState } = await vite.ssrLoadModule('/src/ui/ContractBar.tsx'));
   ({ PreviewScreen } = await vite.ssrLoadModule('/src/ui/PreviewScreen.tsx'));
   ({ EstimateHeaderFacts } = await vite.ssrLoadModule('/src/ui/EstimateScreen.tsx'));
@@ -246,6 +251,75 @@ test('DrawsSheet suppresses Approved, Left, Final and Difference subtotal cells 
   }));
   assert.equal(poolHost.querySelectorAll('input').length, 0, 'held PoolPane renders no editable funding input');
   assert.match(poolHost.textContent ?? '', /Contingency funding cannot be set/);
+
+  // Desktop sheet Done checkbox is disabled on held fixed-price/closed lines (preserving checked state on closed p6),
+  // AmountCell menu on open held line omits Line item finished while keeping Remainder/percent choices,
+  // mobile LineFields omits Reopen/Finish button when finishHeld, and CustomerDraws hides add/reverse controls on held books.
+  const closedP6Row = pineSheet.find((entry) => entry.kind === 'line' && entry.line.lineId === 'p6')!;
+  const openP8Row = pineSheet.find((entry) => entry.kind === 'line' && entry.line.lineId === 'p8')!;
+  const sheetCtx = {
+    book: pineBook, draw: pineDraw, amounts: pineAmounts, locked: false, busy: false, drafts: {},
+    form: emptyContingencyForm(),
+    apply: async () => null, open: () => {}, editForm: () => {}, add: () => {}, discard: () => {},
+    requestLineFinish: () => {},
+  };
+  const p6Built = sheetRowsFor(closedP6Row, sheetCtx)[0]!;
+  const p6DoneHost = await mount(t, createElement('div', null, p6Built.cells.done as React.ReactNode));
+  const p6Checkbox = p6DoneHost.querySelector('input[type="checkbox"]') as unknown as { checked: boolean; disabled: boolean; title: string };
+  assert.equal(p6Checkbox.checked, true, 'carried closed p6 remains visibly checked');
+  assert.equal(p6Checkbox.disabled, true, 'carried closed p6 checkbox is disabled while held');
+  assert.match(p6Checkbox.title, /Billing on this job is held/i);
+
+  const draftStore = { drafts: {}, setDraft: () => {}, updateDraft: () => {} };
+  const p8Built = sheetRowsFor(openP8Row, sheetCtx)[0]!;
+  const p8AmountHost = await mount(t, createElement(DraftContext.Provider, { value: draftStore }, p8Built.cells['draw:pine-draw-4'] as React.ReactNode));
+  const p8MenuText = p8AmountHost.textContent ?? '';
+  assert.match(p8MenuText, /Remainder/);
+  assert.equal(p8MenuText.includes('Line item finished'), false, 'held AmountCell menu omits Line item finished');
+  assert.equal(p8MenuText.includes('Line finished'), false, 'held AmountCell menu omits Line finished');
+
+  const mobileFieldsHost = await mount(t, createElement(DraftContext.Provider, { value: draftStore }, createElement(LineFields, {
+    row: (closedP6Row as Extract<typeof closedP6Row, { kind: 'line' }>).line,
+    drawId: pineDraw.drawId, locked: false, busy: false, apply: async () => null, costPlusJob: false,
+    requestLineFinish: () => {}, finishHeld: true,
+  })));
+  assert.equal(mobileFieldsHost.textContent?.includes('Reopen line'), false, 'held mobile LineFields omits Reopen line');
+  assert.equal(mobileFieldsHost.textContent?.includes('Line item finished'), false, 'held mobile LineFields omits Line item finished');
+
+  const heldCustomerHost = await mount(t, createElement(CustomerDraws, {
+    book: pineBook, revision: 1, owner: true, busy: false, apply: async () => null, visible: true,
+  }));
+  assert.equal(heldCustomerHost.innerHTML, '', 'held book with no customer draws renders no CustomerDraws controls');
+
+  const heldWithHistoricCustomer: DrawBook = {
+    ...pineBook,
+    customerDraws: [{
+      customerDrawId: 'cd-hist-ui', sourceLineId: 'p8', sourceLabel: 'Synthetic p8', amountCents: 2500,
+      description: 'Synthetic historic draw', date: '2026-11-01',
+      actor: { kind: 'agent', label: 'Synthetic' }, at: '2026-12-07T12:00:00.000Z', requestId: 'hist-ui-1',
+    }],
+  };
+  const heldHistoricHost = await mount(t, createElement(CustomerDraws, {
+    book: heldWithHistoricCustomer, revision: 1, owner: true, busy: false, apply: async () => null, visible: true,
+  }));
+  assert.match(heldHistoricHost.textContent ?? '', /Synthetic historic draw/);
+  assert.equal(heldHistoricHost.querySelector('select[aria-label="Add customer draw from"]'), null, 'held historic CustomerDraws omits Add selector');
+  assert.equal(heldHistoricHost.textContent?.includes('Reverse'), false, 'held historic CustomerDraws omits Reverse button');
+
+  // Ordinary unheld Cedar keeps enabled Finish checkbox and CustomerDraws selector.
+  const cedarRoofRow = cedarSheet.find((entry) => entry.kind === 'line' && entry.line.lineId === 'roof')!;
+  const cedarRoofBuilt = sheetRowsFor(cedarRoofRow, {
+    book: cedarBook, draw: cedarDraw, amounts: cedarAmounts, locked: false, busy: false, drafts: {},
+    form: emptyContingencyForm(),
+    apply: async () => null, open: () => {}, editForm: () => {}, add: () => {}, discard: () => {},
+    requestLineFinish: () => {},
+  })[0]!;
+  const cedarDoneHost = await mount(t, createElement('div', null, cedarRoofBuilt.cells.done as React.ReactNode));
+  assert.equal((cedarDoneHost.querySelector('input[type="checkbox"]') as unknown as { disabled: boolean }).disabled, false, 'ordinary Cedar Done checkbox stays enabled');
+  const cedarCustomerHost = await mount(t, createElement(CustomerDraws, {
+    book: cedarBook, revision: 1, owner: true, busy: false, apply: async () => null, visible: true,
+  }));
+  assert.ok(cedarCustomerHost.querySelector('select[aria-label="Add customer draw from"]'), 'ordinary Cedar keeps Add customer draw selector');
 });
 
 test('PreviewScreen, ContractBar, EstimateHeaderFacts and JobPage distinguish held historic basis and block active signing/contract UI', async (t) => {
