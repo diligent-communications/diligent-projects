@@ -63,3 +63,23 @@ export function cedarEstimateImport(): Row {
     },
   };
 }
+
+/** The four filed originals the gross-only Cedar history refers to; Draw 1 and Draw 2's earlier version have none. */
+export const grossOnlyFiles = ['d2', 'd3', 'd3-v1', 'd3-v2'] as const;
+
+/**
+ * The same Cedar Draws carried from a gross archive: Draw 1 has no original in the source records and no tax split,
+ * Draw 2 has its original but no tax split and an earlier version with no file, and Draw 3 is complete. Every gross
+ * figure, approval and the draft are as in `cedarHistory`, so the ledger must come out the same to the cent.
+ */
+export function cedarGrossHistory(): Row {
+  const history = cedarHistory();
+  const [d1, d2] = history.draws;
+  Object.assign(d1, {
+    original: { unavailable: true, sourceRevision: 'synthetic-rev-d1', evidence: 'Synthetic gross archive, Draw 1 row' },
+    subtotalCents: null, taxCents: null,
+  });
+  Object.assign(d2, { subtotalCents: null, taxCents: null });
+  d2.earlierVersions[0].original = { unavailable: true, sourceRevision: 'synthetic-rev-d2-v1', evidence: 'Synthetic revision log, Draw 2 first version' };
+  return history;
+}

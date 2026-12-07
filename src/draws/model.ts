@@ -113,18 +113,33 @@ export type IssueRecord = {
    * Only on a Draw carried from earlier records by `draws.import_history`: the submitted paper as it was filed, kept
    * byte for byte by SHA-256 in the bill document store. Such a Draw has no invoice and no paper Projects made, and
    * its snapshot holds the submitted cents for the ledger; the original is the record of what was sent.
+   * When the source records hold no file for the submitted revision, this is an `UnavailableOriginal` instead: the
+   * Draw is still carried, and no other file is kept, shown or made in its place.
    */
-  original?: DrawOriginal;
+  original?: CarriedOriginal;
 };
 
 /** A filed original carried from earlier records: its file details and the SHA-256 its bytes are kept under. */
 export type DrawOriginal = BillDocument & { sourceRevision?: string };
 
+/**
+ * A submitted revision whose original the source records do not hold. It names the revision and where the carried
+ * figures were read from, and keeps no file: nothing is substituted or regenerated for it.
+ */
+export type UnavailableOriginal = { unavailable: true; sourceRevision: string; evidence: string };
+
+export type CarriedOriginal = DrawOriginal | UnavailableOriginal;
+
+/** A carried original with a kept file (not one marked unavailable). */
+export function isFiledOriginal(original: CarriedOriginal | undefined): original is DrawOriginal {
+  return original !== undefined && !('unavailable' in original);
+}
+
 /** An earlier issue of a Draw that was voided and reopened. Kept so the voided invoice stays linked to its Draw. */
 export type PriorIssue = {
   invoiceId: string | null; drawNumber: number; issueDate: string; requestId: string;
-  /** Only on an earlier submitted version carried from earlier records: its filed original and its stated total, when the file states one. */
-  original?: DrawOriginal;
+  /** Only on an earlier submitted version carried from earlier records: its filed original (or that it is unavailable) and its stated total, when the source states one. */
+  original?: CarriedOriginal;
   customerChargeCents?: number | null;
 };
 
@@ -571,10 +586,15 @@ export type DrawPacketSnapshot = DrawPacketVersion & {
     balanceCents?: number;
     fixedPriceCurrentCents: number;
     contingencyCurrentCents: number;
-    subtotalCents: number;
+    /**
+     * Null only on a Draw carried from earlier records whose source states the gross but not its subtotal and tax.
+     * Missing is not zero: nothing is calculated in its place.
+     */
+    subtotalCents: number | null;
     /** Absent on issued packets predating line tax. */
     taxableCents?: number;
-    taxCents: number;
+    /** Null exactly when `subtotalCents` is null. */
+    taxCents: number | null;
     customerChargeCents: number;
   };
   digest: string;
@@ -832,10 +852,10 @@ const messages: Record<string, string> = {
   history_job_changed: 'The job’s saved estimate is not at the revision this history was mapped to. Nothing was saved. Check the history against the current revision.',
   history_draw_numbers: 'Carried Draws must be numbered 1, 2, 3 and so on, each once. Nothing was saved.',
   history_lines: 'Every billable estimate line needs exactly one approved amount, and every billed row must name one of those lines or an approved change order. Nothing was saved.',
-  history_totals: 'A carried Draw does not add up: its rows must equal its stated total, and its subtotal plus tax must equal that total. Nothing was saved.',
+  history_totals: 'A carried Draw does not add up: its rows must equal its stated total, and its subtotal plus tax must equal that total (or both be null when the source does not state them). Nothing was saved.',
   history_over_approved: 'The carried billing and draft would bill past an approved amount or the Contingency pool. Nothing was saved.',
   history_change_order: 'Each carried change order needs a unique number, a description, an amount, a tax choice, the approver and the approval date, and must be approved before any Draw bills it. Nothing was saved.',
-  history_original: 'Every carried Draw and earlier version needs its filed original stored first with the same SHA-256 and size (draws.keep_history_original). Nothing was saved.',
+  history_original: 'Every carried Draw and earlier version needs its own filed original stored first with the same SHA-256 and size (draws.keep_history_original), or marked unavailable in the source records. One file cannot stand for two submissions. Nothing was saved.',
   history_unsupported: 'This history has something the transfer does not carry yet, such as tax added on the Draw total, grouped rows, credits or a Final Draw. Nothing was saved.',
   history_date: 'Each carried date must be a real day, no later than today, in Draw order. Nothing was saved.',
   history_review_changed: 'The history differs from the one that was checked. Nothing was saved. Run draws.check_history again and review its result.',

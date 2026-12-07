@@ -85,7 +85,7 @@ export function drawColumnAmounts(book: DrawBook, draws: readonly Draw[]) {
     }
     return [draw.drawId, {
       lines,
-      subtotalCents: snapshot ? book.amountsIncludeTax || snapshot.amountsIncludeTax ? snapshot.totals.customerChargeCents : snapshot.totals.subtotalCents
+      subtotalCents: snapshot ? book.amountsIncludeTax || snapshot.amountsIncludeTax || snapshot.totals.subtotalCents === null ? snapshot.totals.customerChargeCents : snapshot.totals.subtotalCents
         : drawTotals(book, draw.drawId).grossCents,
     }] as const;
   }));

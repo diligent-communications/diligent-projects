@@ -152,12 +152,15 @@ export function drawInvoiceLines(packet: DrawPacketSnapshot): InvoiceLine[] {
 export function buildDrawFace(input: DrawFaceInput): InvoiceFace {
   const { packet } = input;
   if (!verifyPacket(packet)) throw new BillingError('packet_digest_mismatch', { drawId: packet.drawId });
+  // Only a Draw carried from earlier records can lack its tax split, and it is never invoiced.
+  const taxCents = packet.totals.taxCents;
+  if (taxCents === null || packet.totals.subtotalCents === null) throw new BillingError('amount_out_of_range', { drawId: packet.drawId, reason: 'tax_split_unavailable' });
   const lines = drawInvoiceLines(packet);
   // The face prints the packet's own figures; the lines must add up to them exactly.
   const subtotalCents = money(() => checkedSum(lines.map((line) => line.amountCents)));
   if (subtotalCents !== packet.totals.subtotalCents) throw new BillingError('amount_out_of_range', { subtotalCents, packetSubtotalCents: packet.totals.subtotalCents });
   if (packet.amountsIncludeTax && (!(packet.invoiceLines ?? packet.invoiceCharges) ||
-      money(() => checkedAdd(subtotalCents, packet.totals.taxCents)) !== packet.totals.customerChargeCents)) {
+      money(() => checkedAdd(subtotalCents, taxCents)) !== packet.totals.customerChargeCents)) {
     throw new BillingError('amount_out_of_range', { drawId: packet.drawId });
   }
   return {
@@ -172,7 +175,7 @@ export function buildDrawFace(input: DrawFaceInput): InvoiceFace {
     memo: '',
     subtotalCents,
     taxRateBps: packet.taxRateBps,
-    taxCents: packet.totals.taxCents,
+    taxCents,
     totalCents: packet.totals.customerChargeCents,
     replacesNumber: input.replacesNumber,
     drawNumber: packet.drawNumber,

@@ -21,7 +21,7 @@ import { findChangeOrder, readChangeOrders } from '../src/draws/change-orders.ts
 import { acceptedDrawTaxRate, activeLineRelease, assertBookComputable, bookLineTaxChoices, contingencyLedger, costPlusEntries, customerDrawUsage, drawHelperRows, drawTotals, entryCents, findDraw, findLine, issueBlockers, lineFinishTransferCents, parseNewBook } from '../src/draws/engine.ts';
 import { customerDrawSources } from '../src/draws/customer-draws.ts';
 import { errorMessage } from '../src/draws/model.ts';
-import { changeOrdersCategoryId, checkedAdd, drawItemFields, DrawsError, drawsIdPattern, formatMoney, isDrawsId, localBusinessDate, maxBillDocumentBytes, maxChangeOrderScopeLength, maxLineNoteLength, messageForCode, type AcceptedEstimatePacket, type Actor, type BillDocument, type DrawAuthorization, type DrawBook, type DrawGroup, type DrawPricing, type DrawLine, type OwnerItemAdjustment } from '../src/draws/model.ts';
+import { changeOrdersCategoryId, checkedAdd, drawItemFields, DrawsError, drawsIdPattern, formatMoney, isDrawsId, isFiledOriginal, localBusinessDate, maxBillDocumentBytes, maxChangeOrderScopeLength, maxLineNoteLength, messageForCode, type AcceptedEstimatePacket, type Actor, type BillDocument, type DrawAuthorization, type DrawBook, type DrawGroup, type DrawPricing, type DrawLine, type OwnerItemAdjustment } from '../src/draws/model.ts';
 import { buildDraftPacketPreview, reprintPacket, sha256Hex, sha256HexBytes, verifyPacket } from '../src/draws/packet.ts';
 import { isTransferredDraw } from '../src/draws/history-transfer.ts';
 import { checkedContractDocument } from '../src/draws/contract.ts';
@@ -1757,6 +1757,9 @@ export const drawsOperations: readonly OperationDefinition[] = [
     const draw = findDraw(record.book, input.drawId as string);
     if (isTransferredDraw(draw)) {
       const { drawNumber, original } = draw.issue!;
+      if (!isFiledOriginal(original)) {
+        throw new DrawsRefusal('draw_transferred_original', `Draw ${drawNumber} was carried from earlier records, so Projects has no packet of its own to reprint. The source records hold no original for revision ${original!.sourceRevision}, and Projects makes none in its place.`, { drawId: draw.drawId, drawNumber, originalUnavailable: true, sourceRevision: original!.sourceRevision });
+      }
       throw new DrawsRefusal('draw_transferred_original', `Draw ${drawNumber} was carried from earlier records, so Projects has no packet of its own to reprint. Its filed original is ${original!.fileName} (SHA-256 ${original!.sha256}); read it with draws.read_history_original.`, { drawId: draw.drawId, drawNumber, fileName: original!.fileName, sha256: original!.sha256 });
     }
     return reprintPacket(record.book, draw.drawId);

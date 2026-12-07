@@ -45,7 +45,8 @@ and Settings shows the same reason. The check only reads: it does not make the P
 the named folder from an earlier backup, then export again. Invoices and Draws issued before kept PDFs refer to no
 kept PDF and back up as before. A Draw carried from earlier records keeps its filed original, and those of its
 earlier versions, under `bill-documents/<jobId>/<sha256>`. The export checks each one the same way, and a missing or
-damaged one refuses with `backup_incomplete_draw_original` (HTTP 503), naming the job, Draw, file and SHA-256. While the ZIP streams, each entry must still have the bytes the export listed, or the
+damaged one refuses with `backup_incomplete_draw_original` (HTTP 503), naming the job, Draw, file and SHA-256. A revision
+carried without its original (marked unavailable in the source records) refers to no file and does not stop the export. While the ZIP streams, each entry must still have the bytes the export listed, or the
 download stops before the ZIP is complete.
 
 The manifest lists any excluded `device-edits.json`, `*.tmp`, `.staging-*` and `.meta-*` paths it finds. The live

@@ -11,12 +11,18 @@
  * with their source numbers and approvals; an optional saved draft; and one `accepted` lock event marked `transferred`
  * at the transfer time, with no acceptance date and no accepted packet. Signing, invoices, payments and waivers are not
  * created.
+ *
+ * Gross-only evidence: when the source records hold a submitted revision's gross but not its file or its tax split, the
+ * history says so explicitly. An original is then `{ unavailable: true, sourceRevision, evidence }` (no file is kept,
+ * shown or made in its place), and a Draw's `subtotalCents` and `taxCents` are both `null` (missing, never zero). The
+ * gross is still checked row by row and line by line against the approvals exactly as for a fully filed Draw.
  */
 import { contingencyLedger, createDraft, findDraw, issueBlockers, priorBilledCents, setLineAmount, setLineNote, addContingencyRow, assertBookComputable, entryCents } from './engine.ts';
 import {
   changeOrdersCategoryId, checkedAdd, checkedSum, DrawsError, isBps, isDrawsId, isWholeCents, maxBillDocumentBytes,
   maxCostCodeLength, maxLineNoteLength,
-  type Actor, type ChangeOrder, type ContingencyRow, type Draw, type DrawBook, type DrawLine, type DrawOriginal, type DrawPacketSnapshot, type PriorIssue,
+  isFiledOriginal,
+  type Actor, type CarriedOriginal, type ChangeOrder, type ContingencyRow, type Draw, type DrawBook, type DrawLine, type DrawPacketSnapshot, type PriorIssue,
 } from './model.ts';
 import { buildDrawPacket, canonicalJson, packetDigest, sha256Hex } from './packet.ts';
 
@@ -112,8 +118,15 @@ function day(value: unknown, field: string, today: string): string {
 }
 
 const originalFields = ['fileName', 'mediaType', 'byteLength', 'sha256', 'sourceRevision'] as const;
+const unavailableFields = ['unavailable', 'sourceRevision', 'evidence'] as const;
 
-function original(value: unknown, field: string, context: HistoryContext, drawNumber: number): DrawOriginal {
+function original(value: unknown, field: string, context: HistoryContext, drawNumber: number): CarriedOriginal {
+  if (value && typeof value === 'object' && !Array.isArray(value) && 'unavailable' in value) {
+    // The source names the submitted revision but holds no file for it: say so, and keep nothing in its place.
+    const given = object(value, field, unavailableFields);
+    if (given.unavailable !== true) invalid(`${field}.unavailable`, 'must be true, or leave it out and give the filed original');
+    return { unavailable: true, sourceRevision: text(given.sourceRevision, `${field}.sourceRevision`, 200), evidence: text(given.evidence, `${field}.evidence`, 300) };
+  }
   const given = object(value, field, originalFields, ['fileName', 'mediaType', 'byteLength', 'sha256']);
   const fileName = text(given.fileName, `${field}.fileName`, 255);
   const mediaType = text(given.mediaType, `${field}.mediaType`, 120);
@@ -138,11 +151,12 @@ function original(value: unknown, field: string, context: HistoryContext, drawNu
 
 type HistoryEntry = { lineId: string; currentCents: number; note?: string };
 type HistoryDraw = {
-  drawId: string; drawNumber: number; submittedOn: string; submittedAt: string | null; original: DrawOriginal;
+  drawId: string; drawNumber: number; submittedOn: string; submittedAt: string | null; original: CarriedOriginal;
   entries: HistoryEntry[]; contingencyRows: ContingencyRow[];
-  customerChargeCents: number; subtotalCents: number; taxCents: number; taxRateBps: number;
+  /** Both null when the source states the gross but not its split; never one without the other. */
+  customerChargeCents: number; subtotalCents: number | null; taxCents: number | null; taxRateBps: number;
   approvedThen: Map<string, number> | null; changeOrderIdsThen: Set<string>; contingencyFundedThen: number | null;
-  earlierVersions: { submittedOn: string; original: DrawOriginal; customerChargeCents: number | null }[];
+  earlierVersions: { submittedOn: string; original: CarriedOriginal; customerChargeCents: number | null }[];
 };
 
 const historyFields = ['taxBasis', 'taxRateBps', 'sourceAcceptedOn', 'contingencyFundedCents', 'lines', 'changeOrders', 'draws', 'draft'] as const;
@@ -234,12 +248,18 @@ function parseDraw(value: unknown, field: string, context: HistoryContext): Hist
       customerChargeCents: version.customerChargeCents === null ? null : cents(version.customerChargeCents, `${at}.customerChargeCents`),
     };
   });
+  // The tax split is stated in full or explicitly unavailable (both null); half a split is never completed by calculation.
+  if ((given.subtotalCents === null) !== (given.taxCents === null)) {
+    throw new DrawsError('history_totals', { field: `${field}.${given.subtotalCents === null ? 'taxCents' : 'subtotalCents'}`, drawNumber, reason: 'split_partial' });
+  }
+  const splitStated = given.subtotalCents !== null;
   return {
     drawId: id(given.drawId, `${field}.drawId`), drawNumber, submittedOn, submittedAt,
     original: original(given.original, `${field}.original`, context, drawNumber),
     entries: entries(given.entries, `${field}.entries`), contingencyRows: rows(given.contingencyRows, `${field}.contingencyRows`),
     customerChargeCents: cents(given.customerChargeCents, `${field}.customerChargeCents`),
-    subtotalCents: cents(given.subtotalCents, `${field}.subtotalCents`), taxCents: cents(given.taxCents, `${field}.taxCents`),
+    subtotalCents: splitStated ? cents(given.subtotalCents, `${field}.subtotalCents`) : null,
+    taxCents: splitStated ? cents(given.taxCents, `${field}.taxCents`) : null,
     taxRateBps: given.taxRateBps as number, approvedThen, changeOrderIdsThen, contingencyFundedThen: funded, earlierVersions,
   };
 }
@@ -267,7 +287,10 @@ function asOfBook(book: DrawBook, source: HistoryDraw, issued: Draw[]): DrawBook
   };
 }
 
-/** The submitted packet: the row layout from the one packet builder, with the submitted subtotal and tax, and no paper or invoice lines. */
+/**
+ * The submitted packet: the row layout from the one packet builder, with the submitted subtotal and tax (null when the
+ * source does not state them), and no paper or invoice lines.
+ */
 function submittedSnapshot(asOf: DrawBook, source: HistoryDraw, issuedAt: string, chargeId: string) {
   const view = buildDrawPacket(asOf, source.drawId, { drawNumber: source.drawNumber, chargeId, issuedAt, issueDate: source.submittedOn });
   const { paper: _paper, invoiceCharges: _charges, invoiceLines: _lines, ...rest } = view;
@@ -387,6 +410,17 @@ export function buildHistoryBook(history: unknown, context: HistoryContext) {
   sources.forEach((source, index) => {
     if (source.drawNumber !== index + 1) throw new DrawsError('history_draw_numbers', { drawNumbers: sources.map((item) => item.drawNumber) });
   });
+  // One file is the original of one submitted revision only: a file named again for another Draw or version would stand
+  // in for a revision it is not.
+  const fileUses = new Map<string, number>();
+  for (const source of sources) {
+    for (const file of [source.original, ...source.earlierVersions.map((version) => version.original)]) {
+      if (!isFiledOriginal(file)) continue;
+      const firstDraw = fileUses.get(file.sha256);
+      if (firstDraw !== undefined) throw new DrawsError('history_original', { drawNumber: source.drawNumber, sha256: file.sha256, alsoDrawNumber: firstDraw, reason: 'reused' });
+      fileUses.set(file.sha256, source.drawNumber);
+    }
+  }
   const drawIds = new Set<string>();
   const rowIds = new Set<string>();
   let lastDay = '';
@@ -431,7 +465,7 @@ export function buildHistoryBook(history: unknown, context: HistoryContext) {
     const rowsCents = checkedAdd(checkedSum(source.entries.map((entry) => entry.currentCents)), checkedSum(source.contingencyRows.map((row) => row.amountCents)));
     if (rowsCents === 0) throw new DrawsError('history_totals', { ...where, reason: 'empty' });
     if (rowsCents !== source.customerChargeCents) throw new DrawsError('history_totals', { ...where, rowsCents, statedCents: source.customerChargeCents });
-    if (checkedAdd(source.subtotalCents, source.taxCents) !== source.customerChargeCents) {
+    if (source.subtotalCents !== null && source.taxCents !== null && checkedAdd(source.subtotalCents, source.taxCents) !== source.customerChargeCents) {
       throw new DrawsError('history_totals', { ...where, subtotalCents: source.subtotalCents, taxCents: source.taxCents, statedCents: source.customerChargeCents });
     }
     const issuedAt = source.submittedAt ?? source.submittedOn;
@@ -492,6 +526,21 @@ export function buildHistoryBook(history: unknown, context: HistoryContext) {
   };
   assertBookComputable(book);
   return { book, summary: summarize(book, estimateCents, reports, draftId) };
+}
+
+/** Each place the carried history states less than a full record, in Draw order: a missing file or an unstated tax split. */
+function evidenceGaps(issued: Draw[]) {
+  return issued.flatMap((draw) => {
+    const { drawNumber, original: file, snapshot } = draw.issue!;
+    const gaps: { drawNumber: number; version: 'current' | 'earlier'; submittedOn: string; missing: 'original' | 'tax_split'; sourceRevision?: string; evidence?: string }[] = [];
+    const missingFile = (version: 'current' | 'earlier', submittedOn: string, carried: CarriedOriginal | undefined) => {
+      if (carried && !isFiledOriginal(carried)) gaps.push({ drawNumber, version, submittedOn, missing: 'original', sourceRevision: carried.sourceRevision, evidence: carried.evidence });
+    };
+    missingFile('current', snapshot.issueDate, file);
+    if (snapshot.totals.taxCents === null) gaps.push({ drawNumber, version: 'current', submittedOn: snapshot.issueDate, missing: 'tax_split' });
+    for (const prior of draw.priorIssues ?? []) missingFile('earlier', prior.issueDate, prior.original);
+    return gaps;
+  });
 }
 
 /**
@@ -556,7 +605,8 @@ function summarize(book: DrawBook, estimateCents: ReadonlyMap<string, number>, r
       return {
         drawId: draw.drawId, drawNumber, submittedOn: snapshot.issueDate, issuedAt,
         totalCents: snapshot.totals.customerChargeCents, subtotalCents: snapshot.totals.subtotalCents, taxCents: snapshot.totals.taxCents,
-        rebuildTaxCents, taxDifferenceCents: rebuildTaxCents === null ? null : snapshot.totals.taxCents - rebuildTaxCents,
+        taxSplit: snapshot.totals.taxCents === null ? 'unavailable' as const : 'stated' as const,
+        rebuildTaxCents, taxDifferenceCents: rebuildTaxCents === null || snapshot.totals.taxCents === null ? null : snapshot.totals.taxCents - rebuildTaxCents,
         priorBilledCents: snapshot.totals.priorBilledCents ?? null, billedToDateCents: snapshot.totals.billedToDateCents ?? null,
         leftToBillCents: snapshot.totals.balanceCents ?? null, original: file!,
         earlierVersions: (draw.priorIssues ?? []).map((prior) => ({ submittedOn: prior.issueDate, customerChargeCents: prior.customerChargeCents ?? null, original: prior.original! })),
@@ -565,6 +615,7 @@ function summarize(book: DrawBook, estimateCents: ReadonlyMap<string, number>, r
     draft: draft ? { drawId: draft.drawId, numberWhenIssued: book.draws.filter((draw) => draw.status === 'issued').length + 1,
       totalCents: checkedAdd(checkedSum(draft.entries.map((entry) => entry.currentCents)), checkedSum(draft.contingencyRows.map((row) => row.amountCents))),
       blockers: issueBlockers(book, draft.drawId) } : null,
+    evidenceGaps: evidenceGaps(book.draws.filter((draw) => draw.status === 'issued')),
     notCarried: ['acceptance date', 'accepted proposal or contract paper', 'contract signing', 'invoices', 'payments and balances', 'progress waivers', 'draft change orders'],
   };
 }

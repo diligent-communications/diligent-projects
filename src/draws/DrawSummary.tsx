@@ -3,7 +3,7 @@ import type { ReactNode } from 'react';
 import { issueGate, offersReload, ownValue, type PendingState } from './client.ts';
 import { drawKindLabel } from './draws-sheet.ts';
 import { drawTotals, issueBlockers } from './engine.ts';
-import { drawChargeLabels, formatMoney, messageForCode, type Actor, type Draw, type DrawBook } from './model.ts';
+import { drawChargeLabels, formatMoney, isFiledOriginal, messageForCode, type Actor, type Draw, type DrawBook } from './model.ts';
 import { buildDraftPacketPreview, formatVariance } from './packet.ts';
 
 const blockerText: Record<string, string> = {
@@ -81,7 +81,7 @@ export function DrawSummary({
       </dl>
       {locked && draw.issue?.original ? (
         <p className="draws-meta">
-          Submitted {displayDate(draw.issue.snapshot.issueDate)} as {drawKindLabel(draw)} {draw.issue.drawNumber}. Carried from earlier records; the filed original is in the Packet view.
+          Submitted {displayDate(draw.issue.snapshot.issueDate)} as {drawKindLabel(draw)} {draw.issue.drawNumber}. Carried from earlier records; {isFiledOriginal(draw.issue.original) ? 'the filed original is in the Packet view.' : 'the source records hold no original for it.'}
         </p>
       ) : locked ? (
         <p className="draws-meta">
