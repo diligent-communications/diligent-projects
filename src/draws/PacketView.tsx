@@ -14,7 +14,7 @@ import { downloadDrawPaper, KeptInvoicePaper, readKeptDrawPaper } from '../docum
 import type { DrawPaperFile, PaperLogo } from '../documents/paper.ts';
 import type { PaperEntry } from '../documents/wording.ts';
 import { useDocumentTitle } from '../ui/document-title.ts';
-import { errorMessage, type Draw, type DrawBook } from './model.ts';
+import { errorMessage, isBillingHeld, type Draw, type DrawBook } from './model.ts';
 import { buildDraftPacketPreview, reprintPacket } from './packet.ts';
 
 type InvoiceRead = { status: 'loading' } | { status: 'failed'; message: string } | { status: 'ready'; value: Reprint };
@@ -206,7 +206,13 @@ function LegacyInvoiceTab({ invoiceId, status, readInvoice }: { invoiceId: strin
 }
 
 export function PacketView({ book, draw, invoiceStatus }: { book: DrawBook; draw: Draw; invoiceStatus?: DrawInvoiceFact['status'] }) {
-  if (draw.status === 'draft') return <DraftPaperView book={book} draw={draw} />;
+  if (draw.status === 'draft') {
+    // A held job prepares no packet: its computed limits are not a contract total or a balance to put on paper.
+    if (isBillingHeld(book)) {
+      return <p className="draws-meta" role="note">Billing on this job is held until a contract and funding basis is approved, so no packet is prepared for this draft.</p>;
+    }
+    return <DraftPaperView book={book} draw={draw} />;
+  }
   if (draw.issue?.original) return <CarriedOriginalView key={draw.issue.original.sha256} jobId={book.jobId} draw={draw} />;
   if (draw.issue?.paper) return <KeptPaperView key={`${draw.issue.paper.sha256}:${invoiceStatus}`} jobId={book.jobId} drawId={draw.drawId} invoiceId={draw.issue.invoiceId} />;
   try {

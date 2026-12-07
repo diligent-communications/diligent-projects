@@ -367,7 +367,17 @@ export type HistoryTransfer = {
   estimateRevision: number;
   historyDigest: string;
   sourceAcceptedOn: null;
+  /**
+   * Set when the carried history leaves the contract or funding basis unsettled. While it is set, no working Draw
+   * packet PDF is prepared or exported for the job.
+   */
+  billingHold?: { reason: 'contract_and_funding_basis_pending'; at: string };
 };
+
+/** True when the book's carried history holds billing while its contract and funding basis remain pending. */
+export function isBillingHeld(book: Pick<DrawBook, 'transfer'>): boolean {
+  return Boolean(book.transfer?.billingHold);
+}
 
 export type PacketLine = DrawItemFields & {
   lineId: string;
@@ -757,6 +767,7 @@ const messages: Record<string, string> = {
   approval_date_invalid: 'Enter a real approval date that is today or earlier.',
   contract_already_signed: 'This accepted contract is already recorded as signed.',
   contract_not_signed: 'Record the contract as signed before issuing this Draw.',
+  carried_billing_held: 'Billing on this job is held: its history was carried from earlier records and its contract and funding basis are not yet approved. Nothing can be issued or invoiced for it.',
   contract_document_exists: 'This signing already has a copy attached.',
   estimate_unlocked: 'Accept and lock the estimate before recording the signing.',
   signer_name_required: 'Enter the name of the customer who signed, up to 200 characters.',
