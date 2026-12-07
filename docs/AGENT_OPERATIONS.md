@@ -43,13 +43,14 @@ Both the CLI and the MCP server go through the local API rather than opening `da
 
 | Operation | Access | In the app | HTTP API | CLI | MCP tool |
 | --- | --- | --- | --- | --- | --- |
-| `job.list` | read | Jobs list and Job facts: stage (Prospect, Accepted or Signed), with customer and site | `POST /api/operations/job.list` | `projects job.list` | `job_list` |
+| `job.list` | read | Jobs list, its Stage choice and Job facts: stage (Prospect, Accepted, Signed or [Warranty](#warranty-stage)), with customer and site | `POST /api/operations/job.list` | `projects job.list` | `job_list` |
 | `template.read` | read | Job page: Start estimate uses this template. The response has categories and items with cost codes, and taxable lines under each item. | `POST /api/operations/template.read` | `projects template.read` | `template_read` |
 | `job.create` | write | Jobs: New job in the header line | `POST /api/jobs` (app), `POST /api/operations/job.create` | `projects job.create` | `job_create` |
 | `estimate.import` | write | No screen: agents only. Creates a job with its whole working Estimate as revision 1; the job then opens in Jobs and Estimate like any other. | `POST /api/operations/estimate.import` | `projects estimate.import` | `estimate_import` |
 | `job.read` | read | Job page: saved customer, email and private notes. For older jobs, email and notes read as empty. | `GET /api/jobs/:jobId` (app), `POST /api/operations/job.read` | `projects job.read` | `job_read` |
 | `revision.read` | read | Status footer: Job or Estimate, its full line "Saved revision N" | `POST /api/operations/revision.read` | `projects revision.read` | `revision_read` |
 | `job.update_details` | write | Job page: Name, Email (up to 500 characters), Phone, Site address and Private notes (up to 10,000 characters) | sync `POST /api/jobs/:jobId/draft`, `POST /api/operations/job.update_details` | `projects job.update_details` | `job_update_details` |
+| `job.set_warranty` | write, destructive | No screen sets it. Jobs and the Job page show the [Warranty stage](#warranty-stage). | `POST /api/operations/job.set_warranty` | `projects job.set_warranty` | `job_set_warranty` |
 | `document.attach` | write | Job page: Plans and documents, Add a file | sync `POST /api/jobs/:jobId/documents` + `/draft`, `POST /api/operations/document.attach` | `projects document.attach --file <path>` | `document_attach` |
 | `document.read` | read | Job page: Open on a document's row | `GET /api/jobs/:jobId/documents/:documentId` (app), `POST /api/operations/document.read` | `projects document.read` | `document_read` |
 | `document.remove` | write | Job page: Remove on a document's row | sync `POST /api/jobs/:jobId/draft`, `POST /api/operations/document.remove` | `projects document.remove` | `document_remove` |
@@ -92,6 +93,16 @@ Pass `{"jobId":"synthetic-job","revision":4}` to select revision 4 explicitly. I
 
 `currentAcceptance` says whether the selected revision is the current locked acceptance. `accepted` is the existing packet and acceptance-history indicator. For example, while revision 4 is locked and has a frozen packet, its default read has both flags `true`. After unlocking at revision 4, the default read selects working facts and both flags are `false`. An explicit read of revision 4 still returns its frozen packet with `accepted: true` and `currentAcceptance: false`, including after a later revision is accepted. For an older acceptance that kept only a revision, the default unlocked read at that revision can still have `accepted: true` from its history and `currentAcceptance: false`.
 
+### Warranty stage
+
+A job can be designated Warranty, for work that is finished and under warranty. The designation is saved on the job record beside its snapshot. It changes the stage that `job.list`, the Jobs screen and the Job page show, and nothing else: it keeps no paper, makes no Draw book, records no signature or acceptance, permits no billing and changes no amount. Every estimate, signing, Draws and Billing rule applies as it would without it.
+
+- **With an import.** `estimate.import` takes optional `warranty: {startDate?}` and saves it with revision 1. `startDate` is a real date written `YYYY-MM-DD`; leave it out or send null when it is not known. Repeating the same import is a replay. The same job ID with a different designation is refused with `job_exists`.
+- **Later.** `job.set_warranty` takes `jobId`, `baseRevision`, `requestId`, `warranty: true` or `false`, and an optional `startDate`. It saves a new job revision. Leaving `startDate` out keeps a saved date; null records that it is not known. `warranty: false` removes the designation and returns the job to Prospect, Accepted or Signed. A call that changes nothing is refused with `warranty_unchanged`.
+- **Reads.** For a designated job `job.list` gives `stage: "warranty"`, `warranty: {startDate}` and `contractStage`, which is its `prospect`, `accepted` or `signed` standing. `job.read` and `revision.read` give `warranty`, the latter as of that revision. For other jobs these answers have neither field.
+- **In the app.** Jobs lists the job as Warranty and its Stage choice filters it. The start date is kept in the saved job and is not shown on a screen.
+- An earlier build keeps the saved designation through its own saves and shows the job's Prospect, Accepted or Signed standing.
+
 ### Importing a working Estimate
 
 `estimate.import` creates a new job and its complete working Estimate together as saved revision 1. It is for an Estimate prepared elsewhere and normalized by the agent, where entering it one edit at a time would leave many partial revisions. It adds no template rows. The job uses the starter template ID, as `job.create` does, but none of its categories, items or lines.
@@ -104,6 +115,8 @@ The input is `jobId`, `customerName`, `siteLabel`, optional `customerPhone`, and
 - `items`: `[{itemId, categoryId, code, name, grouped?, allowance?, specification?, allowanceBudget?, customerFurnished?}]`. `specification` is text or null.
 - `lines`: `[{lineId, itemId, name, unit, quantityThousandths, unitCostCents, markupBps, markupMicroPercent?, taxable, note?, allowance?}]`. `quantityThousandths`, `unitCostCents` and `markupBps` are required and may be null: a null quantity or unit cost is not known (Price pending), and a null markup follows the default. 0 is kept as 0. A line markup finer than a whole basis point is sent as `markupMicroPercent` with `markupBps: null`; see [Exact line markup](#exact-line-markup).
 - `exclusions`: optional `[{rowId, text, costCents?}]` proposal exclusions. A missing or null amount is unknown.
+
+A warranty record also sends `warranty` beside `estimate`; see [Warranty stage](#warranty-stage).
 
 The whole input is checked before anything is saved. The import is refused with `invalid_input`, naming the row and field, when:
 

@@ -11,7 +11,7 @@ export const jobWorkflow: Workflow = {
     name: 'job.list',
     tool: 'job_list',
     title: 'List jobs',
-    description: 'List every saved job with its customer, site and stage: Prospect, Accepted or Signed.',
+    description: 'List every saved job with its customer, site and stage: Prospect, Accepted, Signed or Warranty. A Warranty job also gives contractStage, its Prospect, Accepted or Signed standing, and warranty with its start date or null.',
     access: 'read',
     revisioned: false,
     idempotent: true,
@@ -23,11 +23,15 @@ export const jobWorkflow: Workflow = {
     run({ store }) {
       const draws = drawsStoreFor(store);
       const accepted = new Set(draws.jobIds());
-      const jobs = store.listJobs().map((job): JobListEntry => {
-        if (!accepted.has(job.jobId)) return { ...job, stage: 'prospect' };
-        const book = draws.read(job.jobId)?.book;
-        const signed = book && liveContractSigning(book, recordedContractAcceptance(book));
-        return { ...job, stage: signed ? 'signed' : 'accepted' };
+      const jobs = store.listJobs().map(({ warranty, ...job }): JobListEntry => {
+        // Acceptance and signing are read from the Draw book, their one record. Warranty is a designation on the job
+        // that takes the listed stage and leaves that standing as it is.
+        let contractStage: 'prospect' | 'accepted' | 'signed' = 'prospect';
+        if (accepted.has(job.jobId)) {
+          const book = draws.read(job.jobId)?.book;
+          contractStage = book && liveContractSigning(book, recordedContractAcceptance(book)) ? 'signed' : 'accepted';
+        }
+        return warranty ? { ...job, stage: 'warranty', contractStage, warranty } : { ...job, stage: contractStage };
       });
       return { jobs };
     },

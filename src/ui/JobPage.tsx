@@ -44,17 +44,18 @@ function Fact({ label, href, onClick, disabled, children }: {
   </a>;
 }
 
-function JobFacts({ snapshot, standing, stage, schedule, onStart }: {
+function JobFacts({ snapshot, standing, stage, contractStage, schedule, onStart }: {
   snapshot: JobSnapshot;
   standing: DrawsStanding | null;
   stage: JobListEntry['stage'];
+  contractStage?: JobListEntry['contractStage'];
   schedule: JobScheduleFacts;
   onStart: () => void;
 }) {
   const { jobId } = snapshot;
   const estimateHref = jobHref(jobId, 'estimate');
   const drawsHref = jobHref(jobId, 'draws');
-  const figures = jobMoney(snapshot, standing, stage);
+  const figures = jobMoney(snapshot, standing, stage === 'warranty' ? contractStage ?? null : stage);
   const contract = figures.kind === 'contract';
   const summary = contract ? figures.summary : null;
   const book = standing?.kind === 'accepted' ? standing.state.book : null;
@@ -92,10 +93,11 @@ function JobFacts({ snapshot, standing, stage, schedule, onStart }: {
   </nav>;
 }
 
-export function JobPage({ record, standing, stage, schedule, onStart, onDetail, onOpen, onRemove, onAttach, preview, fileError }: {
+export function JobPage({ record, standing, stage, contractStage, schedule, onStart, onDetail, onOpen, onRemove, onAttach, preview, fileError }: {
   record: LocalRecord;
   standing: DrawsStanding | null;
   stage: JobListEntry['stage'];
+  contractStage?: JobListEntry['contractStage'];
   schedule: JobScheduleFacts;
   onStart: () => void;
   onDetail: (field: JobDetail, value: string) => void;
@@ -109,7 +111,7 @@ export function JobPage({ record, standing, stage, schedule, onStart, onDetail, 
   const ready = detailsReady(snapshot);
   return (
     <div className="form-page job-page">
-      <JobFacts snapshot={snapshot} standing={standing} stage={stage} schedule={schedule} onStart={onStart} />
+      <JobFacts snapshot={snapshot} standing={standing} stage={stage} contractStage={contractStage} schedule={schedule} onStart={onStart} />
       <section className="job-customer" aria-labelledby="job-customer">
         <h2 id="job-customer" className="section-head">Customer</h2>
         <div className="form-rows">

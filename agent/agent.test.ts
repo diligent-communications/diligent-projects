@@ -349,6 +349,10 @@ async function syntheticEstimateEdits(call: Call, api: string, jobId: string, la
   assert.equal(ok(await call('job.read', { jobId: imported.jobId })).revision, 1);
   refusedWith(await call('estimate.put_line', { jobId: imported.jobId, baseRevision: 1, requestId: 'price-furnished', lineId: 'furnished-1', unitCostCents: 100 }), 'imported_scope_conflict');
   used.add('estimate.import');
+  const warranty = { jobId: imported.jobId, baseRevision: 1, requestId: 'imported-warranty', warranty: true };
+  assert.deepEqual(ok(await call('job.set_warranty', warranty)).warranty, { startDate: null });
+  assert.equal(ok(await call('job.set_warranty', warranty)).replayed, true);
+  used.add('job.set_warranty');
 
   const category = await edit('put_category', { categoryId: 'sample', code: '1200', name: 'Sample scope' });
   assert.equal(ok(await call('estimate.put_category', category)).replayed, true);
