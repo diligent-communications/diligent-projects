@@ -48,7 +48,7 @@ import { FormDialog } from '../shell/FormDialog.tsx';
 import { OwnerContractFacts, OwnerItemChangeLog } from './OwnerItemAdjustment.tsx';
 import { ownerContractAmounts, workingDrawAllocationLabel } from './owner-items.ts';
 import { useDocumentTitle } from '../ui/document-title.ts';
-import { contingencyLedger, drawHelperRows, drawTotals, issueBlockers, issuedDraws, lineFinishTransferCents, type DrawHelperRow } from './engine.ts';
+import { contingencyLedger, drawHelperRows, drawTotals, isHeldCarriedContingencyRowLocked, isHeldCarriedDraft, isHeldCarriedLineAmountLocked, issueBlockers, issuedDraws, lineFinishTransferCents, type DrawHelperRow } from './engine.ts';
 import { errorMessage, formatMoney, localBusinessDate, messageForCode, parseMoney, type Actor, type BillDocument, type Draw, type DrawBook } from './model.ts';
 import { groupLinesForPacket } from './packet.ts';
 import { drawsStatus, removeStatusItem, setStatusItem, type StatusItem } from '../shell/status.ts';
@@ -633,8 +633,10 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
     }
   }
 
+  const draftDeleteHeld = draw != null && !locked && isHeldCarriedDraft(book, draw.drawId);
+
   async function deleteDraft() {
-    if (!draw || locked) return;
+    if (!draw || locked || draftDeleteHeld) return;
     const removed = draw.drawId;
     if ((await apply({ type: 'remove_draft', drawId: removed })) == null) {
       setConfirmDelete(false);
@@ -736,13 +738,15 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
     void apply({ type: 'mark_draw_final', drawId: target.drawId, final });
   }
 
+  const paneLineAmountLocked = paneLine && draw ? isHeldCarriedLineAmountLocked(book, draw.drawId, paneLine.lineId) : false;
   const lineHelp = paneLine && draw ? (
     <DrawHelperPanel
       key={paneLine.lineId}
       row={paneLine}
       locked={locked}
+      amountLocked={paneLineAmountLocked}
       busy={busy}
-      lineFields={narrow ? <LineFields row={paneLine} drawId={draw.drawId} locked={locked} busy={busy} apply={apply} costPlusJob={costPlusJob} requestLineFinish={requestLineFinish} /> : null}
+      lineFields={narrow ? <LineFields row={paneLine} drawId={draw.drawId} locked={locked} busy={busy} apply={apply} costPlusJob={costPlusJob} requestLineFinish={requestLineFinish} amountLocked={paneLineAmountLocked} /> : null}
       lineNote={<PanelNote {...drawNoteProps(draw, paneLine.lineId, locked, apply)} />}
       changeOrder={Boolean(paneOrder)}
       onUseSuggestion={(lineId) => apply({ type: 'apply_suggestion', drawId: draw.drawId, lineId })}
@@ -1005,7 +1009,14 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
                   ) : (
                     <button type="button" className="button button-plain" disabled={busy} onClick={() => markFinal(draw, true)}>Mark as Final Draw</button>
                   )}
-                  {confirmDelete ? (
+                  {draftDeleteHeld ? (
+                    <span className="confirm-inline">
+                      <button type="button" className="button button-plain" disabled title={messageForCode('carried_billing_held')}>
+                        Delete draft…
+                      </button>
+                      <span className="draws-meta">Carried draft preserved while billing is held.</span>
+                    </span>
+                  ) : confirmDelete ? (
                     <span className="confirm-inline" role="group" aria-label="Delete draft">
                       <span>
                         Delete {drawLabel}
@@ -1054,7 +1065,8 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
         ) : lineHelp ? (
           lineHelp
         ) : paneCharge && draw ? (
-          <ChargePane book={book} row={paneCharge.row} locked={locked || paneCharge.drawId !== draw.drawId} busy={busy}
+          <ChargePane book={book} row={paneCharge.row} locked={locked || paneCharge.drawId !== draw.drawId}
+            removeHeld={isHeldCarriedContingencyRowLocked(book, paneCharge.drawId, paneCharge.row.rowId)} busy={busy}
             onRemove={() => void apply({ type: 'remove_contingency_row', drawId: paneCharge.drawId, rowId: paneCharge.row.rowId })}
             onChooseTax={(taxable) => void apply({ type: 'choose_contingency_tax', drawId: paneCharge.drawId, rowId: paneCharge.row.rowId, taxable })}
           />

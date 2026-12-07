@@ -6,8 +6,8 @@ import { lineFinish, lineLimitCell, type DrawColumnAmounts } from './sheet-figur
 import { CellInput, CellMessage } from '../grid/cells.tsx';
 import type { SheetRow } from '../grid/SheetGrid.tsx';
 import { Icon } from '../shell/icons.tsx';
-import type { DrawHelperRow } from './engine.ts';
-import { formatMoney, formatRate, maxLineNoteLength, parseDrawAmount, parsePercent, type Draw, type DrawAmountInput, type DrawBook } from './model.ts';
+import { isHeldCarriedContingencyRowLocked, isHeldCarriedLineAmountLocked, type DrawHelperRow } from './engine.ts';
+import { formatMoney, formatRate, maxLineNoteLength, messageForCode, parseDrawAmount, parsePercent, type Draw, type DrawAmountInput, type DrawBook } from './model.ts';
 import { type Apply, pctText, type PaneKey, useDraftField } from './draws-screen-shared.ts';
 import { useDrawsDeviceChoice } from './useDraft.ts';
 
@@ -68,16 +68,18 @@ function messageRowFor(row: DrawSheetRow, context: RowContext): SheetRow | null 
   }
   if (row.kind !== 'line' || locked) return null;
   const line = row.line;
+  const amountLocked = isHeldCarriedLineAmountLocked(context.book, draw.drawId, line.lineId);
   const amountDraft = liveDraft(context.drafts, draftKey('amount', draw.drawId, line.lineId), formatMoney(line.actualDrawCents));
   const percentDraft = liveDraft(context.drafts, draftKey('percent', draw.drawId, line.lineId), pctText(line.percentCompleteBps));
   const noteDraft = liveDraft(context.drafts, draftKey('note', draw.drawId, line.lineId), line.note ?? '');
-  const kinds = `${amountDraft?.error ? ' msg-amount' : ''}${percentDraft?.error ? ' msg-percent' : !percentDraft?.state && line.percentCompleteStale ? ' msg-stale' : ''}${noteDraft?.error ? ' msg-note' : ''}`;
+  const stalePercent = !amountLocked && !percentDraft?.state && line.percentCompleteStale;
+  const kinds = `${amountDraft?.error ? ' msg-amount' : ''}${percentDraft?.error ? ' msg-percent' : stalePercent ? ' msg-stale' : ''}${noteDraft?.error ? ' msg-note' : ''}`;
   if (!kinds) return null;
   return {
     key: `${row.key}:message`,
     className: `row-message${kinds}`,
     values: {},
-    cells: { item: <LineMessageCell row={line} drawId={draw.drawId} busy={context.busy} apply={context.apply} /> },
+    cells: { item: <LineMessageCell row={line} drawId={draw.drawId} busy={context.busy} amountLocked={amountLocked} apply={context.apply} /> },
     fallback: null,
   };
 }
@@ -120,6 +122,7 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
   }
   if (row.kind === 'contingency') {
     const charge = row.row;
+    const rowLocked = isHeldCarriedContingencyRowLocked(context.book, draw.drawId, charge.rowId);
     const label = `Contingency · ${charge.description}`;
     const meta = [row.lineLabel ? `For ${row.lineLabel}` : null, charge.costCode ? `Cost code ${charge.costCode}` : null].filter(Boolean).join(' · ');
     return {
@@ -144,7 +147,8 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
               type="button"
               className="button button-plain draws-cell-button"
               aria-label={`Remove ${charge.description}`}
-              disabled={context.busy}
+              disabled={context.busy || rowLocked}
+              title={rowLocked ? messageForCode('carried_billing_held') : undefined}
               onClick={() => void context.apply({ type: 'remove_contingency_row', drawId: draw.drawId, rowId: charge.rowId })}
             >
               <Icon name="close" />
@@ -202,7 +206,8 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
   if (row.kind !== 'line') throw new Error('Expected a Draw line');
   const line = row.line;
   const costPlusLine = line.pricing === 'cost_plus';
-  const billingLocked = locked || line.releasedCents != null;
+  const amountLocked = isHeldCarriedLineAmountLocked(context.book, draw.drawId, line.lineId);
+  const billingLocked = locked || line.releasedCents != null || amountLocked;
   const { finalCents, differenceCents } = lineFinish(line);
   const selectedAmount = amounts.get(draw.drawId)?.lines.get(line.lineId) ?? 0;
   return {
@@ -211,7 +216,7 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
     values: {},
     editable: billingLocked ? (locked ? [] : ['note']) : editableDrawLineColumns(draw, costPlusLine || costPlusJob),
     cells: {
-      item: <LineItemCell row={line} rowKey={row.key} drawId={draw.drawId} locked={locked} indented={row.indented} apply={context.apply} open={context.open} />,
+      item: <LineItemCell row={line} rowKey={row.key} drawId={draw.drawId} locked={locked} amountLocked={amountLocked} indented={row.indented} apply={context.apply} open={context.open} />,
       approved: <div className="cell cell-money"><Money cents={line.approvedCents} /></div>,
       prior: <div className="cell cell-money"><Money cents={line.priorBilledCents} /></div>,
       ...drawAmountCells(amounts.keys(), (drawId) => !billingLocked && drawId === draw.drawId
@@ -496,12 +501,12 @@ export function NoteMessage(props: NoteProps) {
 }
 
 /** The Item cell: the name (a tap opens the line in the pane), and on a phone the status word with any mark. */
-function LineItemCell({ row, rowKey, drawId, locked, indented, apply, open }: LineCellProps & { locked: boolean; indented?: boolean; open: (key: PaneKey) => void }) {
+function LineItemCell({ row, rowKey, drawId, locked, amountLocked = false, indented, apply, open }: LineCellProps & { locked: boolean; amountLocked?: boolean; indented?: boolean; open: (key: PaneKey) => void }) {
   const { amount, percent } = useLineFields({ row, drawId, apply });
   const { note } = useNoteField({ drawId, lineId: row.lineId, saved: row.note ?? '', apply });
   const amountState = locked ? null : amount.state;
   const flag = locked ? 'saved' : amount.error || percent.error || note.error ? 'refused'
-    : amountState != null || percent.state != null || note.state != null || row.percentCompleteStale ? 'pending' : 'saved';
+    : amountState != null || percent.state != null || note.state != null || (!amountLocked && row.percentCompleteStale) ? 'pending' : 'saved';
   const allocation = row.releasedCents == null ? null
     : `Bid ${formatMoney(row.acceptedCents)} · Released ${formatMoney(row.releasedCents)}`;
   return (
@@ -517,9 +522,9 @@ function LineItemCell({ row, rowKey, drawId, locked, indented, apply, open }: Li
 }
 
 /** A line's refused amount or percent, or its out-of-date percent, with Revert or Recalculate, on its own row. */
-function LineMessageCell({ row, drawId, busy, apply }: { row: DrawHelperRow; drawId: string; busy: boolean; apply: Apply }) {
+function LineMessageCell({ row, drawId, busy, amountLocked = false, apply }: { row: DrawHelperRow; drawId: string; busy: boolean; amountLocked?: boolean; apply: Apply }) {
   const { amount, percent, commitPercent } = useLineFields({ row, drawId, apply });
-  const stale = !percent.error && percent.state == null && row.percentCompleteStale;
+  const stale = !amountLocked && !percent.error && percent.state == null && row.percentCompleteStale;
   const recalculateLabel = `Recalculate ${formatRate(row.percentCompleteBps)}`;
   const staleMessage = 'Out of date after a later Draw.';
   const target = {
@@ -556,7 +561,7 @@ function LineMessageCell({ row, drawId, busy, apply }: { row: DrawHelperRow; dra
 }
 
 /** On a phone the pane carries the rest of the line: Approved, Prior, percent complete, Left and Done. */
-export function LineFields({ row, drawId, locked, busy, apply, costPlusJob, requestLineFinish }: { row: DrawHelperRow; drawId: string; locked: boolean; busy: boolean; apply: Apply; costPlusJob: boolean; requestLineFinish: RowContext['requestLineFinish'] }) {
+export function LineFields({ row, drawId, locked, busy, apply, costPlusJob, requestLineFinish, amountLocked = false }: { row: DrawHelperRow; drawId: string; locked: boolean; busy: boolean; apply: Apply; costPlusJob: boolean; requestLineFinish: RowContext['requestLineFinish']; amountLocked?: boolean }) {
   const { percent, commitPercent } = useLineFields({ row, drawId, apply });
   return (
     <>
@@ -577,7 +582,7 @@ export function LineFields({ row, drawId, locked, busy, apply, costPlusJob, requ
         {!costPlusJob && row.pricing === 'cost_plus' ? <div><dt>%</dt><dd>Cost+</dd></div> : null}
       </dl>
       <div className="helper-fields">
-        {locked || row.releasedCents != null || costPlusJob || row.pricing === 'cost_plus' ? null : (
+        {locked || row.releasedCents != null || amountLocked || costPlusJob || row.pricing === 'cost_plus' ? null : (
           <label className="helper-field">
             % complete
             <input

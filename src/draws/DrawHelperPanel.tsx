@@ -29,6 +29,8 @@ export function StatusWord({ row }: { row: Pick<DrawHelperRow, 'status'> }) {
 type Props = {
   row: DrawHelperRow;
   locked: boolean;
+  /** True when a carried held draft amount cannot be restored by ordinary editing. */
+  amountLocked?: boolean;
   /** A write is in flight: buttons that send one wait. */
   busy?: boolean;
   /** On a phone the pane also carries the line's other columns (Approved, Prior, %, Left, Done). */
@@ -46,7 +48,7 @@ type Props = {
  * cost and profit to date against the target, and the three fields that change the figures. A finished line is
  * closed: no suggestion is offered, and it cannot be billed until it is reopened.
  */
-export function DrawHelperPanel({ row, locked, busy = false, lineFields, lineNote, changeOrder = false, onUseSuggestion, onOverride, onManualCost, onMarkup }: Props) {
+export function DrawHelperPanel({ row, locked, amountLocked = false, busy = false, lineFields, lineNote, changeOrder = false, onUseSuggestion, onOverride, onManualCost, onMarkup }: Props) {
   const overridden = row.overrideCostCents != null;
   const costPlus = row.pricing === 'cost_plus';
   const suggestion = row.done ? null : row.suggestedBillCents;
@@ -98,6 +100,7 @@ export function DrawHelperPanel({ row, locked, busy = false, lineFields, lineNot
           </>
         )}
       </dl>
+      {amountLocked ? <p className="draws-meta">Carried amount preserved while billing is held.</p> : null}
       {row.group ? <>
         <h3>Estimate breakdown</h3>
         <dl className="helper-rows">
@@ -105,7 +108,7 @@ export function DrawHelperPanel({ row, locked, busy = false, lineFields, lineNot
         </dl>
       </> : null}
       {lineNote ? <div className="helper-fields">{lineNote}</div> : null}
-      {!locked && suggestion != null ? (
+      {!locked && !amountLocked && suggestion != null ? (
         <div className="helper-actions">
           <button type="button" className="button" disabled={busy} onClick={() => onUseSuggestion(row.lineId)}>
             Bill suggested {sheetMoney(suggestion)}
