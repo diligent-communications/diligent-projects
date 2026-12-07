@@ -1,7 +1,7 @@
 import { exclusionsId, paperIds } from '../documents/wording.ts';
 import { themePresets } from '../theme/presets.js';
 
-export type SettingsSectionId = 'business' | 'invoices' | 'documents' | 'estimates' | 'appearance' | 'backup';
+export type SettingsSectionId = 'business' | 'invoices' | 'documents' | 'estimates' | 'appearance' | 'backup' | 'agents';
 
 const sections = [
   {
@@ -44,6 +44,11 @@ const sections = [
     id: 'backup', label: 'Backup', icon: 'backup',
     description: 'Download a copy of your Projects data.',
     groups: [{ id: 'backup', title: 'Backup', rows: ['download-backup'] }],
+  },
+  {
+    id: 'agents', label: 'Agent access', icon: 'agents',
+    description: 'Let agents on this computer see unsent edits in this browser.',
+    groups: [{ id: 'pairing', title: 'This browser', rows: ['agent-pairing'] }],
   },
 ] as const;
 

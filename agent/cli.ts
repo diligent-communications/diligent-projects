@@ -18,6 +18,7 @@ import { themeFileLimit, type SavedTheme } from '../src/theme/theme.js';
 import { themeFileText } from '../src/theme/theme-file.ts';
 import { maxLogoBytes } from '../src/billing/model.ts';
 import { agentActor, apiAddress, callOperation } from './client.ts';
+import { pairBrowser } from './pair.ts';
 
 export type CliResult = { code: number; stdout: string; stderr: string };
 
@@ -41,6 +42,7 @@ function usage(): string {
     '  projects help                      list operations',
     '  projects help <operation>          show one operation and its inputs',
     '  projects catalog                   print the whole catalog as JSON',
+    '  projects pair [--open false]       pair a browser profile on this computer for agent access',
     '  projects <operation> --<input> <value> ...',
     '',
     'Options for every operation:',
@@ -141,6 +143,7 @@ export async function runCli(argv: string[], env: Record<string, string | undefi
     return { code: 0, stdout: operationHelp(definition), stderr: '' };
   }
   if (command === 'catalog') return { code: 0, stdout: `${JSON.stringify({ operations: catalogView() }, null, 2)}\n`, stderr: '' };
+  if (command === 'pair') return await pairBrowser(rest, env);
   const definition = findOperation(command);
   if (!definition) return usageError(`There is no operation named ${command}. Run "projects help" to list them.`, command);
   if (rest.includes('--help')) return { code: 0, stdout: operationHelp(definition), stderr: '' };

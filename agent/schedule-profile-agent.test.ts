@@ -13,6 +13,7 @@ import { createJobStore } from '../server/job-store.ts';
 import { handleApi } from '../server/local-api.ts';
 import { findOperation, type OperationAnswer } from '../server/operations.ts';
 import { createDeviceBridgeClient, type DeviceAdapter, type DeviceInventory } from '../src/offline/device-edits-bridge.ts';
+import { pairTestProfile } from '../src/offline/device-pairing-fixture.ts';
 import { createScheduleDeviceActions } from '../src/offline/schedule-device-edits.ts';
 import { createScheduleProfile, storedScheduleJobs } from '../src/offline/schedule-profile.ts';
 import { httpScheduleTransport } from '../src/schedule/http-transport.ts';
@@ -134,6 +135,8 @@ async function fixture(t: TestContext) {
   const appTransport = httpScheduleTransport((url, init) => fetch(`${api}${url}`, init));
   const locks = screenLocks();
   const lock = async <T>(_subject: string, run: () => Promise<T>) => run();
+  // The desktop profile is paired the way the projects CLI and a pairing link pair it.
+  await pairTestProfile(api, profile.backing);
   /** A tab of the paired profile: its mounted screens, and the shell inventory when it is the elected shell tab. */
   const tab = (shell?: { transport?: ScheduleTransport }) => {
     const adapters = new Map<string, DeviceAdapter>();

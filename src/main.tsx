@@ -14,6 +14,7 @@ import { JobApp } from './ui/JobApp';
 import { deviceStorage, discardOldLayouts } from './grid/layout';
 import { startDeviceEdits } from './offline/device-edits-bridge';
 import { startDeviceProfile } from './offline/device-profile';
+import { startPairingLinks } from './offline/device-pairing';
 import { startAppearance } from './theme/appearance.ts';
 import './ui/job.css';
 import './billing/billing.css';
@@ -27,6 +28,9 @@ if (import.meta.env.PROD && 'serviceWorker' in navigator) {
 const root = document.getElementById('root');
 if (!root) throw new Error('missing_root');
 
+// A pairing link's handoff leaves the address before the app or anything else reads it, on opening and on a later
+// hash change in an open tab; its listener is added before the app's own.
+startPairingLinks(window, localStorage);
 const storage = deviceStorage();
 startAppearance(window, storage);
 discardOldLayouts(storage);

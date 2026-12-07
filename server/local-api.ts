@@ -5,7 +5,7 @@ import { backupZip } from './backup.ts';
 import { appRequestLimit, documentRequestLimit, isDocumentName, isMediaType, refusedJsonNumber, refusedJsonNumberMessage } from '../src/jobs/limits.ts';
 import { readEstimateSnapshot, sameJobSnapshot, type Actor, type JobDocument } from '../src/jobs/revision.ts';
 import { isDocumentId, isStorageId, type JobStore } from './job-store.ts';
-import { handleDevicePage } from './device-edits-mailbox.ts';
+import { deviceMailboxFor, handleDevicePage } from './device-edits-mailbox.ts';
 import { isDevicePageOrigin } from '../src/offline/device-edits.ts';
 import {
   OperationFailure,
@@ -207,10 +207,20 @@ export async function handleApi(store: JobStore, request: IncomingMessage, respo
         return rejectGuard(response, 'foreign_origin');
       }
       const route = parts[2]!;
-      if (!['exchange', 'close', 'claim', 'applied', 'finish'].includes(route)) {
+      if (!['enroll', 'unpair', 'exchange', 'close', 'claim', 'applied', 'finish'].includes(route)) {
         return sendJson(response, 404, { error: 'unknown_route' });
       }
-      return sendJson(response, 200, handleDevicePage(store, route, await readRequest(appRequestLimit)));
+      return sendJson(response, 200, handleDevicePage(store, route, await readRequest(appRequestLimit), origin));
+    }
+    if (request.method === 'POST' && url.pathname === '/api/device-pairing/handoff') {
+      // Only a local program such as the projects CLI asks for a pairing link. A browser always names the page that
+      // sent a POST, so a page on any origin, including this one, cannot mint a link to pair itself.
+      // (Node's own fetch adds Sec-Fetch-Mode, but never Origin or Sec-Fetch-Site.)
+      if (header(request.headers, 'origin') || header(request.headers, 'sec-fetch-site')) {
+        return rejectGuard(response, 'foreign_origin');
+      }
+      await readRequest(appRequestLimit);
+      return sendJson(response, 200, deviceMailboxFor(store).handoff());
     }
     if (operationRoute) {
       const body = await readRequest(documentRequestLimit);

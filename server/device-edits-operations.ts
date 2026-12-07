@@ -16,7 +16,7 @@ const operations: OperationDefinition[] = [
   {
     ...read, appRoutes: [],
     name: 'device_edits.list', tool: 'device_edits_list', title: 'List device drafts',
-    description: 'List device mirrors and whether they are fresh, last seen or unknown. Only a mounted desktop workspace publishes drafts.',
+    description: 'List device mirrors and whether they are fresh, last seen or unknown. Only a browser profile paired on this computer publishes drafts; an unpaired profile never appears.',
     app: 'The open desktop workspace and its device status',
     input: { properties: {}, required: [] },
     run: ({ store }) => deviceMailboxFor(store).list(),
@@ -59,6 +59,25 @@ const operations: OperationDefinition[] = [
     },
     run: ({ store }, input) => deviceMailboxFor(store).result(input.receiptId as string),
   },
+  {
+    ...read, appRoutes: [],
+    name: 'device_edits.pairings', tool: 'device_edits_pairings', title: 'List paired browser profiles',
+    description: 'List the browser profiles paired for agent access on this computer, when each was paired or turned off, and how many of its page sessions are live. Grants are never shown. Pair a profile with the projects pair command on this computer.',
+    app: 'Settings, Agent access',
+    input: { properties: {}, required: [] },
+    run: ({ store }) => deviceMailboxFor(store).pairings(),
+  },
+  {
+    name: 'device_edits.unpair', tool: 'device_edits_unpair', title: "Turn off a profile's agent access",
+    description: 'Turn off agent access for one paired browser profile. Its page sessions and published drafts end at once, and its earlier tokens and last-seen copies can no longer be read or used. Its unsent edits stay in that browser, where the person keeps editing and saving. Turning it off again answers the same.',
+    access: 'write', revisioned: false, idempotent: true, destructive: false,
+    subject: 'paired browser profile', app: 'Settings, Agent access, Unpair', appRoutes: [],
+    input: {
+      properties: { profileId: { type: 'string', pattern: idPattern, description: 'The profileId from device_edits.pairings.' } },
+      required: ['profileId'],
+    },
+    run: ({ store }, input) => deviceMailboxFor(store).revoke(input.profileId as string),
+  },
 ];
 
 export const deviceEditsWorkflow: Workflow = {
@@ -66,5 +85,6 @@ export const deviceEditsWorkflow: Workflow = {
   refusals: {
     device_state_changed: 409, action_unavailable: 409, wrong_session: 409,
     device_not_live: 409, unknown_device_request: 404, device_choice_busy: 423, device_mailbox_busy: 423,
+    device_not_paired: 403, device_pairing_revoked: 403, pairing_handoff_invalid: 403, unknown_pairing: 404, pairing_busy: 429,
   },
 };

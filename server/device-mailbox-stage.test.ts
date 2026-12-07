@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { backupManifest } from './backup.ts';
-import { deviceMailboxFor } from './device-edits-mailbox.ts';
+import { deviceMailboxFor, type DevicePageAuth } from './device-edits-mailbox.ts';
 import { createJobStore } from './job-store.ts';
 import {
   recoverBillingStages, recoverDeviceMailboxStages, recoverDrawsStages, recoverJobsStages, recoverScheduleStages, recoverThemeStages,
@@ -18,10 +18,12 @@ import { httpStatus, runOperation } from './operations.ts';
 // store saves. A stage Windows still holds after a refused write is kept with its record and removed once released.
 // All mailbox content here is synthetic.
 
-const owner = { profileId: 'synthetic-profile', sessionId: 'synthetic-page' };
+const origin = 'http://127.0.0.1:5199';
+/** The paired page: enrolled for each setup's own mailbox, as the projects CLI and a pairing link would. */
+let owner: DevicePageAuth;
 const actor = { kind: 'agent', label: 'Synthetic agent' } as const;
 const localSubject = 'schedule/synthetic-job';
-const subject = `${owner.profileId}/${localSubject}`;
+let subject = '';
 const snapshot = { subject: localSubject, version: 'v1', value: {}, actions: [{ action: 'check_now', label: 'Check now' }] };
 const stagePattern = /^device-edits\.json\.[0-9a-f-]{36}\.tmp$/;
 const recordPattern = /^\.staging-device-edits\+[0-9a-f-]{36}$/;
@@ -38,6 +40,9 @@ function setup(t: TestContext) {
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const store = createJobStore(directory);
   const mailbox = deviceMailboxFor(store);
+  const paired = mailbox.enroll(origin, mailbox.handoff().handoff);
+  owner = { profileId: paired.profileId, sessionId: 'synthetic-page', grant: paired.grant, installationId: paired.installationId, origin };
+  subject = `${owner.profileId}/${localSubject}`;
   mailbox.exchange(owner, { status: 'ready', subjects: [snapshot] });
   const offer = mailbox.read(subject).actions[0];
   assert.ok(offer);
