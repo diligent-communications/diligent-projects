@@ -1,7 +1,7 @@
 import type { EstimateDraft } from '../estimate/model.ts';
 import { withSavedCustomerFurnished, type ProposalRow } from '../estimate/proposal.ts';
 import { mergeDocumentSync } from './record-save.ts';
-import { adoptTabRecord, documentFlagsForSnapshot, sameJobSnapshot, tabNoticeFor, withLocalSnapshot, type JobSnapshot, type LocalRecord } from './revision.ts';
+import { adoptTabRecord, carryOntoRefusal, documentFlagsForSnapshot, missedKeepRefusal, sameJobSnapshot, tabNoticeFor, withLocalSnapshot, type JobSnapshot, type LocalRecord } from './revision.ts';
 
 function sameTabProgress(current: LocalRecord, next: LocalRecord) {
   return Boolean(current.writerId)
@@ -74,6 +74,16 @@ export function recordAfterOpenSave(chosen: LocalRecord, saved: LocalRecord): Lo
  * A same-tab acknowledgement is not treated as another tab.
  */
 export function reconcileSyncResult(current: LocalRecord, next: LocalRecord): LocalRecord {
+  if (!current.tabNotice && current.writerId === next.writerId && missedKeepRefusal(current, next)) {
+    const joined = carryOntoRefusal(current, next);
+    return {
+      ...joined,
+      documentSync: mergeDocumentSync(next, current),
+      documentLocal: documentFlagsForSnapshot(joined.snapshot, next.documentLocal, current.documentLocal),
+      stored: current.browserSaveError ? false : joined.stored,
+      browserSaveError: current.browserSaveError,
+    };
+  }
   if (current.browserSaveError) {
     const conflict = current.conflict ?? next.conflict;
     return {
