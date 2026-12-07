@@ -206,16 +206,23 @@ export function priorBilledCents(book: DrawBook, lineId: string, beforeDrawNumbe
   return total;
 }
 
-function priorNetCents(book: DrawBook, line: DrawLine, beforeDrawNumber = Infinity): number {
+/**
+ * Billing before tax on a line from issued Draws. Null when a Draw carried from earlier records billed the line gross
+ * without a rate or tax choice to split it by: the tax inside that gross is unknown, so it is never counted as revenue.
+ */
+function priorNetCents(book: DrawBook, line: DrawLine, beforeDrawNumber = Infinity): number | null {
   const { lineId } = line;
-  return checkedSum(issuedDraws(book).filter((draw) => draw.issue!.drawNumber < beforeDrawNumber).map((draw) => {
-    const { snapshot } = draw.issue!;
+  const nets = issuedDraws(book).filter((draw) => draw.issue!.drawNumber < beforeDrawNumber).map((draw) => {
+    const { snapshot, original } = draw.issue!;
     const cents = entryCents(draw, lineId);
     const frozenNet = line.group ? snapshot.invoiceLines?.find((row) => row.lineId === lineId) : undefined;
     if (frozenNet) return frozenNet.amountCents;
-    return cents && snapshot.amountsIncludeTax && snapshot.taxRateBps != null && packetLineTaxChoices(snapshot).get(lineId) === true
-      ? splitGrossCents(cents, snapshot.taxRateBps).netCents : cents;
-  }));
+    if (!cents || !snapshot.amountsIncludeTax) return cents;
+    const taxable = packetLineTaxChoices(snapshot).get(lineId);
+    if (taxable === true && snapshot.taxRateBps != null) return splitGrossCents(cents, snapshot.taxRateBps).netCents;
+    return taxable === false || !original ? cents : null;
+  });
+  return nets.includes(null) ? null : checkedSum(nets as number[]);
 }
 
 export type ContingencyLedger = {
@@ -452,8 +459,9 @@ export function drawHelperRow(book: DrawBook, drawId: string, lineId: string, ch
     : draw.issue && !inclusive && draw.issue.snapshot.totals.taxableCents === undefined && rate !== null
     ? applyBps(actual, rate)
     : lineTax(actual);
-  const profitBasis = !inclusive ? toDate : actualTax == null && actual > 0 ? null
-    : checkedAdd(priorNetCents(book, line, draw.issue?.drawNumber), actual - (actualTax ?? 0));
+  const priorNet = inclusive ? priorNetCents(book, line, draw.issue?.drawNumber) : null;
+  const profitBasis = !inclusive ? toDate : (actualTax == null && actual > 0) || priorNet === null ? null
+    : checkedAdd(priorNet, actual - (actualTax ?? 0));
   return {
     transfersOnFinish: usesLineFinishTransfer(book, line),
     releasedCents: release?.cents ?? null,

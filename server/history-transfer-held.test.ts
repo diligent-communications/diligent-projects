@@ -274,3 +274,27 @@ test('no issue or recovery path bills the held job, and an unrelated job bills a
   assert.equal(ok(pine.call('draws.get_book')).data.book.draws.length, 4);
   assert.equal(ok(cedar.call('draws.get_book')).data.book.draws.filter((draw: Row) => draw.status === 'issued').length, 4);
 });
+
+test('the held draft shows profit Not calculated where carried gross hides unknown tax, and keeps every gross figure', (t) => {
+  const { pine } = setup(t);
+  ok(pine.importIt('pine-1', pineHeldHistory()));
+  const before = ok(pine.call('draws.get_draw', { drawId: 'pine-draw-4' })).data;
+  ok(pine.write('draws.set_manual_cost', { lineId: 'p8', manualCostCents: 60000 }));
+  ok(pine.write('draws.set_cost_override', { lineId: 'p8', overrideCostCents: 65000 }));
+  ok(pine.write('draws.set_manual_cost', { lineId: 'p3', manualCostCents: 50000 }));
+  const after = ok(pine.call('draws.get_draw', { drawId: 'pine-draw-4' })).data;
+  const row = (lineId: string) => (after.helperRows as Row[]).find((item) => item.lineId === lineId)!;
+
+  // p8 was billed 100000 gross on carried Draw 3, which states no split, rate or tax choice.
+  const p8 = row('p8');
+  assert.deepEqual([p8.priorBilledCents, p8.actualDrawCents, p8.toDateCents, p8.recordedCostCents, p8.overrideCostCents], [100000, 5000, 105000, 60000, 65000]);
+  assert.deepEqual([p8.profitToDateCents, p8.basisProfitToDateCents, p8.status], [null, null, { tone: 'gray', label: 'Not calculated' }]);
+  const p3 = row('p3');
+  assert.deepEqual([p3.priorBilledCents, p3.toDateCents, p3.profitToDateCents, p3.status.label], [115000, 115000, null, 'Not calculated']);
+
+  // Recording cost changes no gross, balance, total or gate, and the hold stays.
+  assert.deepEqual([after.totals, after.blockers, after.contingency, after.wholeJob], [before.totals, before.blockers, before.contingency, before.wholeJob]);
+  assert.deepEqual((after.helperRows as Row[]).map((item) => [item.lineId, item.priorBilledCents, item.toDateCents, item.ceilingCents]),
+    (before.helperRows as Row[]).map((item) => [item.lineId, item.priorBilledCents, item.toDateCents, item.ceilingCents]));
+  refused(pine.write('draws.issue_draw', { drawId: 'pine-draw-4', issueDate: today }), 'carried_billing_held');
+});

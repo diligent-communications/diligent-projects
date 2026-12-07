@@ -12,6 +12,7 @@ import { dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { cedarEstimateImport, cedarGrossHistory, cedarHistory, cedarJobId, files, grossOnlyFiles } from '../checks/history-transfer-fixture.ts';
 import { buildDraftPacketPreview } from '../src/draws/packet.ts';
+import { splitGrossCents } from '../src/draws/line-tax.ts';
 import type { Actor, DrawBook } from '../src/draws/model.ts';
 import { billingStoreFor } from './billing-store.ts';
 import { catchUpDrawInvoices } from './draw-invoices.ts';
@@ -269,4 +270,51 @@ test('billing stays held after a synthetic signing: Draw 4 does not issue and no
   assert.deepEqual(ok(s.call('draws.get_draw', { drawId: 'draw-4' })).data.blockers, ['carried_billing_held'], 'the signing clears only its own gate');
   assert.deepEqual(storeBytes(s.directory), before, 'the refusal writes nothing');
   assert.equal(readdirSync(s.directory).includes('billing.json'), false, 'no invoice');
+});
+
+/** Profit facts a reviewer reads from draws.get_draw for each line, next to the exact gross figures. */
+function profitRows(s: ReturnType<typeof open>, costs: Record<string, [number, number | null]>): Record<string, Row> {
+  for (const [lineId, [manualCostCents, overrideCostCents]] of Object.entries(costs)) {
+    ok(s.write('draws.set_manual_cost', { lineId, manualCostCents }));
+    if (overrideCostCents != null) ok(s.write('draws.set_cost_override', { lineId, overrideCostCents }));
+  }
+  const rows = ok(s.call('draws.get_draw', { drawId: 'draw-4' })).data.helperRows as Row[];
+  return Object.fromEntries(rows.filter((row) => row.lineId in costs).map((row) => [row.lineId, {
+    gross: [row.priorBilledCents, row.actualDrawCents, row.toDateCents], profit: row.profitToDateCents, basisProfit: row.basisProfitToDateCents, status: row.status.label,
+  }]));
+}
+
+const net = (gross: number) => splitGrossCents(gross, 825).netCents;
+
+test('carried gross with no stated tax split leaves profit Not calculated; stated and non-taxable history still nets exactly', (t) => {
+  const costs: Record<string, [number, number | null]> = { demo: [90000, null], roof: [400000, 450000], permit: [30000, null] };
+  const complete = setup(t, Object.keys(files) as (keyof typeof files)[]);
+  ok(complete.importIt('complete-1', cedarHistory()));
+  const full = profitRows(complete, costs);
+  const fullGross = new Map(Object.entries(full as Record<string, Row>).map(([lineId, row]) => [lineId, row.gross]));
+  const roofBasis = net(200000) + net(300000) + net(149499);
+  assert.deepEqual(full, {
+    demo: { gross: [129900, 0, 129900], profit: net(129900) - 90000, basisProfit: null, status: full.demo!.status },
+    roof: { gross: [500000, 149499, 649499], profit: roofBasis - 400000, basisProfit: roofBasis - 450000, status: full.roof!.status },
+    permit: { gross: [50000, 0, 50000], profit: 20000, basisProfit: null, status: full.permit!.status },
+  }, 'a complete history nets each stated Draw at its rate, and an explicitly non-taxable line keeps its gross as net');
+  for (const row of Object.values(full)) assert.notEqual(row.status, 'Not calculated');
+
+  // Draws 1 and 2 state only the gross: the tax inside it is unknown, so profit on any line they billed is not calculated.
+  const gross = setup(t);
+  ok(gross.importIt('gross-1'));
+  const held = profitRows(gross, costs);
+  for (const lineId of Object.keys(costs)) {
+    assert.deepEqual(held[lineId], { gross: fullGross.get(lineId), profit: null, basisProfit: null, status: 'Not calculated' }, `${lineId}: gross kept, profit unknown`);
+  }
+
+  // Draw 2 with its split stated: roof's history is known again and nets exactly as in the complete history.
+  const partial = setup(t);
+  const history = cedarGrossHistory();
+  Object.assign(history.draws[1], { subtotalCents: 733605, taxCents: 60520 });
+  ok(partial.importIt('partial-1', history));
+  const mixed = profitRows(partial, costs);
+  assert.deepEqual(mixed.roof, full.roof, 'stated history nets exactly');
+  assert.deepEqual([mixed.demo!.profit, mixed.permit!.profit, mixed.demo!.status, mixed.permit!.status], [null, null, 'Not calculated', 'Not calculated'],
+    'Draw 1 still states no split, so its lines stay unknown, including the one marked non-taxable today');
 });
