@@ -207,7 +207,7 @@ function LegacyInvoiceTab({ invoiceId, status, readInvoice }: { invoiceId: strin
 
 export function PacketView({ book, draw, invoiceStatus }: { book: DrawBook; draw: Draw; invoiceStatus?: DrawInvoiceFact['status'] }) {
   if (draw.status === 'draft') return <DraftPaperView book={book} draw={draw} />;
-  if (draw.issue?.original) return <CarriedOriginalView key={draw.issue.original.sha256} jobId={book.jobId} draw={draw} />;
+  if (draw.issue?.original) return <CarriedOriginalView key={draw.drawId} jobId={book.jobId} draw={draw} />;
   if (draw.issue?.paper) return <KeptPaperView key={`${draw.issue.paper.sha256}:${invoiceStatus}`} jobId={book.jobId} drawId={draw.drawId} invoiceId={draw.issue.invoiceId} />;
   try {
     return <DrawPacket packet={reprintPacket(book, draw.drawId)} />;
@@ -307,6 +307,8 @@ function DraftPaperView({ book, draw }: { book: DrawBook; draw: Draw }) {
     };
   }, [attempt]);
 
+  // A held job prepares no packet: its computed limits are not a contract total or a balance to put on paper.
+  if (book.transfer?.billingHold) return <p className="draws-meta" role="note">Billing on this job is held until a contract and funding basis is approved, so no packet is prepared for this draft.</p>;
   if (!profile) return error ? (
     <p className="draws-error is-banner alert-strip is-danger" role="alert">
       {error}{' '}

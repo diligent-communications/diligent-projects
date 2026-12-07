@@ -53,12 +53,25 @@ export function attributedDrawLabel(book: DrawBook, lineId: string): string | nu
 
 /** The total that this row can bill across all Draws. */
 export function lineCeilingCents(book: DrawBook, line: DrawLine): number | null {
-  if (line.pricing !== 'cost_plus') return line.approvedCents - (activeLineRelease(book, line.lineId)?.cents ?? 0);
+  if (line.pricing !== 'cost_plus') return line.approvedCents - (activeLineRelease(book, line.lineId)?.cents ?? 0) + carriedOrderUseCents(book, line);
   const current = findLine(book, line.lineId);
   const entries = costPlusLineEntries(book, current);
   if (!entries.length) return current.manualCostCents === 0 ? costPlusPrice(book, current, 0)?.grossCents ?? null : null;
   if (entries.some(({ price }) => price === null)) return null;
   return checkedSum(entries.map(({ price }) => price!.grossCents));
+}
+
+/**
+ * Billing limit moved by carried change-order uses: in on the estimate line whose submitted rows billed the order's
+ * cents, out of the order. The total limit is unchanged, and each billed cent is counted once.
+ */
+export function carriedOrderUseCents(book: DrawBook, line: DrawLine): number {
+  let cents = 0;
+  for (const use of book.carriedOrderUses ?? []) {
+    if (use.lineId === line.lineId) cents = checkedAdd(cents, use.cents);
+    if (line.changeOrderId !== undefined && use.changeOrderId === line.changeOrderId) cents = checkedAdd(cents, -use.cents);
+  }
+  return cents;
 }
 
 /** The published contract basis is distinct from the ceiling that controls new billing. */
@@ -193,16 +206,23 @@ export function priorBilledCents(book: DrawBook, lineId: string, beforeDrawNumbe
   return total;
 }
 
-function priorNetCents(book: DrawBook, line: DrawLine, beforeDrawNumber = Infinity): number {
+/**
+ * Billing before tax on a line from issued Draws. Null when a Draw carried from earlier records billed the line gross
+ * without a rate or tax choice to split it by: the tax inside that gross is unknown, so it is never counted as revenue.
+ */
+function priorNetCents(book: DrawBook, line: DrawLine, beforeDrawNumber = Infinity): number | null {
   const { lineId } = line;
-  return checkedSum(issuedDraws(book).filter((draw) => draw.issue!.drawNumber < beforeDrawNumber).map((draw) => {
-    const { snapshot } = draw.issue!;
+  const nets = issuedDraws(book).filter((draw) => draw.issue!.drawNumber < beforeDrawNumber).map((draw) => {
+    const { snapshot, original } = draw.issue!;
     const cents = entryCents(draw, lineId);
     const frozenNet = line.group ? snapshot.invoiceLines?.find((row) => row.lineId === lineId) : undefined;
     if (frozenNet) return frozenNet.amountCents;
-    return cents && snapshot.amountsIncludeTax && snapshot.taxRateBps != null && packetLineTaxChoices(snapshot).get(lineId) === true
-      ? splitGrossCents(cents, snapshot.taxRateBps).netCents : cents;
-  }));
+    if (!cents || !snapshot.amountsIncludeTax) return cents;
+    const taxable = packetLineTaxChoices(snapshot).get(lineId);
+    if (taxable === true && snapshot.taxRateBps != null) return splitGrossCents(cents, snapshot.taxRateBps).netCents;
+    return taxable === false || !original ? cents : null;
+  });
+  return nets.includes(null) ? null : checkedSum(nets as number[]);
 }
 
 export type ContingencyLedger = {
@@ -439,8 +459,9 @@ export function drawHelperRow(book: DrawBook, drawId: string, lineId: string, ch
     : draw.issue && !inclusive && draw.issue.snapshot.totals.taxableCents === undefined && rate !== null
     ? applyBps(actual, rate)
     : lineTax(actual);
-  const profitBasis = !inclusive ? toDate : actualTax == null && actual > 0 ? null
-    : checkedAdd(priorNetCents(book, line, draw.issue?.drawNumber), actual - (actualTax ?? 0));
+  const priorNet = inclusive ? priorNetCents(book, line, draw.issue?.drawNumber) : null;
+  const profitBasis = !inclusive ? toDate : (actualTax == null && actual > 0) || priorNet === null ? null
+    : checkedAdd(priorNet, actual - (actualTax ?? 0));
   return {
     transfersOnFinish: usesLineFinishTransfer(book, line),
     releasedCents: release?.cents ?? null,
@@ -578,6 +599,7 @@ export function issueBlockers(book: DrawBook, drawId: string): string[] {
   const draw = findDraw(book, drawId);
   if (draw.status === 'issued') return ['draw_already_issued'];
   const blockers: string[] = [];
+  if (book.transfer?.billingHold) blockers.push('carried_billing_held');
   if (!book.amountsIncludeTax) blockers.push('estimate_tax_inclusive_required');
   if (!contractOpensBilling(book, recordedContractAcceptance(book))) blockers.push('contract_not_signed');
   const totals = drawTotals(book, drawId);

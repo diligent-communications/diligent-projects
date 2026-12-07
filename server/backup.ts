@@ -440,7 +440,8 @@ function checkCarriedOriginals(entries: Map<string, KeptEntry>, draws: Record<st
       const issue = table(draw.issue);
       const priors = Array.isArray(draw.priorIssues) ? draw.priorIssues.map((prior) => table(prior).original) : [];
       for (const original of [issue.original, ...priors]) {
-        if (original === undefined) continue;
+        // A revision carried without its original refers to no file, so there is nothing to back up for it.
+        if (original === undefined || table(original).unavailable === true) continue;
         const { sha256, byteLength, fileName } = table(original);
         const entry = typeof sha256 === 'string' && /^[a-f0-9]{64}$/.test(sha256) ? entries.get('bill-documents/' + jobId + '/' + sha256) : undefined;
         if (!entry || entry.unclaimed || entry.sha256 !== sha256 || entry.byteLength !== byteLength) {

@@ -104,7 +104,7 @@ test('the money matrix: each carried Draw keeps its submitted cents, number, dat
   assert.equal(existsSync(join(s.directory, 'billing.json')), false, 'no invoice or Billing record');
 
   const issued = book.draws.filter((draw) => draw.status === 'issued');
-  assert.deepEqual(issued.map((draw) => [draw.drawId, draw.issue!.drawNumber, draw.issue!.issuedAt, draw.issue!.snapshot.issueDate, draw.issue!.original!.sha256]), [
+  assert.deepEqual(issued.map((draw) => [draw.drawId, draw.issue!.drawNumber, draw.issue!.issuedAt, draw.issue!.snapshot.issueDate, (draw.issue!.original as { sha256: string }).sha256]), [
     ['draw-1', 1, '2026-09-15', '2026-09-15', files.d1!.document.sha256],
     ['draw-2', 2, '2026-10-15', '2026-10-15', files.d2!.document.sha256],
     ['draw-3', 3, '2026-11-15', '2026-11-15', files.d3!.document.sha256],
@@ -119,7 +119,7 @@ test('the money matrix: each carried Draw keeps its submitted cents, number, dat
   }
   assert.equal(issued[0]!.entries.find((entry) => entry.lineId === 'frame')!.note, 'Synthetic framing to plate');
   assert.deepEqual(issued[1]!.priorIssues, [{ invoiceId: null, drawNumber: 2, issueDate: '2026-10-10', requestId: 'import-1', original: files['d2-v1']!.document, customerChargeCents: 780000 }]);
-  assert.deepEqual(issued[2]!.priorIssues!.map((prior) => [prior.issueDate, prior.original!.sha256, prior.customerChargeCents]), [
+  assert.deepEqual(issued[2]!.priorIssues!.map((prior) => [prior.issueDate, (prior.original as { sha256: string }).sha256, prior.customerChargeCents]), [
     ['2026-11-05', files['d3-v1']!.document.sha256, null], ['2026-11-10', files['d3-v2']!.document.sha256, null],
   ]);
   assert.deepEqual(book.changeOrders!.map((order) => [order.changeOrderId, order.number, order.status, order.approval?.approvedBy, order.approval?.approvedOn, order.approval?.recordedAt]),

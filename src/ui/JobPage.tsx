@@ -69,11 +69,16 @@ function JobFacts({ snapshot, standing, stage, contractStage, schedule, onStart 
         <Fact label={ownerContractLabel(ownerAmounts.basis)} href={jobHref(jobId, 'preview')}>{money(ownerAmounts.signedCents)}</Fact>
         <Fact label={operativeContractLabel} href={drawsHref}>{money(ownerAmounts.operativeCents)}</Fact>
       </>}
-      <Fact label={ownerAmounts ? workingDrawAllocationLabel : 'Contract'} href={drawsHref}>{money(summary?.contractCents)}</Fact>
-      <Fact label="Billed" href={drawsHref}>{money(summary?.billedCents)}
-        {summary?.contractCents != null && summary.contractCents > 0 ? ` (${Math.round(summary.billedCents / summary.contractCents * 100)}%)` : ''}
-      </Fact>
-      <Fact label="Left" href={drawsHref}>{money(summary?.leftCents)}</Fact>
+      {summary && 'billingHeld' in summary ? <>
+        <Fact label="Billing" href={drawsHref}>Held</Fact>
+        <Fact label="Billed to date" href={drawsHref}>{money(summary.billedCents)}</Fact>
+      </> : <>
+        <Fact label={ownerAmounts ? workingDrawAllocationLabel : 'Contract'} href={drawsHref}>{money(summary?.contractCents)}</Fact>
+        <Fact label="Billed" href={drawsHref}>{money(summary?.billedCents)}
+          {summary?.contractCents != null && summary.contractCents > 0 ? ` (${Math.round(summary.billedCents / summary.contractCents * 100)}%)` : ''}
+        </Fact>
+        <Fact label="Left" href={drawsHref}>{money(summary?.leftCents)}</Fact>
+      </>}
     </> : <Fact label="Estimate" href={estimateHref} disabled={figures.kind === 'no-estimate' && !detailsReady(snapshot)}
       onClick={figures.kind === 'no-estimate' ? (event) => {
         event.preventDefault();

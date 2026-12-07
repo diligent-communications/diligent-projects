@@ -835,6 +835,10 @@ const issueInvoice = writeOperation(
     const { draft } = invoice;
     const blockers = issueBlockers(draft);
     if (blockers.length > 0) throw new BillingError(blockers[0]!, { blockers });
+    // A job whose Draw history was carried with its contract and funding basis unsettled takes no new invoice either.
+    if (draft.jobId && drawsStoreFor(context.store).read(draft.jobId)?.book.transfer?.billingHold) {
+      throw new BillingError('carried_billing_held', { jobId: draft.jobId });
+    }
     const customer = findCustomer(database, draft.customerId as string);
     const job = draft.jobId ? { jobId: draft.jobId, siteLabel: requireJob(context.store, draft.jobId).snapshot.siteLabel } : null;
     const issuedAt = context.now();
