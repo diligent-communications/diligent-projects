@@ -8,6 +8,7 @@ import {
   DrawsError,
   exactLineMarkup,
   isBps,
+  isBillingHeld,
   isDrawsId,
   isWholeCents,
   maxCostCodeLength,
@@ -53,12 +54,25 @@ export function attributedDrawLabel(book: DrawBook, lineId: string): string | nu
 
 /** The total that this row can bill across all Draws. */
 export function lineCeilingCents(book: DrawBook, line: DrawLine): number | null {
-  if (line.pricing !== 'cost_plus') return line.approvedCents - (activeLineRelease(book, line.lineId)?.cents ?? 0);
+  if (line.pricing !== 'cost_plus') return line.approvedCents - (activeLineRelease(book, line.lineId)?.cents ?? 0) + carriedOrderUseCents(book, line);
   const current = findLine(book, line.lineId);
   const entries = costPlusLineEntries(book, current);
   if (!entries.length) return current.manualCostCents === 0 ? costPlusPrice(book, current, 0)?.grossCents ?? null : null;
   if (entries.some(({ price }) => price === null)) return null;
   return checkedSum(entries.map(({ price }) => price!.grossCents));
+}
+
+/**
+ * Billing limit moved by carried change-order uses: in on the estimate line whose submitted rows billed the order's
+ * cents, out of the order. The total limit is unchanged, and each billed cent is counted once.
+ */
+export function carriedOrderUseCents(book: DrawBook, line: DrawLine): number {
+  let cents = 0;
+  for (const use of book.carriedOrderUses ?? []) {
+    if (use.lineId === line.lineId) cents = checkedAdd(cents, use.cents);
+    if (line.changeOrderId !== undefined && use.changeOrderId === line.changeOrderId) cents = checkedAdd(cents, -use.cents);
+  }
+  return cents;
 }
 
 /** The published contract basis is distinct from the ceiling that controls new billing. */
@@ -193,16 +207,23 @@ export function priorBilledCents(book: DrawBook, lineId: string, beforeDrawNumbe
   return total;
 }
 
-function priorNetCents(book: DrawBook, line: DrawLine, beforeDrawNumber = Infinity): number {
+/**
+ * Billing before tax on a line from issued Draws. Null when a Draw carried from earlier records billed the line gross
+ * without a rate or tax choice to split it by: the tax inside that gross is unknown, so it is never counted as revenue.
+ */
+function priorNetCents(book: DrawBook, line: DrawLine, beforeDrawNumber = Infinity): number | null {
   const { lineId } = line;
-  return checkedSum(issuedDraws(book).filter((draw) => draw.issue!.drawNumber < beforeDrawNumber).map((draw) => {
-    const { snapshot } = draw.issue!;
+  const nets = issuedDraws(book).filter((draw) => draw.issue!.drawNumber < beforeDrawNumber).map((draw) => {
+    const { snapshot, original } = draw.issue!;
     const cents = entryCents(draw, lineId);
     const frozenNet = line.group ? snapshot.invoiceLines?.find((row) => row.lineId === lineId) : undefined;
     if (frozenNet) return frozenNet.amountCents;
-    return cents && snapshot.amountsIncludeTax && snapshot.taxRateBps != null && packetLineTaxChoices(snapshot).get(lineId) === true
-      ? splitGrossCents(cents, snapshot.taxRateBps).netCents : cents;
-  }));
+    if (!cents || !snapshot.amountsIncludeTax) return cents;
+    const taxable = packetLineTaxChoices(snapshot).get(lineId);
+    if (taxable === true && snapshot.taxRateBps != null) return splitGrossCents(cents, snapshot.taxRateBps).netCents;
+    return taxable === false || !original ? cents : null;
+  });
+  return nets.includes(null) ? null : checkedSum(nets as number[]);
 }
 
 export type ContingencyLedger = {
@@ -439,8 +460,9 @@ export function drawHelperRow(book: DrawBook, drawId: string, lineId: string, ch
     : draw.issue && !inclusive && draw.issue.snapshot.totals.taxableCents === undefined && rate !== null
     ? applyBps(actual, rate)
     : lineTax(actual);
-  const profitBasis = !inclusive ? toDate : actualTax == null && actual > 0 ? null
-    : checkedAdd(priorNetCents(book, line, draw.issue?.drawNumber), actual - (actualTax ?? 0));
+  const priorNet = inclusive ? priorNetCents(book, line, draw.issue?.drawNumber) : null;
+  const profitBasis = !inclusive ? toDate : (actualTax == null && actual > 0) || priorNet === null ? null
+    : checkedAdd(priorNet, actual - (actualTax ?? 0));
   return {
     transfersOnFinish: usesLineFinishTransfer(book, line),
     releasedCents: release?.cents ?? null,
@@ -578,6 +600,7 @@ export function issueBlockers(book: DrawBook, drawId: string): string[] {
   const draw = findDraw(book, drawId);
   if (draw.status === 'issued') return ['draw_already_issued'];
   const blockers: string[] = [];
+  if (isBillingHeld(book)) blockers.push('carried_billing_held');
   if (!book.amountsIncludeTax) blockers.push('estimate_tax_inclusive_required');
   if (!contractOpensBilling(book, recordedContractAcceptance(book))) blockers.push('contract_not_signed');
   const totals = drawTotals(book, drawId);
@@ -767,9 +790,44 @@ function assertLineOpenFor(book: DrawBook, draw: Draw, lineId: string, currentCe
   if (currentCents > standing) throw new DrawsError('line_finished', { lineId, standingCents: standing, attemptedCents: currentCents });
 }
 
+/** True when `drawId` is the carried working draft of a job whose billing is held. */
+export function isHeldCarriedDraft(book: DrawBook, drawId: string): boolean {
+  if (!isBillingHeld(book)) return false;
+  const draw = book.draws.find((item) => item.drawId === drawId);
+  if (!draw || draw.status !== 'draft') return false;
+  return book.transfer?.carriedDraftId ? book.transfer.carriedDraftId === drawId : true;
+}
+
+/**
+ * True when a line's saved amount on a held carried draft cannot be restored by ordinary editing:
+ * the line has a positive saved amount and either is closed or exceeds its reconstructed billing limit.
+ */
+export function isHeldCarriedLineAmountLocked(book: DrawBook, drawId: string, lineId: string): boolean {
+  if (!isHeldCarriedDraft(book, drawId)) return false;
+  const draw = book.draws.find((item) => item.drawId === drawId);
+  const line = book.lines.find((item) => item.lineId === lineId);
+  if (!draw || !line) return false;
+  const standing = entryCents(draw, lineId);
+  if (standing <= 0) return false;
+  return line.done || lineAmountRefusal(book, draw, lineId, standing) !== null;
+}
+
+/**
+ * True when a Contingency row on a held carried draft cannot be restored by ordinary editing:
+ * Contingency is unfunded or overdrawn, so removing the row could never be added back.
+ */
+export function isHeldCarriedContingencyRowLocked(book: DrawBook, drawId: string, rowId: string): boolean {
+  if (!isHeldCarriedDraft(book, drawId)) return false;
+  const draw = book.draws.find((item) => item.drawId === drawId);
+  if (!draw?.contingencyRows.some((item) => item.rowId === rowId)) return false;
+  const ledger = contingencyLedger(book);
+  return ledger.allocatedCents == null || ledger.remainingCents == null || ledger.remainingCents < 0;
+}
+
 function putEntry(book: DrawBook, drawId: string, lineId: string, currentCents: number, percentCompleteBps: number | null): DrawBook {
   const draft = findDraft(book, drawId);
   findLine(book, lineId);
+  if (isHeldCarriedLineAmountLocked(book, drawId, lineId)) throw new DrawsError('carried_billing_held');
   assertLineOpenFor(book, draft, lineId, currentCents);
   if (activeLineRelease(book, lineId)) return cloneBook(book);
   const refusal = lineAmountRefusal(book, draft, lineId, currentCents);
@@ -794,6 +852,7 @@ export function setLineAmount(book: DrawBook, drawId: string, lineId: string, cu
 /** Apply what the helper suggests on this draft, using the book being saved. */
 export function applySuggestion(book: DrawBook, drawId: string, lineId: string): DrawBook {
   findDraft(book, drawId);
+  if (isHeldCarriedLineAmountLocked(book, drawId, lineId)) throw new DrawsError('carried_billing_held');
   const row = drawHelperRow(book, drawId, lineId);
   if (row.done) throw new DrawsError('line_finished', { lineId });
   if (row.suggestedBillCents === null) throw new DrawsError('suggestion_missing', { lineId });
@@ -812,6 +871,7 @@ export function applyPercentComplete(book: DrawBook, drawId: string, lineId: str
 export function billRemainder(book: DrawBook, drawId: string, lineId: string): DrawBook {
   const draft = findDraft(book, drawId);
   const line = findLine(book, lineId);
+  if (isHeldCarriedLineAmountLocked(book, drawId, lineId)) throw new DrawsError('carried_billing_held');
   if (line.done) throw new DrawsError('line_finished', { lineId });
   const availability = lineAvailability(book, line, drawId);
   if (availability.customerUsedCents > 0) return setLineAmount(book, drawId, lineId, Math.max(0, availability.remainingCents ?? 0));
@@ -842,8 +902,15 @@ export function setLineNote(book: DrawBook, drawId: string, lineId: string, note
 /**
  * Set Done on a line outside the transfer rule, or reopen a legacy finished line with no recorded release.
  */
+export function isCarriedClosedLine(book: DrawBook, lineId: string): boolean {
+  return Boolean(book.transfer?.closedLines?.some((entry) => entry.lineId === lineId));
+}
+
 export function markLineDone(book: DrawBook, lineId: string, done: boolean): DrawBook {
   const line = findLine(book, lineId);
+  if (isBillingHeld(book) && (usesLineFinishTransfer(book, line) || isCarriedClosedLine(book, lineId))) {
+    throw new DrawsError('carried_billing_held');
+  }
   if (done && usesLineFinishTransfer(book, line)) {
     throw new DrawsError('line_finish_quote_required', { lineId });
   }
@@ -870,6 +937,7 @@ export function activeLineRelease(book: DrawBook, lineId: string) {
 
 /** Preview and save use the same saved Draw and ledger. */
 export function lineFinishTransferCents(book: DrawBook, drawId: string, lineId: string, finish: boolean): number {
+  if (isBillingHeld(book)) throw new DrawsError('carried_billing_held');
   findDraft(book, drawId);
   const line = findLine(book, lineId);
   if (!usesLineFinishTransfer(book, line)) throw new DrawsError('line_finish_ineligible', { lineId });
@@ -890,6 +958,7 @@ export function transferLineFinish(
 ): DrawBook {
   const { drawId, lineId, confirmedCents, confirmedRevision } = confirmation;
   if (context.lineTransferOwner !== true) throw new DrawsError('line_finish_owner_required');
+  if (isBillingHeld(book)) throw new DrawsError('carried_billing_held');
   if (confirmedRevision !== context.baseRevision) throw new DrawsError('line_finish_confirmation_stale', { confirmedRevision });
   const cents = lineFinishTransferCents(book, drawId, lineId, finish);
   if (cents !== confirmedCents) throw new DrawsError('line_finish_amount_changed', { lineId, confirmedCents, savedCents: cents });
@@ -990,6 +1059,7 @@ export function renameLine(book: DrawBook, lineId: string, label: string): DrawB
 }
 
 export function fundContingency(book: DrawBook, fundedCents: number | null): DrawBook {
+  if (isBillingHeld(book)) throw new DrawsError('carried_billing_held');
   if (fundedCents !== null) requireCents(fundedCents);
   const ledger = contingencyLedger(book);
   const used = checkedAdd(ledger.issuedCents, ledger.reservedDraftCents, ledger.customerUsedCents);
@@ -1055,6 +1125,7 @@ export function chooseContingencyTax(book: DrawBook, drawId: string, rowId: stri
 export function removeContingencyRow(book: DrawBook, drawId: string, rowId: string): DrawBook {
   const draw = findDraft(book, drawId);
   if (!draw.contingencyRows.some((row) => row.rowId === rowId)) throw new DrawsError('unknown_contingency_row', { rowId });
+  if (isHeldCarriedContingencyRowLocked(book, drawId, rowId)) throw new DrawsError('carried_billing_held');
   const next = cloneBook(book);
   const target = findDraw(next, drawId);
   target.contingencyRows = target.contingencyRows.filter((row) => row.rowId !== rowId);
@@ -1063,6 +1134,7 @@ export function removeContingencyRow(book: DrawBook, drawId: string, rowId: stri
 
 export function removeDraft(book: DrawBook, drawId: string): DrawBook {
   const draft = findDraft(book, drawId);
+  if (isHeldCarriedDraft(book, drawId)) throw new DrawsError('carried_billing_held');
   const locked = draft.entries.find(({ lineId, currentCents }) => currentCents > 0 && activeLineRelease(book, lineId));
   if (locked) throw new DrawsError('line_finish_draft_in_use', { drawId, lineId: locked.lineId });
   // A reopened Draw keeps its number only while every lower-numbered Draw stays counted. Deleting a reopened draft

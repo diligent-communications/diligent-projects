@@ -6,8 +6,8 @@ import { lineFinish, lineLimitCell, type DrawColumnAmounts } from './sheet-figur
 import { CellInput, CellMessage } from '../grid/cells.tsx';
 import type { SheetRow } from '../grid/SheetGrid.tsx';
 import { Icon } from '../shell/icons.tsx';
-import type { DrawHelperRow } from './engine.ts';
-import { formatMoney, formatRate, maxLineNoteLength, parseDrawAmount, parsePercent, type Draw, type DrawAmountInput, type DrawBook } from './model.ts';
+import { isCarriedClosedLine, isHeldCarriedContingencyRowLocked, isHeldCarriedLineAmountLocked, type DrawHelperRow } from './engine.ts';
+import { formatMoney, formatRate, isBillingHeld, maxLineNoteLength, messageForCode, parseDrawAmount, parsePercent, type Draw, type DrawAmountInput, type DrawBook } from './model.ts';
 import { type Apply, pctText, type PaneKey, useDraftField } from './draws-screen-shared.ts';
 import { useDrawsDeviceChoice } from './useDraft.ts';
 
@@ -105,7 +105,7 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
           <div className={`cell cell-main${hasDetail ? ' draw-order-total' : ''}`} data-lines-total={row.key === 'total' ? selectedAmount : undefined}>
             <span className={hasDetail ? 'draw-order-total-title' : 'row-title'}>{hasDetail ? row.label.slice(0, detailAt) : row.label}</span>
             {hasDetail ? <span className="draw-order-total-detail">{row.label.slice(detailAt + 1)}</span> : null}
-            <span className="row-narrow">{costPlusJob ? 'Billable' : 'Left'} <Money cents={limit} /></span>
+            {isBillingHeld(context.book) ? null : <span className="row-narrow">{costPlusJob ? 'Billable' : 'Left'} <Money cents={limit} /></span>}
           </div>
         ),
         approved: <div className="cell cell-money"><Money cents={totals.approvedCents} /></div>,
@@ -120,6 +120,7 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
   }
   if (row.kind === 'contingency') {
     const charge = row.row;
+    const rowLocked = isHeldCarriedContingencyRowLocked(context.book, draw.drawId, charge.rowId);
     const label = `Contingency · ${charge.description}`;
     const meta = [row.lineLabel ? `For ${row.lineLabel}` : null, charge.costCode ? `Cost code ${charge.costCode}` : null].filter(Boolean).join(' · ');
     return {
@@ -144,7 +145,8 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
               type="button"
               className="button button-plain draws-cell-button"
               aria-label={`Remove ${charge.description}`}
-              disabled={context.busy}
+              disabled={context.busy || rowLocked}
+              title={rowLocked ? messageForCode('carried_billing_held') : undefined}
               onClick={() => void context.apply({ type: 'remove_contingency_row', drawId: draw.drawId, rowId: charge.rowId })}
             >
               <Icon name="close" />
@@ -202,7 +204,9 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
   if (row.kind !== 'line') throw new Error('Expected a Draw line');
   const line = row.line;
   const costPlusLine = line.pricing === 'cost_plus';
-  const billingLocked = locked || line.releasedCents != null;
+  const amountLocked = isHeldCarriedLineAmountLocked(context.book, draw.drawId, line.lineId);
+  const billingLocked = locked || line.releasedCents != null || amountLocked;
+  const finishHeld = isBillingHeld(context.book) && (line.transfersOnFinish || isCarriedClosedLine(context.book, line.lineId));
   const { finalCents, differenceCents } = lineFinish(line);
   const selectedAmount = amounts.get(draw.drawId)?.lines.get(line.lineId) ?? 0;
   return {
@@ -215,7 +219,7 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
       approved: <div className="cell cell-money"><Money cents={line.approvedCents} /></div>,
       prior: <div className="cell cell-money"><Money cents={line.priorBilledCents} /></div>,
       ...drawAmountCells(amounts.keys(), (drawId) => !billingLocked && drawId === draw.drawId
-        ? <AmountCell key={drawId} row={line} rowKey={row.key} drawId={drawId} apply={context.apply} requestLineFinish={context.requestLineFinish} />
+        ? <AmountCell key={drawId} row={line} rowKey={row.key} drawId={drawId} apply={context.apply} requestLineFinish={context.requestLineFinish} finishHeld={finishHeld} />
         : (() => {
           const cents = amounts.get(drawId)?.lines.get(line.lineId) ?? 0;
           const issued = cents === 0 ? context.book.draws.find((entry) => entry.drawId === drawId)?.issue : undefined;
@@ -238,10 +242,11 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
           <input
             type="checkbox"
             aria-label={line.transfersOnFinish ? `${line.done ? 'Reopen' : 'Finish'} ${line.label}` : `${line.label} done`}
-            title={line.transfersOnFinish ? (line.done ? 'Reopen line' : 'Line item finished') : undefined}
+            title={finishHeld ? messageForCode('carried_billing_held') : (line.transfersOnFinish ? (line.done ? 'Reopen line' : 'Line item finished') : undefined)}
             checked={line.done}
-            disabled={locked || context.busy}
+            disabled={locked || context.busy || finishHeld}
             onChange={(event) => {
+              if (finishHeld) return;
               if (line.transfersOnFinish && context.requestLineFinish) context.requestLineFinish(line);
               else void context.apply({ type: 'mark_line_done', lineId: line.lineId, done: event.target.checked });
             }}
@@ -322,7 +327,7 @@ function cellState(field: { error: string | null; state: PendingState | null }, 
   return field.error ? 'refused' : field.state != null || flagged ? 'pending' : 'saved';
 }
 
-function AmountCell({ row, rowKey, drawId, apply, requestLineFinish }: LineCellProps & { requestLineFinish?: RowContext['requestLineFinish'] }) {
+function AmountCell({ row, rowKey, drawId, apply, requestLineFinish, finishHeld = false }: LineCellProps & { requestLineFinish?: RowContext['requestLineFinish']; finishHeld?: boolean }) {
   const { amount, commitAmount } = useLineFields({ row, drawId, apply });
   const root = useRef<HTMLDivElement>(null);
   const menu = useRef<HTMLDivElement>(null);
@@ -416,7 +421,7 @@ function AmountCell({ row, rowKey, drawId, apply, requestLineFinish }: LineCellP
             <button type="button" role="menuitem" className="button button-plain" key={percent}
               onClick={() => choose({ kind: 'percent', bps: percent * 100 })}>{percent}%</button>
           ))}
-          <button type="button" role="menuitem" className="button button-plain" onClick={finish}>{row.transfersOnFinish && requestLineFinish ? 'Line item finished' : 'Line finished'}</button>
+          {!finishHeld && <button type="button" role="menuitem" className="button button-plain" onClick={finish}>{row.transfersOnFinish && requestLineFinish ? 'Line item finished' : 'Line finished'}</button>}
         </div>
       </>}
     </div>
@@ -556,7 +561,7 @@ function LineMessageCell({ row, drawId, busy, apply }: { row: DrawHelperRow; dra
 }
 
 /** On a phone the pane carries the rest of the line: Approved, Prior, percent complete, Left and Done. */
-export function LineFields({ row, drawId, locked, busy, apply, costPlusJob, requestLineFinish }: { row: DrawHelperRow; drawId: string; locked: boolean; busy: boolean; apply: Apply; costPlusJob: boolean; requestLineFinish: RowContext['requestLineFinish'] }) {
+export function LineFields({ row, drawId, locked, busy, apply, costPlusJob, requestLineFinish, finishHeld = false, amountLocked = false }: { row: DrawHelperRow; drawId: string; locked: boolean; busy: boolean; apply: Apply; costPlusJob: boolean; requestLineFinish: RowContext['requestLineFinish']; finishHeld?: boolean; amountLocked?: boolean }) {
   const { percent, commitPercent } = useLineFields({ row, drawId, apply });
   return (
     <>
@@ -577,7 +582,7 @@ export function LineFields({ row, drawId, locked, busy, apply, costPlusJob, requ
         {!costPlusJob && row.pricing === 'cost_plus' ? <div><dt>%</dt><dd>Cost+</dd></div> : null}
       </dl>
       <div className="helper-fields">
-        {locked || row.releasedCents != null || costPlusJob || row.pricing === 'cost_plus' ? null : (
+        {locked || row.releasedCents != null || amountLocked || costPlusJob || row.pricing === 'cost_plus' ? null : (
           <label className="helper-field">
             % complete
             <input
@@ -594,9 +599,9 @@ export function LineFields({ row, drawId, locked, busy, apply, costPlusJob, requ
           </label>
         )}
         {row.transfersOnFinish && requestLineFinish ? (
-          !locked && <button type="button" className="button" disabled={busy} onClick={() => requestLineFinish(row)}>{row.done ? 'Reopen line' : 'Line item finished'}</button>
+          !locked && !finishHeld && <button type="button" className="button" disabled={busy} onClick={() => requestLineFinish(row)}>{row.done ? 'Reopen line' : 'Line item finished'}</button>
         ) : <label className="helper-check">
-          <input type="checkbox" checked={row.done} disabled={locked || busy} onChange={(event) => void apply({ type: 'mark_line_done', lineId: row.lineId, done: event.target.checked })} />
+          <input type="checkbox" checked={row.done} disabled={locked || busy || finishHeld} title={finishHeld ? messageForCode('carried_billing_held') : undefined} onChange={(event) => void apply({ type: 'mark_line_done', lineId: row.lineId, done: event.target.checked })} />
           Done
         </label>}
       </div>

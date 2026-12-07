@@ -3,10 +3,11 @@ import type { ReactNode } from 'react';
 import { issueGate, offersReload, ownValue, type PendingState } from './client.ts';
 import { drawKindLabel } from './draws-sheet.ts';
 import { drawTotals, issueBlockers } from './engine.ts';
-import { drawChargeLabels, formatMoney, messageForCode, type Actor, type Draw, type DrawBook } from './model.ts';
+import { drawChargeLabels, formatMoney, isBillingHeld, isFiledOriginal, messageForCode, type Actor, type Draw, type DrawBook } from './model.ts';
 import { buildDraftPacketPreview, formatVariance } from './packet.ts';
 
 const blockerText: Record<string, string> = {
+  carried_billing_held: 'Billing on this job is held: its history was carried from earlier records, and its contract and funding basis are not yet approved.',
   draw_empty: 'Bill at least one line or Contingency row.',
   line_ceiling_exceeded: 'A line would bill past its billing limit.',
   contingency_overdraw: 'Contingency rows exceed the pool balance.',
@@ -18,6 +19,13 @@ const blockerText: Record<string, string> = {
 
 function reasonText(code: string): string {
   return ownValue(blockerText, code) ?? messageForCode(code);
+}
+
+/** While carried billing is held, keep the billing-held explanation first and suppress contradictory signing guidance. */
+export function visibleIssueReasons(book: DrawBook, reasons: readonly string[]): string[] {
+  if (!isBillingHeld(book)) return [...reasons];
+  const filtered = reasons.filter((code) => code !== 'contract_not_signed');
+  return filtered.includes('carried_billing_held') ? filtered : ['carried_billing_held', ...filtered];
 }
 
 function actorText(actor: Actor | undefined): string {
@@ -60,6 +68,7 @@ export function DrawSummary({
   const closeout = !locked && draw.final ? buildDraftPacketPreview(book, draw.drawId).totals.final?.overall : undefined;
   const blockers = issueBlockers(book, draw.drawId);
   const gate = issueGate(blockers, pending);
+  const visibleReasons = visibleIssueReasons(book, gate.reasons);
 
   return (
     <section className="draw-summary" aria-label="Draw totals">
@@ -81,7 +90,7 @@ export function DrawSummary({
       </dl>
       {locked && draw.issue?.original ? (
         <p className="draws-meta">
-          Submitted {displayDate(draw.issue.snapshot.issueDate)} as {drawKindLabel(draw)} {draw.issue.drawNumber}. Carried from earlier records; the filed original is in the Packet view.
+          Submitted {displayDate(draw.issue.snapshot.issueDate)} as {drawKindLabel(draw)} {draw.issue.drawNumber}. Carried from earlier records; {isFiledOriginal(draw.issue.original) ? 'the filed original is in the Packet view.' : 'the source records hold no original for it.'}
         </p>
       ) : locked ? (
         <p className="draws-meta">
@@ -89,10 +98,10 @@ export function DrawSummary({
         </p>
       ) : (
         <div className="issue-row">
-          {gate.reasons.length > 0 || issueDisabledReason ? (
+          {visibleReasons.length > 0 || issueDisabledReason ? (
             <ul className="issue-blockers" aria-label="Before this Draw can be issued">
               {issueDisabledReason && <li>{issueDisabledReason}</li>}
-              {gate.reasons.map((code) => (
+              {visibleReasons.map((code) => (
                 <li key={code}>{reasonText(code)}</li>
               ))}
             </ul>

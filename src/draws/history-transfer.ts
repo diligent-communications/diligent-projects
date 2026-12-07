@@ -11,12 +11,29 @@
  * with their source numbers and approvals; an optional saved draft; and one `accepted` lock event marked `transferred`
  * at the transfer time, with no acceptance date and no accepted packet. Signing, invoices, payments and waivers are not
  * created.
+ *
+ * Gross-only evidence: when the source records hold a submitted revision's gross but not its file or its tax split, the
+ * history says so explicitly. An original is then `{ unavailable: true, sourceRevision, evidence }` (no file is kept,
+ * shown or made in its place), and a Draw's `subtotalCents` and `taxCents` are both `null` (missing, never zero). The
+ * gross is still checked row by row and line by line against the approvals exactly as for a fully filed Draw. Such a
+ * Draw keeps no present-day tax facts: its rate is the source's or null, and its rows' tax choices are left unknown.
+ *
+ * Unsettled history: change-order cents the source billed inside estimate line rows are declared row by row with their
+ * source basis (`billedOnLines`) and move that much billing limit from the order to the line, so each cent is counted
+ * once and the submitted rows stay whole. Lines the source closed are carried finished with no release to Contingency.
+ * Archived contract and Contingency figures are kept as sourced history only, never as a pool or a balance. A saved
+ * draft is kept exactly, with any amount past a limit listed as held. Any of these, a missing original or an unstated
+ * tax fact sets the book's billing hold: no Draw issues and no invoice is issued for the job, with no release yet.
  */
-import { contingencyLedger, createDraft, findDraw, issueBlockers, priorBilledCents, setLineAmount, setLineNote, addContingencyRow, assertBookComputable, entryCents } from './engine.ts';
+import { heldHistoryView } from './sheet-figures.ts';
+import { addContingencyRow, assertBookComputable, contingencyLedger, createDraft, entryCents, findDraw, issueBlockers, lineCeilingCents, priorBilledCents, setLineAmount, setLineNote } from './engine.ts';
 import {
   changeOrdersCategoryId, checkedAdd, checkedSum, DrawsError, isBps, isDrawsId, isWholeCents, maxBillDocumentBytes,
   maxCostCodeLength, maxLineNoteLength,
-  type Actor, type ChangeOrder, type ContingencyRow, type Draw, type DrawBook, type DrawLine, type DrawOriginal, type DrawPacketSnapshot, type PriorIssue,
+  isBillingHeld,
+  isFiledOriginal,
+  type Actor, type ArchivedFigure, type CarriedApproval, type CarriedOrderUse, type CarriedOriginal, type ChangeOrder, type ContingencyRow, type Draw, type DrawBook, type DrawLine,
+  type DrawPacketSnapshot, type HistoryTransfer, type PriorIssue,
 } from './model.ts';
 import { buildDrawPacket, canonicalJson, packetDigest, sha256Hex } from './packet.ts';
 
@@ -98,6 +115,18 @@ function taxChoice(value: unknown, field: string): boolean {
   return value;
 }
 
+/** A carried tax choice: true or false as the source states it, or null when it does not (kept unknown, never guessed). */
+function carriedTaxChoice(value: unknown, field: string): boolean | null {
+  return value === null ? null : taxChoice(value, `${field}`);
+}
+
+/** Whole basis points, or null when the source does not state the rate. */
+function carriedRate(value: unknown, field: string): number | null {
+  if (value === null) return null;
+  if (!isBps(value, 10000)) invalid(field, 'must be whole basis points from 0 to 10000, or null when the source does not state it');
+  return value;
+}
+
 function costCode(value: unknown, field: string): string | null {
   if (value === null) return null;
   if (typeof value !== 'string' || value.length > maxCostCodeLength) throw new DrawsError('cost_code_invalid', { field });
@@ -112,8 +141,15 @@ function day(value: unknown, field: string, today: string): string {
 }
 
 const originalFields = ['fileName', 'mediaType', 'byteLength', 'sha256', 'sourceRevision'] as const;
+const unavailableFields = ['unavailable', 'sourceRevision', 'evidence'] as const;
 
-function original(value: unknown, field: string, context: HistoryContext, drawNumber: number): DrawOriginal {
+function original(value: unknown, field: string, context: HistoryContext, drawNumber: number): CarriedOriginal {
+  if (value && typeof value === 'object' && !Array.isArray(value) && 'unavailable' in value) {
+    // The source names the submitted revision but holds no file for it: say so, and keep nothing in its place.
+    const given = object(value, field, unavailableFields);
+    if (given.unavailable !== true) invalid(`${field}.unavailable`, 'must be true, or leave it out and give the filed original');
+    return { unavailable: true, sourceRevision: text(given.sourceRevision, `${field}.sourceRevision`, 200), evidence: text(given.evidence, `${field}.evidence`, 300) };
+  }
   const given = object(value, field, originalFields, ['fileName', 'mediaType', 'byteLength', 'sha256']);
   const fileName = text(given.fileName, `${field}.fileName`, 255);
   const mediaType = text(given.mediaType, `${field}.mediaType`, 120);
@@ -138,15 +174,16 @@ function original(value: unknown, field: string, context: HistoryContext, drawNu
 
 type HistoryEntry = { lineId: string; currentCents: number; note?: string };
 type HistoryDraw = {
-  drawId: string; drawNumber: number; submittedOn: string; submittedAt: string | null; original: DrawOriginal;
+  drawId: string; drawNumber: number; submittedOn: string; submittedAt: string | null; original: CarriedOriginal;
   entries: HistoryEntry[]; contingencyRows: ContingencyRow[];
-  customerChargeCents: number; subtotalCents: number; taxCents: number; taxRateBps: number;
+  /** Both null when the source states the gross but not its split; never one without the other. */
+  customerChargeCents: number; subtotalCents: number | null; taxCents: number | null; taxRateBps: number | null;
   approvedThen: Map<string, number> | null; changeOrderIdsThen: Set<string>; contingencyFundedThen: number | null;
-  earlierVersions: { submittedOn: string; original: DrawOriginal; customerChargeCents: number | null }[];
+  earlierVersions: { submittedOn: string; original: CarriedOriginal; customerChargeCents: number | null }[];
 };
 
-const historyFields = ['taxBasis', 'taxRateBps', 'sourceAcceptedOn', 'contingencyFundedCents', 'lines', 'changeOrders', 'draws', 'draft'] as const;
-const changeOrderFields = ['changeOrderId', 'number', 'description', 'amountCents', 'taxable', 'approvedBy', 'approvedOn', 'attributedLineId', 'costCode'] as const;
+const historyFields = ['taxBasis', 'taxRateBps', 'sourceAcceptedOn', 'contingencyFundedCents', 'lines', 'changeOrders', 'draws', 'draft', 'archivedFigures'] as const;
+const changeOrderFields = ['changeOrderId', 'number', 'description', 'amountCents', 'taxable', 'approvedBy', 'approvedOn', 'attributedLineId', 'costCode', 'approval', 'billedOnLines'] as const;
 const drawFields = ['drawId', 'drawNumber', 'submittedOn', 'submittedAt', 'original', 'entries', 'contingencyRows', 'customerChargeCents', 'subtotalCents',
   'taxCents', 'taxRateBps', 'approvedThen', 'changeOrderIdsThen', 'contingencyFundedThen', 'earlierVersions', 'final'] as const;
 const drawRequired = ['drawId', 'drawNumber', 'submittedOn', 'original', 'entries', 'contingencyRows', 'customerChargeCents', 'subtotalCents', 'taxCents',
@@ -178,9 +215,10 @@ function rows(value: unknown, field: string): ContingencyRow[] {
     const given = object(item, at, rowFields);
     const amountCents = cents(given.amountCents, `${at}.amountCents`);
     if (amountCents === 0) throw new DrawsError('contingency_amount_zero', { field: `${at}.amountCents` });
+    const taxable = carriedTaxChoice(given.taxable, `${at}.taxable`);
     return {
       rowId: id(given.rowId, `${at}.rowId`),
-      taxable: taxChoice(given.taxable, `${at}.taxable`),
+      ...(taxable === null ? {} : { taxable }),
       description: text(given.description, `${at}.description`, 300),
       amountCents,
       attributedLineId: given.attributedLineId === null ? null : id(given.attributedLineId, `${at}.attributedLineId`),
@@ -207,7 +245,7 @@ function parseDraw(value: unknown, field: string, context: HistoryContext): Hist
     if (Date.parse(at) > Date.parse(context.at)) throw new DrawsError('history_date', { field: `${field}.submittedAt`, reason: 'future' });
     submittedAt = at;
   }
-  if (!isBps(given.taxRateBps, 10000)) invalid(`${field}.taxRateBps`, 'must be whole basis points from 0 to 10000');
+  const drawRate = carriedRate(given.taxRateBps, `${field}.taxRateBps`);
   let approvedThen: Map<string, number> | null = null;
   if (given.approvedThen !== undefined) {
     approvedThen = new Map();
@@ -234,24 +272,41 @@ function parseDraw(value: unknown, field: string, context: HistoryContext): Hist
       customerChargeCents: version.customerChargeCents === null ? null : cents(version.customerChargeCents, `${at}.customerChargeCents`),
     };
   });
+  // The tax split is stated in full or explicitly unavailable (both null); half a split is never completed by calculation.
+  if ((given.subtotalCents === null) !== (given.taxCents === null)) {
+    throw new DrawsError('history_totals', { field: `${field}.${given.subtotalCents === null ? 'taxCents' : 'subtotalCents'}`, drawNumber, reason: 'split_partial' });
+  }
+  const splitStated = given.subtotalCents !== null;
   return {
     drawId: id(given.drawId, `${field}.drawId`), drawNumber, submittedOn, submittedAt,
     original: original(given.original, `${field}.original`, context, drawNumber),
     entries: entries(given.entries, `${field}.entries`), contingencyRows: rows(given.contingencyRows, `${field}.contingencyRows`),
     customerChargeCents: cents(given.customerChargeCents, `${field}.customerChargeCents`),
-    subtotalCents: cents(given.subtotalCents, `${field}.subtotalCents`), taxCents: cents(given.taxCents, `${field}.taxCents`),
-    taxRateBps: given.taxRateBps as number, approvedThen, changeOrderIdsThen, contingencyFundedThen: funded, earlierVersions,
+    subtotalCents: splitStated ? cents(given.subtotalCents, `${field}.subtotalCents`) : null,
+    taxCents: splitStated ? cents(given.taxCents, `${field}.taxCents`) : null,
+    taxRateBps: drawRate, approvedThen, changeOrderIdsThen, contingencyFundedThen: funded, earlierVersions,
   };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 // Building
 
-/** The book as it stood when one Draw was submitted: the approved amounts, change orders and pool in force then. */
-function asOfBook(book: DrawBook, source: HistoryDraw, issued: Draw[]): DrawBook {
+/**
+ * The book as it stood when one Draw was submitted: the approved amounts, change orders and pool in force then, and the
+ * change-order cents billed inside line rows through that Draw. A Draw whose tax split the source does not state keeps
+ * no present-day tax choice on its rows: they are left unknown.
+ */
+function asOfBook(book: DrawBook, source: HistoryDraw, issued: Draw[], uses: readonly CarriedOrderUse[]): DrawBook {
+  const through = new Set([...issued.map((draw) => draw.drawId), source.drawId]);
+  const usesThen = uses.filter((use) => through.has(use.drawId));
   const lines = book.lines
     .filter((line) => !line.changeOrderId || source.changeOrderIdsThen.has(line.changeOrderId))
-    .map((line) => line.changeOrderId ? line : { ...line, approvedCents: source.approvedThen?.get(line.lineId) ?? line.approvedCents });
+    .map((line) => line.changeOrderId ? line : { ...line, approvedCents: source.approvedThen?.get(line.lineId) ?? line.approvedCents })
+    .map((line) => {
+      if (source.subtotalCents !== null) return line;
+      const { taxable: _today, ...unknown } = line;
+      return unknown;
+    });
   const draft: Draw = {
     drawId: source.drawId, status: 'draft', contingencyRows: source.contingencyRows, issue: null,
     entries: lines.map((line) => {
@@ -264,10 +319,14 @@ function asOfBook(book: DrawBook, source: HistoryDraw, issued: Draw[]): DrawBook
     changeOrders: (book.changeOrders ?? []).filter((order) => source.changeOrderIdsThen.has(order.changeOrderId)),
     contingency: { ...book.contingency, fundedCents: source.contingencyFundedThen },
     draws: [...issued, draft],
+    ...(usesThen.length ? { carriedOrderUses: usesThen } : {}),
   };
 }
 
-/** The submitted packet: the row layout from the one packet builder, with the submitted subtotal and tax, and no paper or invoice lines. */
+/**
+ * The submitted packet: the row layout from the one packet builder, with the submitted subtotal and tax (null when the
+ * source does not state them), and no paper or invoice lines.
+ */
 function submittedSnapshot(asOf: DrawBook, source: HistoryDraw, issuedAt: string, chargeId: string) {
   const view = buildDrawPacket(asOf, source.drawId, { drawNumber: source.drawNumber, chargeId, issuedAt, issueDate: source.submittedOn });
   const { paper: _paper, invoiceCharges: _charges, invoiceLines: _lines, ...rest } = view;
@@ -283,8 +342,9 @@ function submittedSnapshot(asOf: DrawBook, source: HistoryDraw, issuedAt: string
   return { snapshot: { ...content, digest: packetDigest(content) } as DrawPacketSnapshot, rebuildTaxCents: view.totals.taxCents };
 }
 
-function changeOrders(value: unknown, book: DrawBook, context: HistoryContext): { orders: ChangeOrder[]; lines: DrawLine[] } {
+function changeOrders(value: unknown, book: DrawBook, context: HistoryContext): { orders: ChangeOrder[]; lines: DrawLine[]; uses: CarriedOrderUse[] } {
   const lineIds = new Set(book.lines.map((line) => line.lineId));
+  const uses: CarriedOrderUse[] = [];
   const numbers = new Set<number>();
   const ids = new Set<string>();
   const orders: ChangeOrder[] = [];
@@ -303,7 +363,7 @@ function changeOrders(value: unknown, book: DrawBook, context: HistoryContext): 
     const number = given.number as number;
     numbers.add(number);
     const missing = (['description', 'approvedBy', 'approvedOn'] as const).find((key) => typeof given[key] !== 'string' || !(given[key] as string).trim());
-    if (missing || typeof given.taxable !== 'boolean') {
+    if (missing || (typeof given.taxable !== 'boolean' && given.taxable !== null)) {
       throw new DrawsError('history_change_order', { field: `${at}.${missing ?? 'taxable'}`, changeOrderId, reason: 'approval_facts' });
     }
     const description = text(given.description, `${at}.description`, 300);
@@ -314,18 +374,75 @@ function changeOrders(value: unknown, book: DrawBook, context: HistoryContext): 
     const attributedLineId = given.attributedLineId === null ? null : id(given.attributedLineId, `${at}.attributedLineId`);
     if (attributedLineId !== null && !lineIds.has(attributedLineId)) throw new DrawsError('history_lines', { field: `${at}.attributedLineId`, lineId: attributedLineId });
     const code = costCode(given.costCode, `${at}.costCode`);
-    const taxable = given.taxable;
+    const taxable = given.taxable === null ? {} : { taxable: given.taxable as boolean };
+    const carried = given.approval === undefined ? {} : { carried: carriedApproval(given.approval, `${at}.approval`, changeOrderId) };
+    if (given.billedOnLines !== undefined) uses.push(...billedOnLines(given.billedOnLines, `${at}.billedOnLines`, changeOrderId, lineIds));
     orders.push({
-      changeOrderId, number, status: 'approved', description, amountCents, taxable, pricing: 'fixed_price', attributedLineId, costCode: code, document: null, void: null,
-      approval: { approvedBy, approvedOn, recordedAt: context.at, actor: context.actor, requestId: context.requestId },
+      changeOrderId, number, status: 'approved', description, amountCents, ...taxable, pricing: 'fixed_price', attributedLineId, costCode: code, document: null, void: null,
+      approval: { approvedBy, approvedOn, recordedAt: context.at, actor: context.actor, requestId: context.requestId, ...carried },
     });
     lines.push({
-      lineId: changeOrderId, changeOrderId, pricing: 'fixed_price', categoryId: changeOrdersCategoryId, taxable,
+      lineId: changeOrderId, changeOrderId, pricing: 'fixed_price', categoryId: changeOrdersCategoryId, ...taxable,
       label: `CO ${number} · ${description}`, approvedCents: amountCents,
       markupBps: null, manualCostCents: null, overrideCostCents: null, done: false, costCode: code,
     });
   });
-  return { orders: orders.sort((a, b) => (a.number ?? 0) - (b.number ?? 0)), lines };
+  return { orders: orders.sort((a, b) => (a.number ?? 0) - (b.number ?? 0)), lines, uses };
+}
+
+/** How the source says an order was approved and who recorded it. No signed copy is ever claimed for a carried order. */
+function carriedApproval(value: unknown, field: string, changeOrderId: string): CarriedApproval {
+  const given = object(value, field, ['method', 'recordedBy', 'signature', 'evidence']);
+  if (given.method !== 'verbal' && given.method !== 'written') invalid(`${field}.method`, 'must be verbal or written');
+  if (given.signature !== null) throw new DrawsError('history_change_order', { field: `${field}.signature`, changeOrderId, reason: 'signature_not_carried' });
+  return { method: given.method, recordedBy: text(given.recordedBy, `${field}.recordedBy`, 200), signature: null, evidence: text(given.evidence, `${field}.evidence`, 300) };
+}
+
+const useBases = ['row_link', 'ledger_coverage'] as const;
+
+/**
+ * The order's cents billed inside submitted estimate line rows, declared row by row with the source basis that shows
+ * it. Matching totals are not a basis: only a row link in the source packet, or a frozen ledger debit of the order tied
+ * to the rows by replaying the source's frozen caps.
+ */
+function billedOnLines(value: unknown, field: string, changeOrderId: string, lineIds: ReadonlySet<string>): CarriedOrderUse[] {
+  const given = object(value, field, ['basis', 'sourceRef', 'evidence', 'rows']);
+  if (!useBases.includes(given.basis as typeof useBases[number])) {
+    throw new DrawsError('history_change_order', { field: `${field}.basis`, changeOrderId, reason: 'attribution_basis' });
+  }
+  const basis = given.basis as CarriedOrderUse['basis'];
+  const sourceRef = text(given.sourceRef, `${field}.sourceRef`, 200);
+  const evidence = text(given.evidence, `${field}.evidence`, 300);
+  const seen = new Set<string>();
+  const rows = list(given.rows, `${field}.rows`);
+  if (!rows.length) invalid(`${field}.rows`, 'must name at least one row');
+  return rows.map((item, index) => {
+    const at = `${field}.rows[${index}]`;
+    const row = object(item, at, ['drawId', 'lineId', 'cents']);
+    const drawId = id(row.drawId, `${at}.drawId`);
+    const lineId = id(row.lineId, `${at}.lineId`);
+    if (!lineIds.has(lineId)) throw new DrawsError('history_lines', { field: `${at}.lineId`, lineId, reason: 'not_a_billable_estimate_line' });
+    if (seen.has(`${drawId}/${lineId}`)) throw new DrawsError('history_lines', { field: at, lineId, reason: 'duplicate' });
+    seen.add(`${drawId}/${lineId}`);
+    const usedCents = cents(row.cents, `${at}.cents`);
+    if (usedCents === 0) invalid(`${at}.cents`, 'must be more than zero');
+    return { changeOrderId, drawId, lineId, cents: usedCents, basis, sourceRef, evidence };
+  });
+}
+
+/** Archived contract and Contingency figures: signed whole cents with their status and source, never used as money. */
+function archivedFigures(value: unknown): ArchivedFigure[] {
+  if (value === undefined) return [];
+  return list(value, 'history.archivedFigures').map((item, index) => {
+    const at = `history.archivedFigures[${index}]`;
+    const given = object(item, at, ['label', 'cents', 'status', 'sourceRef', 'evidence']);
+    if (typeof given.cents !== 'number' || !Number.isSafeInteger(given.cents)) throw new DrawsError('money_not_whole_cents', { field: `${at}.cents` });
+    if (given.status !== 'recorded' && given.status !== 'approved' && given.status !== 'pending') invalid(`${at}.status`, 'must be recorded, approved or pending');
+    return {
+      label: text(given.label, `${at}.label`, 200), cents: given.cents, status: given.status,
+      sourceRef: text(given.sourceRef, `${at}.sourceRef`, 200), evidence: text(given.evidence, `${at}.evidence`, 300),
+    };
+  });
 }
 
 /**
@@ -336,38 +453,46 @@ export function buildHistoryBook(history: unknown, context: HistoryContext) {
   const given = object(history, 'history', historyFields, ['taxBasis', 'taxRateBps', 'sourceAcceptedOn', 'contingencyFundedCents', 'lines', 'changeOrders', 'draws', 'draft']);
   if (given.taxBasis !== 'line_amounts_include_tax') throw new DrawsError('history_unsupported', { field: 'history.taxBasis', reason: 'tax_basis' });
   if (given.sourceAcceptedOn !== null) throw new DrawsError('history_unsupported', { field: 'history.sourceAcceptedOn', reason: 'acceptance_date' });
-  if (!isBps(given.taxRateBps, 10000)) invalid('history.taxRateBps', 'must be whole basis points from 0 to 10000');
+  const historyRate = carriedRate(given.taxRateBps, 'history.taxRateBps');
   const { base } = context;
   if (base.lines.some((line) => line.group)) throw new DrawsError('history_unsupported', { reason: 'grouped_items', lineIds: base.lines.filter((line) => line.group).map((line) => line.lineId) });
   if (base.lines.some((line) => line.pricing === 'cost_plus')) throw new DrawsError('history_unsupported', { reason: 'cost_plus' });
-  if (given.taxRateBps !== base.taxRateBps) {
+  // A stated rate must be the estimate's: the carried figures and new Draws then share one basis. A rate the source does
+  // not state stays null; new Draws still use the estimate's rate.
+  if (historyRate !== null && historyRate !== base.taxRateBps) {
     throw new DrawsError('history_unsupported', { field: 'history.taxRateBps', reason: 'tax_rate_differs_from_estimate', estimateTaxRateBps: base.taxRateBps ?? null });
   }
-  const taxRateBps = given.taxRateBps as number;
   const funded = given.contingencyFundedCents === null ? null : cents(given.contingencyFundedCents, 'history.contingencyFundedCents');
 
   // Approved amounts: every billable estimate line exactly once, in the source's cents.
   const estimateCents = new Map(base.lines.map((line) => [line.lineId, line.approvedCents]));
   const approved = new Map<string, number>();
+  const closedLines: NonNullable<HistoryTransfer['closedLines']> = [];
   list(given.lines, 'history.lines').forEach((item, index) => {
     const at = `history.lines[${index}]`;
-    const line = object(item, at, ['lineId', 'approvedCents']);
+    const line = object(item, at, ['lineId', 'approvedCents', 'closed'], ['lineId', 'approvedCents']);
     const lineId = id(line.lineId, `${at}.lineId`);
     if (!estimateCents.has(lineId)) throw new DrawsError('history_lines', { field: `${at}.lineId`, lineId, reason: 'not_a_billable_estimate_line' });
     if (approved.has(lineId)) throw new DrawsError('history_lines', { field: `${at}.lineId`, lineId, reason: 'duplicate' });
     approved.set(lineId, cents(line.approvedCents, `${at}.approvedCents`));
+    if (line.closed !== undefined) {
+      // Closed in the source: carried finished, so it takes no more billing, and nothing is released to Contingency.
+      const closed = object(line.closed, `${at}.closed`, ['sourceRef', 'evidence']);
+      closedLines.push({ lineId, sourceRef: text(closed.sourceRef, `${at}.closed.sourceRef`, 200), evidence: text(closed.evidence, `${at}.closed.evidence`, 300) });
+    }
   });
+  const figures = archivedFigures(given.archivedFigures);
   const unmapped = base.lines.filter((line) => !approved.has(line.lineId)).map((line) => line.lineId);
   if (unmapped.length) throw new DrawsError('history_lines', { field: 'history.lines', lineIds: unmapped, reason: 'missing' });
 
   let book: DrawBook = {
     ...base,
     contingency: { ...base.contingency, fundedCents: funded },
-    lines: base.lines.map((line) => ({ ...line, approvedCents: approved.get(line.lineId)! })),
+    lines: base.lines.map((line) => ({ ...line, approvedCents: approved.get(line.lineId)!, ...(closedLines.some((closed) => closed.lineId === line.lineId) ? { done: true } : {}) })),
     draws: [],
     bills: [],
   };
-  const { orders, lines: orderLines } = changeOrders(given.changeOrders, book, context);
+  const { orders, lines: orderLines, uses } = changeOrders(given.changeOrders, book, context);
   if (orders.length) {
     book = {
       ...book,
@@ -387,6 +512,18 @@ export function buildHistoryBook(history: unknown, context: HistoryContext) {
   sources.forEach((source, index) => {
     if (source.drawNumber !== index + 1) throw new DrawsError('history_draw_numbers', { drawNumbers: sources.map((item) => item.drawNumber) });
   });
+  // One file is the original of one submitted revision only: a file named again for another Draw or version would stand
+  // in for a revision it is not.
+  const fileUses = new Map<string, number>();
+  for (const source of sources) {
+    for (const file of [source.original, ...source.earlierVersions.map((version) => version.original)]) {
+      if (!isFiledOriginal(file)) continue;
+      const firstDraw = fileUses.get(file.sha256);
+      if (firstDraw !== undefined) throw new DrawsError('history_original', { drawNumber: source.drawNumber, sha256: file.sha256, alsoDrawNumber: firstDraw, reason: 'reused' });
+      fileUses.set(file.sha256, source.drawNumber);
+    }
+  }
+  checkOrderUses(uses, sources, orderById);
   const drawIds = new Set<string>();
   const rowIds = new Set<string>();
   let lastDay = '';
@@ -399,7 +536,11 @@ export function buildHistoryBook(history: unknown, context: HistoryContext) {
     drawIds.add(source.drawId);
     if (source.submittedOn < lastDay) throw new DrawsError('history_date', { ...where, reason: 'order' });
     lastDay = source.submittedOn;
-    if (source.taxRateBps !== taxRateBps) throw new DrawsError('history_unsupported', { ...where, reason: 'tax_rate_changed' });
+    // A stated split was taxed at the stated rate, which is the estimate's; a rate given without a split must agree too.
+    if (source.subtotalCents !== null && (source.taxRateBps === null || historyRate === null)) {
+      invalid(`history.draws[${source.drawNumber - 1}].taxRateBps`, 'a Draw with a stated tax split needs its rate and the history rate');
+    }
+    if (source.taxRateBps !== null && historyRate !== null && source.taxRateBps !== historyRate) throw new DrawsError('history_unsupported', { ...where, reason: 'tax_rate_changed' });
     for (const [lineId] of source.approvedThen ?? []) {
       if (!estimateCents.has(lineId)) throw new DrawsError('history_lines', { ...where, lineId, reason: 'approved_then_not_a_line' });
     }
@@ -431,12 +572,12 @@ export function buildHistoryBook(history: unknown, context: HistoryContext) {
     const rowsCents = checkedAdd(checkedSum(source.entries.map((entry) => entry.currentCents)), checkedSum(source.contingencyRows.map((row) => row.amountCents)));
     if (rowsCents === 0) throw new DrawsError('history_totals', { ...where, reason: 'empty' });
     if (rowsCents !== source.customerChargeCents) throw new DrawsError('history_totals', { ...where, rowsCents, statedCents: source.customerChargeCents });
-    if (checkedAdd(source.subtotalCents, source.taxCents) !== source.customerChargeCents) {
+    if (source.subtotalCents !== null && source.taxCents !== null && checkedAdd(source.subtotalCents, source.taxCents) !== source.customerChargeCents) {
       throw new DrawsError('history_totals', { ...where, subtotalCents: source.subtotalCents, taxCents: source.taxCents, statedCents: source.customerChargeCents });
     }
     const issuedAt = source.submittedAt ?? source.submittedOn;
     const chargeId = context.chargeIdFor(source.drawId);
-    const asOf = asOfBook(book, source, issued);
+    const asOf = asOfBook(book, source, issued, uses);
     checkWithinApprovedThen(asOf, issued, source, where);
     const { snapshot, rebuildTaxCents } = submittedSnapshot(asOf, source, issuedAt, chargeId);
     const priorIssues: PriorIssue[] = source.earlierVersions.map((version) => ({
@@ -456,9 +597,18 @@ export function buildHistoryBook(history: unknown, context: HistoryContext) {
     });
     reports.push({ drawNumber: source.drawNumber, rebuildTaxCents });
   }
-  book = { ...book, draws: issued };
+  book = { ...book, draws: issued, ...(uses.length ? { carriedOrderUses: uses } : {}) };
+  // The declared cents move exactly each line's billed overage: none unused and none invented.
+  for (const line of book.lines.filter((item) => !item.changeOrderId)) {
+    const attributedCents = checkedSum(uses.filter((use) => use.lineId === line.lineId).map((use) => use.cents));
+    const overageCents = Math.max(0, priorBilledCents(book, line.lineId) - line.approvedCents);
+    if (attributedCents !== overageCents) throw new DrawsError('history_change_order', { lineId: line.lineId, overageCents, attributedCents, reason: 'attribution_not_overage' });
+  }
 
-  // The saved draft, checked with the history before anything is saved.
+  // The saved draft, checked with the history before anything is saved. On a history that leaves the basis unsettled
+  // (and so is held), the draft is kept exactly as saved, with any amount past a limit listed as held; otherwise it must
+  // fit within every limit, as before.
+  const historyHold = billingHoldReasons(book, figures, closedLines, sources);
   let draftId: string | null = null;
   if (given.draft !== null) {
     const draft = object(given.draft, 'history.draft', ['drawId', 'entries', 'contingencyRows']);
@@ -471,40 +621,139 @@ export function buildHistoryBook(history: unknown, context: HistoryContext) {
       if (rowIds.has(row.rowId)) throw new DrawsError('contingency_row_exists', { drawId: draftId, rowId: row.rowId });
       rowIds.add(row.rowId);
     }
-    checkWithinApproved(book, draftEntries, draftRows);
-    book = createDraft(book, draftId);
-    for (const entry of draftEntries) {
-      book = setLineAmount(book, draftId, entry.lineId, entry.currentCents);
-      if (entry.note) book = setLineNote(book, draftId, entry.lineId, entry.note);
+    if (!historyHold.length) {
+      checkWithinApproved(book, draftEntries, draftRows);
+      book = createDraft(book, draftId);
+      for (const entry of draftEntries) {
+        book = setLineAmount(book, draftId, entry.lineId, entry.currentCents);
+        if (entry.note) book = setLineNote(book, draftId, entry.lineId, entry.note);
+      }
+      for (const row of draftRows) book = addContingencyRow(book, draftId, row);
+    } else {
+      for (const row of draftRows) {
+        if (row.attributedLineId !== null && !lineIds.has(row.attributedLineId)) throw new DrawsError('history_lines', { drawId: draftId, lineId: row.attributedLineId, reason: 'attributed_line' });
+      }
+      checkWithinApproved(book, [], []);
+      // Kept exactly as saved. The billing hold and the issue blockers keep it from issuing; a draft is never prior billing.
+      book = createDraft(book, draftId);
+      const kept = findDraw(book, draftId);
+      for (const entry of draftEntries) {
+        const slot = kept.entries.find((item) => item.lineId === entry.lineId)!;
+        slot.currentCents = entry.currentCents;
+        if (entry.note) slot.note = entry.note;
+      }
+      kept.contingencyRows = draftRows;
     }
-    for (const row of draftRows) book = addContingencyRow(book, draftId, row);
   } else {
     checkWithinApproved(book, [], []);
   }
 
+  const holdReasons = draftId && heldDraftRows(book, draftId).length ? [...historyHold, 'held_draft_amounts'] : historyHold;
   book = {
     ...book,
     estimateHistory: [{ kind: 'accepted', estimateRevision: context.estimateRevision, actor: context.actor, at: context.at, transferred: true }],
     transfer: {
       requestId: context.requestId, at: context.at, actor: context.actor, estimateRevision: context.estimateRevision,
       historyDigest: historyDigest(context.jobId, context.estimateRevision, history), sourceAcceptedOn: null,
+      ...(holdReasons.length ? { billingHold: { reason: 'contract_and_funding_basis_pending' as const, at: context.at } } : {}),
+      ...(holdReasons.length && draftId ? { carriedDraftId: draftId } : {}),
+      ...(figures.length ? { archivedFigures: figures } : {}),
+      ...(closedLines.length ? { closedLines } : {}),
     },
   };
   assertBookComputable(book);
-  return { book, summary: summarize(book, estimateCents, reports, draftId) };
+  return { book, summary: summarize(book, estimateCents, reports, draftId, holdReasons) };
 }
 
 /**
- * Billing through one Draw within the approvals in force when it was submitted: each line, each change order approved by
- * then, and the pool funded then. A Draw that billed past them cannot be carried as submitted, so it is refused by name.
+ * Check each declared change-order use against the submitted rows: a known Draw that billed the order after its approval,
+ * no more than the row's submitted cents across orders, and no more than the order's amount in all.
+ */
+function checkOrderUses(uses: readonly CarriedOrderUse[], sources: readonly HistoryDraw[], orderById: ReadonlyMap<string, ChangeOrder>) {
+  const byDraw = new Map(sources.map((source) => [source.drawId, source]));
+  const perRow = new Map<string, number>();
+  const perOrder = new Map<string, number>();
+  for (const use of uses) {
+    const source = byDraw.get(use.drawId);
+    if (!source) throw new DrawsError('history_change_order', { changeOrderId: use.changeOrderId, drawId: use.drawId, reason: 'billed_on_unknown_draw' });
+    const where = { changeOrderId: use.changeOrderId, drawNumber: source.drawNumber, lineId: use.lineId };
+    if (!source.changeOrderIdsThen.has(use.changeOrderId)) throw new DrawsError('history_change_order', { ...where, reason: 'billed_before_approval' });
+    const rowCents = source.entries.find((entry) => entry.lineId === use.lineId)?.currentCents ?? 0;
+    const key = `${use.drawId}/${use.lineId}`;
+    const rowUsed = checkedAdd(perRow.get(key) ?? 0, use.cents);
+    if (rowUsed > rowCents) throw new DrawsError('history_change_order', { ...where, rowCents, attributedCents: rowUsed, reason: 'attributed_beyond_row' });
+    perRow.set(key, rowUsed);
+    const orderUsed = checkedAdd(perOrder.get(use.changeOrderId) ?? 0, use.cents);
+    const amountCents = orderById.get(use.changeOrderId)!.amountCents;
+    if (orderUsed > amountCents) throw new DrawsError('history_change_order', { ...where, amountCents, attributedCents: orderUsed, reason: 'attributed_beyond_order' });
+    perOrder.set(use.changeOrderId, orderUsed);
+  }
+}
+
+/** Why the carried job's billing is held: every way the history leaves its contract or funding basis unsettled. */
+function billingHoldReasons(book: DrawBook, figures: readonly ArchivedFigure[], closedLines: readonly unknown[], sources: readonly HistoryDraw[]) {
+  const issued = book.draws.filter((draw) => draw.status === 'issued');
+  const reasons: string[] = [];
+  if (evidenceGaps(issued).some((gap) => gap.missing === 'original')) reasons.push('original_unavailable');
+  if (sources.some((source) => source.subtotalCents === null)) reasons.push('tax_split_unstated');
+  if (sources.some((source) => source.taxRateBps === null)) reasons.push('tax_rate_unstated');
+  if ((book.changeOrders ?? []).some((order) => order.taxable === undefined)
+    || book.draws.some((draw) => draw.contingencyRows.some((row) => row.taxable === undefined))) reasons.push('tax_choice_unstated');
+  if (book.carriedOrderUses?.length) reasons.push('change_order_billed_within_lines');
+  if ((book.changeOrders ?? []).some((order) => order.approval?.carried)) reasons.push('approval_from_source_register');
+  if (figures.length) reasons.push('archived_figures');
+  if (closedLines.length) reasons.push('closed_lines');
+  return reasons;
+}
+
+/**
+ * Saved draft amounts past what their line (or, with `lineId` null, the Contingency pool) can still bill: kept as saved,
+ * and listed so they read as held.
+ */
+function heldDraftRows(book: DrawBook, draftId: string) {
+  const draft = findDraw(book, draftId);
+  const held: { lineId: string | null; savedCents: number; maxCurrentCents: number }[] = book.lines.flatMap((line) => {
+    const savedCents = entryCents(draft, line.lineId);
+    const maxCurrentCents = Math.max(0, lineCeilingCents(book, line)! - priorBilledCents(book, line.lineId));
+    return savedCents > maxCurrentCents ? [{ lineId: line.lineId, savedCents, maxCurrentCents }] : [];
+  });
+  const poolCents = checkedSum(draft.contingencyRows.map((row) => row.amountCents));
+  const ledger = contingencyLedger(book);
+  const poolLeft = ledger.allocatedCents === null ? 0 : Math.max(0, ledger.allocatedCents - ledger.issuedCents - ledger.customerUsedCents);
+  if (poolCents > poolLeft) held.push({ lineId: null, savedCents: poolCents, maxCurrentCents: poolLeft });
+  return held;
+}
+
+/** Each place the carried history states less than a full record, in Draw order: a missing file or an unstated tax split. */
+function evidenceGaps(issued: Draw[]) {
+  return issued.flatMap((draw) => {
+    const { drawNumber, original: file, snapshot } = draw.issue!;
+    const gaps: { drawNumber: number; version: 'current' | 'earlier'; submittedOn: string; missing: 'original' | 'tax_split'; sourceRevision?: string; evidence?: string }[] = [];
+    const missingFile = (version: 'current' | 'earlier', submittedOn: string, carried: CarriedOriginal | undefined) => {
+      if (carried && !isFiledOriginal(carried)) gaps.push({ drawNumber, version, submittedOn, missing: 'original', sourceRevision: carried.sourceRevision, evidence: carried.evidence });
+    };
+    missingFile('current', snapshot.issueDate, file);
+    if (snapshot.totals.taxCents === null) gaps.push({ drawNumber, version: 'current', submittedOn: snapshot.issueDate, missing: 'tax_split' });
+    for (const prior of draw.priorIssues ?? []) missingFile('earlier', prior.issueDate, prior.original);
+    return gaps;
+  });
+}
+
+/**
+ * Billing through one Draw within the approvals in force when it was submitted: each line (with the change-order cents
+ * declared as billed inside its rows by then), each change order approved by then (less those cents), and the pool
+ * funded then. A Draw that billed past them cannot be carried as submitted, so it is refused by name.
  */
 function checkWithinApprovedThen(asOf: DrawBook, issued: Draw[], source: HistoryDraw, where: Record<string, unknown>) {
   const before = { ...asOf, draws: issued };
   for (const line of asOf.lines) {
     const currentCents = source.entries.find((entry) => entry.lineId === line.lineId)?.currentCents ?? 0;
     const billedCents = checkedAdd(priorBilledCents(before, line.lineId), currentCents);
-    if (billedCents > line.approvedCents) {
-      throw new DrawsError('history_over_approved', { ...where, lineId: line.lineId, approvedCents: line.approvedCents, billedCents, reason: 'over_approved_then' });
+    const limitCents = lineCeilingCents(asOf, line)!;
+    if (billedCents > limitCents) {
+      throw new DrawsError('history_over_approved', {
+        ...where, lineId: line.lineId, approvedCents: line.approvedCents, ...(limitCents === line.approvedCents ? {} : { limitCents }), billedCents, reason: 'over_approved_then',
+      });
     }
   }
   const poolCents = checkedAdd(contingencyLedger(before).issuedCents, checkedSum(source.contingencyRows.map((row) => row.amountCents)));
@@ -514,24 +763,33 @@ function checkWithinApprovedThen(asOf: DrawBook, issued: Draw[], source: History
   }
 }
 
-/** Cumulative billing, with the draft, within today's approved amount on every line and within the funded pool. */
+/** Cumulative billing, with the draft given, within today's billing limit on every line and within the funded pool. */
 function checkWithinApproved(book: DrawBook, draftEntries: HistoryEntry[], draftRows: ContingencyRow[]) {
   for (const line of book.lines) {
     const draftCents = draftEntries.find((entry) => entry.lineId === line.lineId)?.currentCents ?? 0;
     const billedCents = checkedAdd(priorBilledCents(book, line.lineId), draftCents);
-    if (billedCents > line.approvedCents) {
+    if (billedCents > lineCeilingCents(book, line)!) {
       throw new DrawsError('history_over_approved', { lineId: line.lineId, approvedCents: line.approvedCents, billedCents });
     }
   }
-  const issuedPool = contingencyLedger(book).issuedCents;
-  const poolCents = checkedAdd(issuedPool, checkedSum(draftRows.map((row) => row.amountCents)));
+  const poolCents = checkedAdd(contingencyLedger(book).issuedCents, checkedSum(draftRows.map((row) => row.amountCents)));
   const funded = book.contingency.fundedCents;
   if (poolCents > 0 && (funded === null || poolCents > funded)) {
     throw new DrawsError('history_over_approved', { lineId: null, fundedCents: funded, billedCents: poolCents });
   }
 }
 
-function summarize(book: DrawBook, estimateCents: ReadonlyMap<string, number>, reports: { drawNumber: number; rebuildTaxCents: number | null }[], draftId: string | null) {
+/** The held draft amounts, listed only when there are any, so an ordinary draft reads as before. */
+function heldListing(book: DrawBook, draftId: string) {
+  const heldRows = heldDraftRows(book, draftId);
+  return heldRows.length ? { heldRows } : {};
+}
+
+function carriedUses(book: DrawBook, match: (use: CarriedOrderUse) => boolean): number {
+  return checkedSum((book.carriedOrderUses ?? []).filter(match).map((use) => use.cents));
+}
+
+function summarize(book: DrawBook, estimateCents: ReadonlyMap<string, number>, reports: { drawNumber: number; rebuildTaxCents: number | null }[], draftId: string | null, holdReasons: string[]) {
   const draft = draftId ? findDraw(book, draftId) : null;
   const ledger = contingencyLedger(book);
   const left = (approvedCents: number, lineId: string) => approvedCents - checkedAdd(priorBilledCents(book, lineId), draft ? entryCents(draft, lineId) : 0);
@@ -542,21 +800,27 @@ function summarize(book: DrawBook, estimateCents: ReadonlyMap<string, number>, r
       lineId: line.lineId, label: line.label, taxable: line.taxable ?? null, approvedCents: line.approvedCents,
       estimateCents: estimateCents.get(line.lineId) ?? null,
       billedCents: priorBilledCents(book, line.lineId), draftCents: draft ? entryCents(draft, line.lineId) : 0,
-      leftCents: left(line.approvedCents, line.lineId),
+      changeOrderCents: carriedUses(book, (use) => use.lineId === line.lineId),
+      leftCents: left(lineCeilingCents(book, line)!, line.lineId), closed: line.done,
     })),
     changeOrders: (book.changeOrders ?? []).map((order) => ({
       changeOrderId: order.changeOrderId, number: order.number, approvedOn: order.approval?.approvedOn ?? null,
       amountCents: order.amountCents, billedCents: priorBilledCents(book, order.changeOrderId),
-      draftCents: draft ? entryCents(draft, order.changeOrderId) : 0, leftCents: left(order.amountCents, order.changeOrderId),
+      billedWithinLinesCents: carriedUses(book, (use) => use.changeOrderId === order.changeOrderId),
+      draftCents: draft ? entryCents(draft, order.changeOrderId) : 0,
+      leftCents: left(lineCeilingCents(book, book.lines.find((line) => line.lineId === order.changeOrderId)!)!, order.changeOrderId),
+      taxable: order.taxable ?? null, approval: order.approval?.carried ?? null,
     })),
+    changeOrderUses: book.carriedOrderUses ?? [],
     contingency: { fundedCents: ledger.fundedCents, issuedCents: ledger.issuedCents, draftCents: ledger.reservedDraftCents, leftCents: ledger.remainingCents },
     draws: book.draws.filter((draw) => draw.status === 'issued').map((draw) => {
       const { snapshot, original: file, drawNumber, issuedAt } = draw.issue!;
       const rebuildTaxCents = reports.find((report) => report.drawNumber === drawNumber)?.rebuildTaxCents ?? null;
       return {
         drawId: draw.drawId, drawNumber, submittedOn: snapshot.issueDate, issuedAt,
-        totalCents: snapshot.totals.customerChargeCents, subtotalCents: snapshot.totals.subtotalCents, taxCents: snapshot.totals.taxCents,
-        rebuildTaxCents, taxDifferenceCents: rebuildTaxCents === null ? null : snapshot.totals.taxCents - rebuildTaxCents,
+        totalCents: snapshot.totals.customerChargeCents, subtotalCents: snapshot.totals.subtotalCents, taxCents: snapshot.totals.taxCents, taxRateBps: snapshot.taxRateBps,
+        taxSplit: snapshot.totals.taxCents === null ? 'unavailable' as const : 'stated' as const,
+        rebuildTaxCents, taxDifferenceCents: rebuildTaxCents === null || snapshot.totals.taxCents === null ? null : snapshot.totals.taxCents - rebuildTaxCents,
         priorBilledCents: snapshot.totals.priorBilledCents ?? null, billedToDateCents: snapshot.totals.billedToDateCents ?? null,
         leftToBillCents: snapshot.totals.balanceCents ?? null, original: file!,
         earlierVersions: (draw.priorIssues ?? []).map((prior) => ({ submittedOn: prior.issueDate, customerChargeCents: prior.customerChargeCents ?? null, original: prior.original! })),
@@ -564,7 +828,12 @@ function summarize(book: DrawBook, estimateCents: ReadonlyMap<string, number>, r
     }),
     draft: draft ? { drawId: draft.drawId, numberWhenIssued: book.draws.filter((draw) => draw.status === 'issued').length + 1,
       totalCents: checkedAdd(checkedSum(draft.entries.map((entry) => entry.currentCents)), checkedSum(draft.contingencyRows.map((row) => row.amountCents))),
-      blockers: issueBlockers(book, draft.drawId) } : null,
+      ...heldListing(book, draft.drawId), blockers: issueBlockers(book, draft.drawId) } : null,
+    evidenceGaps: evidenceGaps(book.draws.filter((draw) => draw.status === 'issued')),
+    billingHold: holdReasons.length ? { reason: 'contract_and_funding_basis_pending' as const, because: holdReasons } : null,
+    archivedFigures: book.transfer?.archivedFigures ?? [],
+    closedLines: book.transfer?.closedLines ?? [],
+    ...(isBillingHeld(book) ? { heldHistory: heldHistoryView(book) } : {}),
     notCarried: ['acceptance date', 'accepted proposal or contract paper', 'contract signing', 'invoices', 'payments and balances', 'progress waivers', 'draft change orders'],
   };
 }
