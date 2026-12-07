@@ -6,7 +6,7 @@ import { lineFinish, lineLimitCell, type DrawColumnAmounts } from './sheet-figur
 import { CellInput, CellMessage } from '../grid/cells.tsx';
 import type { SheetRow } from '../grid/SheetGrid.tsx';
 import { Icon } from '../shell/icons.tsx';
-import { isCarriedClosedLine, type DrawHelperRow } from './engine.ts';
+import { isCarriedClosedLine, isHeldCarriedContingencyRowLocked, isHeldCarriedLineAmountLocked, type DrawHelperRow } from './engine.ts';
 import { formatMoney, formatRate, isBillingHeld, maxLineNoteLength, messageForCode, parseDrawAmount, parsePercent, type Draw, type DrawAmountInput, type DrawBook } from './model.ts';
 import { type Apply, pctText, type PaneKey, useDraftField } from './draws-screen-shared.ts';
 import { useDrawsDeviceChoice } from './useDraft.ts';
@@ -120,6 +120,7 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
   }
   if (row.kind === 'contingency') {
     const charge = row.row;
+    const rowLocked = isHeldCarriedContingencyRowLocked(context.book, draw.drawId, charge.rowId);
     const label = `Contingency · ${charge.description}`;
     const meta = [row.lineLabel ? `For ${row.lineLabel}` : null, charge.costCode ? `Cost code ${charge.costCode}` : null].filter(Boolean).join(' · ');
     return {
@@ -144,7 +145,8 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
               type="button"
               className="button button-plain draws-cell-button"
               aria-label={`Remove ${charge.description}`}
-              disabled={context.busy}
+              disabled={context.busy || rowLocked}
+              title={rowLocked ? messageForCode('carried_billing_held') : undefined}
               onClick={() => void context.apply({ type: 'remove_contingency_row', drawId: draw.drawId, rowId: charge.rowId })}
             >
               <Icon name="close" />
@@ -202,7 +204,8 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
   if (row.kind !== 'line') throw new Error('Expected a Draw line');
   const line = row.line;
   const costPlusLine = line.pricing === 'cost_plus';
-  const billingLocked = locked || line.releasedCents != null;
+  const amountLocked = isHeldCarriedLineAmountLocked(context.book, draw.drawId, line.lineId);
+  const billingLocked = locked || line.releasedCents != null || amountLocked;
   const finishHeld = isBillingHeld(context.book) && (line.transfersOnFinish || isCarriedClosedLine(context.book, line.lineId));
   const { finalCents, differenceCents } = lineFinish(line);
   const selectedAmount = amounts.get(draw.drawId)?.lines.get(line.lineId) ?? 0;
@@ -558,7 +561,7 @@ function LineMessageCell({ row, drawId, busy, apply }: { row: DrawHelperRow; dra
 }
 
 /** On a phone the pane carries the rest of the line: Approved, Prior, percent complete, Left and Done. */
-export function LineFields({ row, drawId, locked, busy, apply, costPlusJob, requestLineFinish, finishHeld = false }: { row: DrawHelperRow; drawId: string; locked: boolean; busy: boolean; apply: Apply; costPlusJob: boolean; requestLineFinish: RowContext['requestLineFinish']; finishHeld?: boolean }) {
+export function LineFields({ row, drawId, locked, busy, apply, costPlusJob, requestLineFinish, finishHeld = false, amountLocked = false }: { row: DrawHelperRow; drawId: string; locked: boolean; busy: boolean; apply: Apply; costPlusJob: boolean; requestLineFinish: RowContext['requestLineFinish']; finishHeld?: boolean; amountLocked?: boolean }) {
   const { percent, commitPercent } = useLineFields({ row, drawId, apply });
   return (
     <>
@@ -579,7 +582,7 @@ export function LineFields({ row, drawId, locked, busy, apply, costPlusJob, requ
         {!costPlusJob && row.pricing === 'cost_plus' ? <div><dt>%</dt><dd>Cost+</dd></div> : null}
       </dl>
       <div className="helper-fields">
-        {locked || row.releasedCents != null || costPlusJob || row.pricing === 'cost_plus' ? null : (
+        {locked || row.releasedCents != null || amountLocked || costPlusJob || row.pricing === 'cost_plus' ? null : (
           <label className="helper-field">
             % complete
             <input

@@ -151,12 +151,12 @@ test('carried change orders and lines cannot bill the consumed cents again', (t)
   refused(pine.write('draws.set_line_amount', { drawId: 'pine-draw-4', lineId: 'co-gen-7f3a', currentCents: 1 }), 'line_ceiling_exceeded');
   refused(pine.write('draws.set_line_amount', { drawId: 'pine-draw-4', lineId: 'co-early', currentCents: 1 }), 'line_ceiling_exceeded');
   refused(pine.write('draws.set_line_amount', { drawId: 'pine-draw-4', lineId: 'p3', currentCents: 1 }), 'line_ceiling_exceeded');
-  refused(pine.write('draws.set_line_amount', { drawId: 'pine-draw-4', lineId: 'p8', currentCents: 5001 }), 'line_ceiling_exceeded');
-  refused(pine.write('draws.set_line_amount', { drawId: 'pine-draw-4', lineId: 'p4', currentCents: 1001 }), 'line_finished');
+  refused(pine.write('draws.set_line_amount', { drawId: 'pine-draw-4', lineId: 'p8', currentCents: 5001 }), 'carried_billing_held');
+  refused(pine.write('draws.set_line_amount', { drawId: 'pine-draw-4', lineId: 'p4', currentCents: 1001 }), 'carried_billing_held');
   refused(pine.write('draws.void_change_order', { changeOrderId: 'co-gen-7f3a', reason: 'Synthetic' }), 'change_order_billed');
-  refused(pine.write('draws.set_line_amount', { drawId: 'pine-draw-4', lineId: 'p8', currentCents: 4000 }), 'line_ceiling_exceeded');
-  ok(pine.write('draws.set_line_amount', { drawId: 'pine-draw-4', lineId: 'p8', currentCents: 0 }));
-  assert.equal(pine.record().book.draws.find((draw) => draw.drawId === 'pine-draw-4')!.entries.find((entry) => entry.lineId === 'p8')!.currentCents, 0, 'a held amount can be cleared, never raised or re-entered past the limit');
+  refused(pine.write('draws.set_line_amount', { drawId: 'pine-draw-4', lineId: 'p8', currentCents: 4000 }), 'carried_billing_held');
+  refused(pine.write('draws.set_line_amount', { drawId: 'pine-draw-4', lineId: 'p8', currentCents: 0 }), 'carried_billing_held');
+  assert.equal(pine.record().book.draws.find((draw) => draw.drawId === 'pine-draw-4')!.entries.find((entry) => entry.lineId === 'p8')!.currentCents, 5000, 'a held over-limit amount cannot be overwritten or cleared while billing is held');
 });
 
 test('unproven or inconsistent carried facts are refused by name and write nothing', (t) => {
@@ -540,4 +540,70 @@ test('held carryover preserves closures and blocks fixed-price finish/reopen and
     customerDrawId: 'cd-cedar-1', confirmedRevision: afterCedarDraw, confirmedCents: 5000,
   }));
   assert.ok(cedar.record().book.customerDraws?.[0]?.reversal);
+});
+
+test('held carried draft preserves over-limit and closed saved amounts and refuses draft deletion while keeping safe notes and ordinary drafts editable', (t) => {
+  // 1. Standard Pine held draft: open over-limit p8 (5000 > 0) and closed over-limit p4..p7 (1000..4000).
+  const { directory, store, pine } = setup(t);
+  ok(pine.importIt('import-pine-preserve', pineHeldHistory()));
+  assert.equal(pine.record().book.transfer?.carriedDraftId, 'pine-draw-4');
+  const beforeBytes = storeBytes(directory);
+  const beforeRev = pine.record().revision;
+
+  for (const [op, input] of [
+    ['draws.bill_remainder', { drawId: 'pine-draw-4', lineId: 'p8' }],
+    ['draws.set_line_amount', { drawId: 'pine-draw-4', lineId: 'p8', currentCents: 0 }],
+    ['draws.set_line_amount', { drawId: 'pine-draw-4', lineId: 'p8', currentCents: 5001 }],
+    ['draws.apply_percent_complete', { drawId: 'pine-draw-4', lineId: 'p8', percentCompleteBps: 10000 }],
+    ['draws.apply_suggestion', { drawId: 'pine-draw-4', lineId: 'p8' }],
+    ['draws.bill_remainder', { drawId: 'pine-draw-4', lineId: 'p6' }],
+    ['draws.set_line_amount', { drawId: 'pine-draw-4', lineId: 'p6', currentCents: 0 }],
+    ['draws.apply_percent_complete', { drawId: 'pine-draw-4', lineId: 'p6', percentCompleteBps: 10000 }],
+    ['draws.apply_suggestion', { drawId: 'pine-draw-4', lineId: 'p6' }],
+    ['draws.remove_draft', { drawId: 'pine-draw-4' }],
+  ] as [string, Row][]) {
+    refused(pine.write(op, input), 'carried_billing_held');
+  }
+  assert.deepEqual(storeBytes(directory), beforeBytes);
+  assert.equal(pine.record().revision, beforeRev);
+  const preservedDraft = pine.record().book.draws.find((draw) => draw.drawId === 'pine-draw-4')!;
+  assert.deepEqual(
+    ['p4', 'p5', 'p6', 'p7', 'p8'].map((id) => preservedDraft.entries.find((entry) => entry.lineId === id)?.currentCents),
+    [1000, 2000, 3000, 4000, 5000],
+  );
+
+  // Safe note edits work on locked carried rows without altering saved cents, and a new scratch draft can still be deleted.
+  ok(pine.write('draws.set_line_note', { drawId: 'pine-draw-4', lineId: 'p6', note: 'Synthetic preserved closed-row note' }));
+  ok(pine.write('draws.set_line_note', { drawId: 'pine-draw-4', lineId: 'p8', note: 'Synthetic preserved open-row note' }));
+  const afterNotes = pine.record().book.draws.find((draw) => draw.drawId === 'pine-draw-4')!;
+  assert.equal(afterNotes.entries.find((entry) => entry.lineId === 'p6')?.currentCents, 3000);
+  assert.equal(afterNotes.entries.find((entry) => entry.lineId === 'p8')?.currentCents, 5000);
+  ok(pine.write('draws.create_draft', { drawId: 'draft-scratch' }));
+  ok(pine.write('draws.remove_draft', { drawId: 'draft-scratch' }));
+  assert.ok(pine.record().book.draws.some((draw) => draw.drawId === 'pine-draw-4'));
+
+  // 2. Positive unused closed-line variant: closed p6 has positive unused balance (17000) AND saved draft 3000,
+  //    which ordinary editing cannot restore once lowered because p6 is closed.
+  const pos = setup(t);
+  const positiveHeld = pineHeldHistory();
+  positiveHeld.draws[1].entries = positiveHeld.draws[1].entries.map((entry: Row) => entry.lineId === 'p6' ? { ...entry, currentCents: 80000 } : entry);
+  positiveHeld.draws[1].customerChargeCents -= 20000;
+  ok(pos.pine.importIt('import-pine-pos-closed', positiveHeld));
+  const posBefore = storeBytes(pos.directory);
+  refused(pos.pine.write('draws.set_line_amount', { drawId: 'pine-draw-4', lineId: 'p6', currentCents: 0 }), 'carried_billing_held');
+  refused(pos.pine.write('draws.apply_percent_complete', { drawId: 'pine-draw-4', lineId: 'p6', percentCompleteBps: 8000 }), 'carried_billing_held');
+  refused(pos.pine.write('draws.bill_remainder', { drawId: 'pine-draw-4', lineId: 'p6' }), 'carried_billing_held');
+  refused(pos.pine.write('draws.remove_draft', { drawId: 'pine-draw-4' }), 'carried_billing_held');
+  assert.deepEqual(storeBytes(pos.directory), posBefore);
+  assert.equal(pos.pine.record().book.draws.find((draw) => draw.drawId === 'pine-draw-4')!.entries.find((entry) => entry.lineId === 'p6')?.currentCents, 3000);
+
+  // 3. Ordinary unheld Cedar draft stays fully editable and deletable.
+  const cedar = prepare(store, cedarJobId, cedarEstimateImport(), Object.keys(files) as (keyof typeof files)[]);
+  ok(cedar.importIt('import-cedar-editable', cedarHistory()));
+  assert.equal(cedar.record().book.transfer?.carriedDraftId, undefined);
+  ok(cedar.write('draws.set_line_amount', { drawId: 'draw-4', lineId: 'roof', currentCents: 100000 }));
+  ok(cedar.write('draws.bill_remainder', { drawId: 'draw-4', lineId: 'roof' }));
+  ok(cedar.write('draws.remove_contingency_row', { drawId: 'draw-4', rowId: 'r3' }));
+  ok(cedar.write('draws.remove_draft', { drawId: 'draw-4' }));
+  assert.equal(cedar.record().book.draws.some((draw) => draw.drawId === 'draw-4'), false);
 });

@@ -656,6 +656,7 @@ export function buildHistoryBook(history: unknown, context: HistoryContext) {
       requestId: context.requestId, at: context.at, actor: context.actor, estimateRevision: context.estimateRevision,
       historyDigest: historyDigest(context.jobId, context.estimateRevision, history), sourceAcceptedOn: null,
       ...(holdReasons.length ? { billingHold: { reason: 'contract_and_funding_basis_pending' as const, at: context.at } } : {}),
+      ...(holdReasons.length && draftId ? { carriedDraftId: draftId } : {}),
       ...(figures.length ? { archivedFigures: figures } : {}),
       ...(closedLines.length ? { closedLines } : {}),
     },

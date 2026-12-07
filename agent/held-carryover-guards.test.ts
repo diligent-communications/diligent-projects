@@ -199,6 +199,11 @@ test('HTTP, CLI, and MCP refuse held signing (with and without copy), keep_paper
     ['draws.mark_line_done', { jobId: pineJobId, baseRevision: rev, requestId: 'http-mark-p6-true', lineId: 'p6', done: true }],
     ['draws.record_customer_draw', { jobId: pineJobId, baseRevision: rev, requestId: 'http-cd-p8', customerDrawId: 'cd-http-1', sourceLineId: 'p8', amountCents: 5000, description: 'Synthetic held HTTP draw', date: today(), confirmedRevision: rev, confirmedAvailableCents: 15000 }],
     ['draws.reverse_customer_draw', { jobId: pineJobId, baseRevision: rev, requestId: 'http-cd-rev', customerDrawId: 'cd-http-1', confirmedRevision: rev, confirmedCents: 5000 }],
+    ['draws.set_line_amount', { jobId: pineJobId, baseRevision: rev, requestId: 'http-amt-p6', drawId: 'pine-draw-4', lineId: 'p6', currentCents: 0 }],
+    ['draws.apply_percent_complete', { jobId: pineJobId, baseRevision: rev, requestId: 'http-pct-p6', drawId: 'pine-draw-4', lineId: 'p6', percentCompleteBps: 8000 }],
+    ['draws.bill_remainder', { jobId: pineJobId, baseRevision: rev, requestId: 'http-rem-p7', drawId: 'pine-draw-4', lineId: 'p7' }],
+    ['draws.apply_suggestion', { jobId: pineJobId, baseRevision: rev, requestId: 'http-sug-p7', drawId: 'pine-draw-4', lineId: 'p7' }],
+    ['draws.remove_draft', { jobId: pineJobId, baseRevision: rev, requestId: 'http-rm-draft', drawId: 'pine-draw-4' }],
     ['estimate.accept', { jobId: pineJobId, requestId: 'http-accept-1', contingencyCents: 40000 }],
   ];
   for (const [op, input] of httpCases) {
@@ -229,6 +234,10 @@ test('HTTP, CLI, and MCP refuse held signing (with and without copy), keep_paper
     ['draws.mark_line_done', ['draws.mark_line_done', '--api', api, '--jobId', pineJobId, '--baseRevision', String(rev), '--requestId', 'cli-mark-p6', '--lineId', 'p6', '--done', 'false']],
     ['draws.record_customer_draw', ['draws.record_customer_draw', '--api', api, '--jobId', pineJobId, '--baseRevision', String(rev), '--requestId', 'cli-cd-p8', '--customerDrawId', 'cd-cli-1', '--sourceLineId', 'p8', '--amountCents', '5000', '--description', 'Synthetic held CLI draw', '--date', today(), '--confirmedRevision', String(rev), '--confirmedAvailableCents', '15000']],
     ['draws.reverse_customer_draw', ['draws.reverse_customer_draw', '--api', api, '--jobId', pineJobId, '--baseRevision', String(rev), '--requestId', 'cli-cd-rev', '--customerDrawId', 'cd-cli-1', '--confirmedRevision', String(rev), '--confirmedCents', '5000']],
+    ['draws.set_line_amount', ['draws.set_line_amount', '--api', api, '--jobId', pineJobId, '--baseRevision', String(rev), '--requestId', 'cli-amt-p6', '--drawId', 'pine-draw-4', '--lineId', 'p6', '--currentCents', '0']],
+    ['draws.apply_percent_complete', ['draws.apply_percent_complete', '--api', api, '--jobId', pineJobId, '--baseRevision', String(rev), '--requestId', 'cli-pct-p6', '--drawId', 'pine-draw-4', '--lineId', 'p6', '--percentCompleteBps', '8000']],
+    ['draws.bill_remainder', ['draws.bill_remainder', '--api', api, '--jobId', pineJobId, '--baseRevision', String(rev), '--requestId', 'cli-rem-p7', '--drawId', 'pine-draw-4', '--lineId', 'p7']],
+    ['draws.remove_draft', ['draws.remove_draft', '--api', api, '--jobId', pineJobId, '--baseRevision', String(rev), '--requestId', 'cli-rm-draft', '--drawId', 'pine-draw-4']],
     ['billing.issue_invoice', ['billing.issue_invoice', '--api', api, '--invoiceId', 'inv-pine-1', '--baseRevision', '3', '--requestId', 'cli-inv-1', '--issueDate', today()]],
   ];
   for (const [label, args] of cliCases) {
@@ -257,6 +266,10 @@ test('HTTP, CLI, and MCP refuse held signing (with and without copy), keep_paper
     ['draws_mark_line_done', { jobId: pineJobId, baseRevision: rev, requestId: 'mcp-mark-p6', lineId: 'p6', done: false }],
     ['draws_record_customer_draw', { jobId: pineJobId, baseRevision: rev, requestId: 'mcp-cd-p8', customerDrawId: 'cd-mcp-1', sourceLineId: 'p8', amountCents: 5000, description: 'Synthetic held MCP draw', date: today(), confirmedRevision: rev, confirmedAvailableCents: 15000 }],
     ['draws_reverse_customer_draw', { jobId: pineJobId, baseRevision: rev, requestId: 'mcp-cd-rev', customerDrawId: 'cd-mcp-1', confirmedRevision: rev, confirmedCents: 5000 }],
+    ['draws_set_line_amount', { jobId: pineJobId, baseRevision: rev, requestId: 'mcp-amt-p6', drawId: 'pine-draw-4', lineId: 'p6', currentCents: 0 }],
+    ['draws_apply_percent_complete', { jobId: pineJobId, baseRevision: rev, requestId: 'mcp-pct-p6', drawId: 'pine-draw-4', lineId: 'p6', percentCompleteBps: 8000 }],
+    ['draws_bill_remainder', { jobId: pineJobId, baseRevision: rev, requestId: 'mcp-rem-p7', drawId: 'pine-draw-4', lineId: 'p7' }],
+    ['draws_remove_draft', { jobId: pineJobId, baseRevision: rev, requestId: 'mcp-rm-draft', drawId: 'pine-draw-4' }],
     ['billing_issue_invoice', { invoiceId: 'inv-pine-1', baseRevision: 3, requestId: 'mcp-inv-1', issueDate: today() }],
   ];
   for (const [tool, args] of mcpCases) {

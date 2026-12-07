@@ -422,6 +422,8 @@ export type HistoryTransfer = {
    * contract signing or new operative contract is accepted. There is no release from it yet.
    */
   billingHold?: { reason: 'contract_and_funding_basis_pending'; at: string };
+  /** Draft carried in by a held transfer, if any. Preserved from deletion while billing is held. */
+  carriedDraftId?: string;
   /** Archived contract and Contingency figures, kept as sourced history only. */
   archivedFigures?: ArchivedFigure[];
   /** Lines the source records closed. Each is carried finished, with no release to Contingency. */

@@ -255,8 +255,17 @@ test('saved draft amounts past a limit are kept and listed as held, never refuse
   assert.equal(draft.status, 'draft');
   assert.equal(draft.entries.find((entry) => entry.lineId === 'roof')!.currentCents, 149500, 'kept exactly as saved');
   assert.equal(ok(s.call('draws.get_book')).data.book.draws.filter((draw: Row) => draw.status === 'issued').length, 3, 'a draft is never prior billing');
-  refused(s.write('draws.set_line_amount', { drawId: 'draw-4', lineId: 'roof', currentCents: 149501 }), 'line_ceiling_exceeded');
-  ok(s.write('draws.set_line_amount', { drawId: 'draw-4', lineId: 'roof', currentCents: 149000 }));
+  const beforeRefusal = storeBytes(s.directory);
+  refused(s.write('draws.set_line_amount', { drawId: 'draw-4', lineId: 'roof', currentCents: 149501 }), 'carried_billing_held');
+  refused(s.write('draws.set_line_amount', { drawId: 'draw-4', lineId: 'roof', currentCents: 149000 }), 'carried_billing_held');
+  refused(s.write('draws.bill_remainder', { drawId: 'draw-4', lineId: 'roof' }), 'carried_billing_held');
+  refused(s.write('draws.apply_percent_complete', { drawId: 'draw-4', lineId: 'roof', percentCompleteBps: 9000 }), 'carried_billing_held');
+  refused(s.write('draws.apply_suggestion', { drawId: 'draw-4', lineId: 'roof' }), 'carried_billing_held');
+  refused(s.write('draws.remove_contingency_row', { drawId: 'draw-4', rowId: 'r3' }), 'carried_billing_held');
+  refused(s.write('draws.remove_draft', { drawId: 'draw-4' }), 'carried_billing_held');
+  assert.deepEqual(storeBytes(s.directory), beforeRefusal, 'refused overwrites and deletion leave held draft untouched');
+  assert.equal(s.record().book.draws.find((draw) => draw.drawId === 'draw-4')!.entries.find((entry) => entry.lineId === 'roof')!.currentCents, 149500);
+  assert.equal(s.record().book.draws.find((draw) => draw.drawId === 'draw-4')!.contingencyRows.some((row) => row.rowId === 'r3'), true);
 });
 
 test('billing and contract signing stay held on a gross-only carryover: Draw 4 does not issue and nothing is written', (t) => {

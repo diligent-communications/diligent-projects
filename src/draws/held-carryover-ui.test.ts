@@ -43,6 +43,8 @@ let createRoot: typeof import('react-dom/client').createRoot;
 let ChangeOrderPane: typeof import('./ChangeOrderPane.tsx').ChangeOrderPane;
 let DrawsScreen: typeof import('./DrawsScreen.tsx').DrawsScreen;
 let PoolPane: typeof import('./DrawsPanes.tsx').PoolPane;
+let ChargePane: typeof import('./DrawsPanes.tsx').ChargePane;
+let DrawHelperPanel: typeof import('./DrawHelperPanel.tsx').DrawHelperPanel;
 let CustomerDraws: typeof import('./CustomerDraws.tsx').CustomerDraws;
 let DraftContext: typeof import('./useDraft.ts').DraftContext;
 let LineFields: typeof import('./DrawsSheet.tsx').LineFields;
@@ -74,7 +76,8 @@ before(async () => {
   });
   ({ ChangeOrderPane } = await vite.ssrLoadModule('/src/draws/ChangeOrderPane.tsx'));
   ({ DrawsScreen } = await vite.ssrLoadModule('/src/draws/DrawsScreen.tsx'));
-  ({ PoolPane } = await vite.ssrLoadModule('/src/draws/DrawsPanes.tsx'));
+  ({ PoolPane, ChargePane } = await vite.ssrLoadModule('/src/draws/DrawsPanes.tsx'));
+  ({ DrawHelperPanel } = await vite.ssrLoadModule('/src/draws/DrawHelperPanel.tsx'));
   ({ CustomerDraws } = await vite.ssrLoadModule('/src/draws/CustomerDraws.tsx'));
   ({ DraftContext } = await vite.ssrLoadModule('/src/draws/useDraft.ts'));
   ({ LineFields, sheetRowsFor } = await vite.ssrLoadModule('/src/draws/DrawsSheet.tsx'));
@@ -268,7 +271,7 @@ test('DrawsSheet suppresses Approved, Left, Final and Difference subtotal cells 
   // AmountCell menu on open held line omits Line item finished while keeping Remainder/percent choices,
   // mobile LineFields omits Reopen/Finish button when finishHeld, and CustomerDraws hides add/reverse controls on held books.
   const closedP6Row = pineSheet.find((entry) => entry.kind === 'line' && entry.line.lineId === 'p6')!;
-  const openP8Row = pineSheet.find((entry) => entry.kind === 'line' && entry.line.lineId === 'p8')!;
+  const openP3Row = pineSheet.find((entry) => entry.kind === 'line' && entry.line.lineId === 'p3')!;
   const sheetCtx = {
     book: pineBook, draw: pineDraw, amounts: pineAmounts, locked: false, busy: false, drafts: {},
     form: emptyContingencyForm(),
@@ -283,12 +286,12 @@ test('DrawsSheet suppresses Approved, Left, Final and Difference subtotal cells 
   assert.match(p6Checkbox.title, /Billing on this job is held/i);
 
   const draftStore = { drafts: {}, setDraft: () => {}, updateDraft: () => {} };
-  const p8Built = sheetRowsFor(openP8Row, sheetCtx)[0]!;
-  const p8AmountHost = await mount(t, createElement(DraftContext.Provider, { value: draftStore }, p8Built.cells['draw:pine-draw-4'] as React.ReactNode));
-  const p8MenuText = p8AmountHost.textContent ?? '';
-  assert.match(p8MenuText, /Remainder/);
-  assert.equal(p8MenuText.includes('Line item finished'), false, 'held AmountCell menu omits Line item finished');
-  assert.equal(p8MenuText.includes('Line finished'), false, 'held AmountCell menu omits Line finished');
+  const p3Built = sheetRowsFor(openP3Row, sheetCtx)[0]!;
+  const p3AmountHost = await mount(t, createElement(DraftContext.Provider, { value: draftStore }, p3Built.cells['draw:pine-draw-4'] as React.ReactNode));
+  const p3MenuText = p3AmountHost.textContent ?? '';
+  assert.match(p3MenuText, /Remainder/);
+  assert.equal(p3MenuText.includes('Line item finished'), false, 'held AmountCell menu omits Line item finished');
+  assert.equal(p3MenuText.includes('Line finished'), false, 'held AmountCell menu omits Line finished');
 
   const mobileFieldsHost = await mount(t, createElement(DraftContext.Provider, { value: draftStore }, createElement(LineFields, {
     row: (closedP6Row as Extract<typeof closedP6Row, { kind: 'line' }>).line,
@@ -516,4 +519,74 @@ test('held Estimate footer and held Draws issue guidance avoid contradictory acc
   await act(async () => { setStatusItem(ordinaryFooterItem); });
   const ordinaryFooterText = shellHost.querySelector('footer')?.textContent ?? '';
   assert.match(ordinaryFooterText, /Accepted estimate · Saved/);
+});
+
+test('held carried draft UI locks un-restorable line amounts and Delete draft with held wording while keeping notes and ordinary drafts editable', async (t) => {
+  const { pineBook, cedarBook } = seedStore(t);
+  const pineDraw = pineBook.draws.find((draw) => draw.drawId === 'pine-draw-4')!;
+  const pineDraws = sheetDraws(pineBook);
+  const pineAmounts = drawColumnAmounts(pineBook, pineDraws);
+  const pineSheet = drawSheetRows(pineBook, drawHelperRows(pineBook, pineDraw.drawId), pineDraws, pineAmounts, true);
+
+  // Standard Pine held draft: both closed p6 (3000) and open over-limit p8 (5000) are read-only for amount/%
+  // (no AmountCell input or Remainder menu) while keeping Note editable.
+  const sheetCtx = {
+    book: pineBook, draw: pineDraw, amounts: pineAmounts, locked: false, busy: false, drafts: {},
+    form: emptyContingencyForm(),
+    apply: async () => null, open: () => {}, editForm: () => {}, add: () => {}, discard: () => {},
+    requestLineFinish: () => {},
+  };
+  for (const [lineId, expectedText] of [['p6', '$30.00'], ['p8', '$50.00']] as const) {
+    const row = pineSheet.find((entry) => entry.kind === 'line' && entry.line.lineId === lineId)!;
+    const built = sheetRowsFor(row, sheetCtx)[0]!;
+    assert.deepEqual(built.editable, ['note'], `held locked row ${lineId} keeps only note editable`);
+    const amtHost = await mount(t, createElement('div', null, built.cells['draw:pine-draw-4'] as React.ReactNode));
+    assert.equal(amtHost.querySelector('input'), null, `held locked row ${lineId} renders read-only amount`);
+    assert.match(amtHost.textContent ?? '', new RegExp(expectedText.replace('$', '\\$')));
+    assert.equal((amtHost.textContent ?? '').includes('Remainder'), false, `held locked row ${lineId} omits Remainder`);
+    const pctHost = await mount(t, createElement('div', null, built.cells.percent as React.ReactNode));
+    assert.equal(pctHost.querySelector('input'), null, `held locked row ${lineId} renders read-only percent`);
+  }
+
+  // DrawHelperPanel shows clear held wording and omits Bill suggested when amountLocked.
+  const draftStore = { drafts: {}, setDraft: () => {}, updateDraft: () => {} };
+  const p8Helper = drawHelperRows(pineBook, pineDraw.drawId).find((row) => row.lineId === 'p8')!;
+  const helperHost = await mount(t, createElement(DraftContext.Provider, { value: draftStore }, createElement(DrawHelperPanel, {
+    row: { ...p8Helper, suggestedBillCents: 0 },
+    locked: false,
+    amountLocked: true,
+    onUseSuggestion: () => {},
+    onOverride: () => {},
+    onManualCost: () => {},
+    onMarkup: () => {},
+  })));
+  assert.match(helperHost.textContent ?? '', /Carried amount preserved while billing is held\./);
+  assert.equal((helperHost.textContent ?? '').includes('Bill suggested'), false);
+
+  // ChargePane disables Remove and shows clear held wording when removeHeld.
+  const chargeHost = await mount(t, createElement(ChargePane, {
+    book: pineBook,
+    row: { rowId: 'r-held', description: 'Synthetic held row', amountCents: 10000, taxable: true, attributedLineId: null, costCode: null },
+    locked: false,
+    removeHeld: true,
+    busy: false,
+    onRemove: () => {},
+    onChooseTax: () => {},
+  }));
+  const removeBtn = [...chargeHost.querySelectorAll('button')].find((btn) => btn.textContent === 'Remove') as unknown as { disabled: boolean; title: string };
+  assert.equal(removeBtn.disabled, true);
+  assert.match(removeBtn.title, /Billing on this job is held/i);
+  assert.match(chargeHost.textContent ?? '', /Carried amount preserved while billing is held\./);
+
+  // DrawsScreen on held Pine book disables Delete draft… with clear held wording beside it.
+  const heldScreenHost = await mount(t, createElement(DrawsScreen, { initialBook: pineBook }));
+  const heldDeleteBtn = [...heldScreenHost.querySelectorAll('button')].find((btn) => btn.textContent?.includes('Delete draft')) as unknown as { disabled: boolean; title: string };
+  assert.equal(heldDeleteBtn.disabled, true, 'held carried draft disables Delete draft button');
+  assert.match(heldDeleteBtn.title, /Billing on this job is held/i);
+  assert.match(heldScreenHost.textContent ?? '', /Carried draft preserved while billing is held\./);
+
+  // Ordinary unheld Cedar draft keeps enabled Delete draft… and editable amount/percent cells.
+  const ordinaryScreenHost = await mount(t, createElement(DrawsScreen, { initialBook: cedarBook }));
+  const ordinaryDeleteBtn = [...ordinaryScreenHost.querySelectorAll('button')].find((btn) => btn.textContent?.includes('Delete draft')) as unknown as { disabled: boolean };
+  assert.equal(ordinaryDeleteBtn.disabled, false, 'ordinary draft keeps Delete draft enabled');
 });

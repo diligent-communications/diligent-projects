@@ -1,7 +1,7 @@
 import { contingencyFormPending, draftKey, type ContingencyForm } from './client.ts';
 import { Money, MoneyField, sheetMoney } from './DrawHelperPanel.tsx';
 import { contingencyLedger } from './engine.ts';
-import { maxCostCodeLength, taxChoiceText, type ContingencyRow, type DrawBook } from './model.ts';
+import { maxCostCodeLength, messageForCode, taxChoiceText, type ContingencyRow, type DrawBook } from './model.ts';
 import type { Apply } from './draws-screen-shared.ts';
 
 /** The Contingency pool: what is funded, issued, held by drafts and left, and the approved amount. */
@@ -41,8 +41,8 @@ export function PoolPane({ ledger, held = false, apply }: { ledger: ReturnType<t
 }
 
 /** A Contingency charge on this Draw: its amount, the line it is for, its cost code, and Remove. */
-export function ChargePane({ book, row, locked, busy, onRemove, onChooseTax }: {
-  book: DrawBook; row: ContingencyRow; locked: boolean; busy: boolean;
+export function ChargePane({ book, row, locked, removeHeld = false, busy, onRemove, onChooseTax }: {
+  book: DrawBook; row: ContingencyRow; locked: boolean; removeHeld?: boolean; busy: boolean;
   onRemove: () => void; onChooseTax: (taxable: boolean) => void;
 }) {
   const line = book.lines.find((item) => item.lineId === row.attributedLineId);
@@ -67,8 +67,9 @@ export function ChargePane({ book, row, locked, busy, onRemove, onChooseTax }: {
         <div className="helper-fields">
           {row.taxable === undefined && <TaxChoice value={null} disabled={busy} onChange={onChooseTax} />}
           <div className="helper-actions">
-            <button type="button" className="button" disabled={busy} onClick={onRemove}>Remove</button>
+            <button type="button" className="button" disabled={busy || removeHeld} title={removeHeld ? messageForCode('carried_billing_held') : undefined} onClick={onRemove}>Remove</button>
           </div>
+          {removeHeld ? <p className="draws-meta">Carried amount preserved while billing is held.</p> : null}
         </div>
       )}
     </div>
