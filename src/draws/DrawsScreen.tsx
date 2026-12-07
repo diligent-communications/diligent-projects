@@ -45,11 +45,12 @@ import { SheetChoice, SheetChoices, SheetCount, SheetFilter } from '../grid/Shee
 import { ViewHead } from '../shell/AppShell.tsx';
 import { HelperPane } from '../shell/HelperPane.tsx';
 import { FormDialog } from '../shell/FormDialog.tsx';
+import { HeldHistoryFacts } from './HeldHistory.tsx';
 import { OwnerContractFacts, OwnerItemChangeLog } from './OwnerItemAdjustment.tsx';
 import { ownerContractAmounts, workingDrawAllocationLabel } from './owner-items.ts';
 import { useDocumentTitle } from '../ui/document-title.ts';
 import { contingencyLedger, drawHelperRows, drawTotals, isHeldCarriedContingencyRowLocked, isHeldCarriedDraft, isHeldCarriedLineAmountLocked, issueBlockers, issuedDraws, lineFinishTransferCents, type DrawHelperRow } from './engine.ts';
-import { errorMessage, formatMoney, localBusinessDate, messageForCode, parseMoney, type Actor, type BillDocument, type Draw, type DrawBook } from './model.ts';
+import { errorMessage, formatMoney, isBillingHeld, localBusinessDate, messageForCode, parseMoney, type Actor, type BillDocument, type Draw, type DrawBook } from './model.ts';
 import { groupLinesForPacket } from './packet.ts';
 import { drawsStatus, removeStatusItem, setStatusItem, type StatusItem } from '../shell/status.ts';
 import { drawNoteProps, LineFields, PanelNote, sheetRowsFor } from './DrawsSheet.tsx';
@@ -472,6 +473,10 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
   function requestLineFinish(line: DrawHelperRow) {
     if (!draw || locked || busy) return;
     const current = stateRef.current;
+    if (isBillingHeld(current.book)) {
+      setError(messageForCode('carried_billing_held'));
+      return;
+    }
     const pendingBilling = current.book.draws.some(({ drawId: id }) =>
       ['amount', 'percent'].some((field) => drafts[draftKey(field, id, line.lineId)]?.state != null));
     if (issueDisabledReason || pendingBilling) {
@@ -746,7 +751,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
       locked={locked}
       amountLocked={paneLineAmountLocked}
       busy={busy}
-      lineFields={narrow ? <LineFields row={paneLine} drawId={draw.drawId} locked={locked} busy={busy} apply={apply} costPlusJob={costPlusJob} requestLineFinish={requestLineFinish} amountLocked={paneLineAmountLocked} /> : null}
+      lineFields={narrow ? <LineFields row={paneLine} drawId={draw.drawId} locked={locked} busy={busy} apply={apply} costPlusJob={costPlusJob} requestLineFinish={requestLineFinish} finishHeld={isBillingHeld(book) && (paneLine.transfersOnFinish || Boolean(book.transfer?.closedLines?.some((entry) => entry.lineId === paneLine.lineId)))} amountLocked={paneLineAmountLocked} /> : null}
       lineNote={<PanelNote {...drawNoteProps(draw, paneLine.lineId, locked, apply)} />}
       changeOrder={Boolean(paneOrder)}
       onUseSuggestion={(lineId) => apply({ type: 'apply_suggestion', drawId: draw.drawId, lineId })}
@@ -912,9 +917,14 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
         ) : null}
 
         <div className="draws-job-summary no-print" role="group" aria-label="Draws job summary">
-          <span>{ownerAmounts ? workingDrawAllocationLabel : 'Contract'} <strong className="money">{summary.contractCents == null ? '—' : sheetMoney(summary.contractCents)}</strong></span>
-          <span>Billed <strong className="money">{sheetMoney(summary.billedCents)}</strong>{billedPercent === null ? '' : ` (${billedPercent}%)`}</span>
-          <span>Left <strong className="money">{summary.leftCents == null ? '—' : sheetMoney(summary.leftCents)}</strong></span>
+          {'billingHeld' in summary ? <>
+            <span>Billing <strong>Held</strong></span>
+            <span>Billed to date <strong className="money">{sheetMoney(summary.billedCents)}</strong></span>
+          </> : <>
+            <span>{ownerAmounts ? workingDrawAllocationLabel : 'Contract'} <strong className="money">{summary.contractCents == null ? '—' : sheetMoney(summary.contractCents)}</strong></span>
+            <span>Billed <strong className="money">{sheetMoney(summary.billedCents)}</strong>{billedPercent === null ? '' : ` (${billedPercent}%)`}</span>
+            <span>Left <strong className="money">{summary.leftCents == null ? '—' : sheetMoney(summary.leftCents)}</strong></span>
+          </>}
           <button
             type="button"
             className="button button-plain"
@@ -922,9 +932,10 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
             data-remaining-cents={ledger.remainingCents ?? 'unfunded'}
             onClick={() => setPoolOpen((open) => !open)}
           >
-            {ledger.label} <span className="money">{ledger.allocatedCents == null ? 'not funded' : `${sheetMoney(ledger.remainingCents ?? 0)} left`}</span>
+            {ledger.label} <span className="money">{'billingHeld' in summary ? 'held' : ledger.allocatedCents == null ? 'not funded' : `${sheetMoney(ledger.remainingCents ?? 0)} left`}</span>
           </button>
         </div>
+        {view === 'sheet' && <HeldHistoryFacts book={book} />}
         {view === 'sheet' && ownerAmounts && <OwnerContractFacts amounts={ownerAmounts} />}
         <CustomerDraws book={book} revision={state.revision ?? 0} owner={owner} blocked={issueDisabledReason} busy={busy}
           apply={apply} visible={view === 'sheet'} queuedPurchase={queuedCustomerPurchase} />
@@ -1046,13 +1057,14 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
       </section>
       <HelperPane open={paneOpen} title={paneTitle} onClose={closePane} rowKey={paneKey ?? undefined} firstFigure={draw ? drawColumnKey(draw.drawId) : undefined}>
         {paneKey === POOL ? (
-          <PoolPane ledger={ledger} apply={apply} />
+          <PoolPane ledger={ledger} held={'billingHeld' in summary} apply={apply} />
         ) : paneOrder && draw ? (
           <ChangeOrderPane
             key={JSON.stringify([draw.drawId, paneOrder.changeOrderId])}
             order={paneOrder}
             lines={book.lines}
-            canVoid={!book.draws.some((item) => item.entries.some((entry) => entry.lineId === paneOrder.changeOrderId && entry.currentCents > 0))}
+            canVoid={!book.draws.some((item) => item.entries.some((entry) => entry.lineId === paneOrder.changeOrderId && entry.currentCents > 0))
+              && !book.carriedOrderUses?.some((use) => use.changeOrderId === paneOrder.changeOrderId)}
             busy={busy}
             controls={changeOrders}
             documents={documents.current}

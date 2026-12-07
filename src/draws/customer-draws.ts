@@ -1,5 +1,5 @@
 import { contingencyLedger, lineAvailability, recordedContractAcceptance, requireId, usesLineFinishTransfer } from './engine.ts';
-import { DrawsError, isWholeCents, type CustomerDrawAudit, type DrawBook } from './model.ts';
+import { DrawsError, isBillingHeld, isWholeCents, type CustomerDrawAudit, type DrawBook } from './model.ts';
 
 export const maxCustomerDrawDescriptionLength = 160;
 
@@ -16,7 +16,8 @@ export type ReverseCustomerDraw = Confirmed & { type: 'reverse_customer_draw'; c
 export type CustomerDrawCommand = RecordCustomerDraw | ReverseCustomerDraw;
 
 export function customerDrawsActive(book: DrawBook): boolean {
-  return book.pricing !== 'cost_plus' && book.amountsIncludeTax === true
+  return !isBillingHeld(book)
+    && book.pricing !== 'cost_plus' && book.amountsIncludeTax === true
     && recordedContractAcceptance(book).acceptedRevision !== null
     && !book.draws.some((draw) => draw.status === 'issued' && draw.issue?.snapshot.final);
 }
@@ -53,6 +54,7 @@ export function changeCustomerDraw(
   context: { actor: CustomerDrawAudit['actor']; requestId: string; now: string; baseRevision?: number; lineTransferOwner?: boolean },
 ): DrawBook {
   if (context.lineTransferOwner !== true) throw new DrawsError('forbidden');
+  if (isBillingHeld(book)) throw new DrawsError('carried_billing_held');
   if (command.confirmedRevision !== context.baseRevision) throw new DrawsError('customer_draw_confirmation_stale');
   const customerDrawId = requireId(command.customerDrawId);
   const existing = book.customerDraws?.find((entry) => entry.customerDrawId === customerDrawId);

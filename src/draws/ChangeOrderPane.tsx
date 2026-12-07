@@ -246,11 +246,12 @@ export function ChangeOrderPane({ order, lines, canVoid, busy, controls, documen
       {!draft && <div><dt>Tax</dt><dd>{taxChoiceText(order.taxable)}</dd></div>}
       {!draft && <div><dt>Schedule impact</dt><dd>{scheduleImpactText(order.scheduleImpactDays)}</dd></div>}
       {!draft && order.scope ? <div><dt>Scope of the change</dt><dd className="draw-order-scope">{order.scope}</dd></div> : null}
-      <div><dt>Approved by</dt><dd>{order.approval?.approvedBy ?? '—'}</dd></div>
+      <div><dt>Approved by</dt><dd className="draw-order-text">{order.approval?.approvedBy ?? '—'}</dd></div>
       <div><dt>Date</dt><dd>{displayDate(order.approval?.approvedOn) || '—'}</dd></div>
+      {order.approval?.carried ? <div><dt>Approval record</dt><dd className="draw-order-text">{order.approval.carried.method === 'verbal' ? 'Verbal' : 'Written'}, recorded by {order.approval.carried.recordedBy} in the earlier records</dd></div> : null}
       <div><dt>For</dt><dd className="draw-order-for">{lineLabel}</dd></div>
       <div><dt>Cost code</dt><dd>{order.costCode ?? '—'}</dd></div>
-      <div><dt>Signed copy</dt><dd>{order.document?.fileName ?? '—'}</dd></div>
+      <div><dt>Signed copy</dt><dd className="draw-order-text">{order.document?.fileName ?? (order.approval?.carried ? 'None in the earlier records' : '—')}</dd></div>
     </dl>
     <div className="helper-fields">
       {order.status === 'approved' && order.taxable === undefined && <TaxChoice value={null} disabled={busy} onChange={(taxable) => void chooseTax(taxable)} />}

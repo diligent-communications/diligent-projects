@@ -10,7 +10,22 @@ import { RecordSignedDialog, type UnconfirmedSigning } from './RecordSignedDialo
 import type { RecordDraft, ShownPaper } from './record-signed-state';
 
 export function contractBarState(standing: ContractStanding) {
-  const { status, signings, acceptedRevision, packetDigest } = standing.data;
+  const { status, signings, acceptedRevision, packetDigest, billingHeld } = standing.data;
+  if (billingHeld) {
+    if (status === 'signed_copy_attached') {
+      const signing = signings.find((item) => !item.void && (packetDigest !== null && item.packetDigest !== null
+        ? item.packetDigest === packetDigest : item.estimateRevision === acceptedRevision));
+      if (signing) {
+        return {
+          label: `Billing held · historic signed copy (${signing.signedBy} · ${displayDate(signing.signedOn)})`,
+          action: 'open' as const,
+          signing,
+          readOnly: true as const,
+        };
+      }
+    }
+    return { label: 'Billing held · signing unavailable', action: null, readOnly: true as const } as const;
+  }
   switch (status) {
     case 'not_accepted': return { label: 'Not accepted', action: null };
     case 'not_signed': return { label: 'Not signed', action: 'record' } as const;
@@ -114,9 +129,11 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signi
 
   const saved = read?.standing;
   const current = locked && saved?.jobId === jobId && saved.data.acceptedRevision === acceptedRevision ? saved : null;
+  const held = Boolean(current?.data.billingHeld || signingLock?.billingHeld);
   const state = current ? contractBarState(current) : null;
-  const form = activeContractConfirmation(confirm, current);
-  const recordBlockedByContract = Boolean(contractKeep && (!contractKeep.kept || !contractKeep.verified));
+  const readOnlyHeld = held || Boolean(state && 'readOnly' in state && state.readOnly);
+  const form = readOnlyHeld ? null : activeContractConfirmation(confirm, current);
+  const recordBlockedByContract = Boolean(readOnlyHeld || (contractKeep && (!contractKeep.kept || !contractKeep.verified)));
 
   function openVoid() {
     if (!current) return;
@@ -184,14 +201,16 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signi
     showDocument(result.value.bytes, fileName, mode, blobType);
   }
 
-  const baseLabel = locked === false ? 'Not accepted' : state?.label ?? (read?.key !== refreshKey ? 'Checking contract…' : 'Contract status unavailable');
-  const label = contractKeep && !contractKeep.kept && state?.action === 'record' ? 'Contract not kept yet' : baseLabel;
+  const baseLabel = locked === false ? 'Not accepted'
+    : held && !state ? 'Billing held · signing unavailable'
+      : state?.label ?? (read?.key !== refreshKey ? 'Checking contract…' : 'Contract status unavailable');
+  const label = !readOnlyHeld && contractKeep && !contractKeep.kept && state?.action === 'record' ? 'Contract not kept yet' : baseLabel;
   return (
     <section className="contract-bar no-print" aria-label="Contract signing">
       <div className="contract-bar-row">
         <span className="status-word" role="status">{label}</span>
         <div className="contract-bar-actions">
-          {state?.action === 'record' && (
+          {!readOnlyHeld && state?.action === 'record' && (
             <button
               ref={opener}
               type="button"
@@ -201,7 +220,7 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signi
               onClick={() => void openRecord()}
             >Record signed</button>
           )}
-          {state?.action === 'attach' && <label className="button contract-file-action">
+          {!readOnlyHeld && state?.action === 'attach' && <label className="button contract-file-action">
             Attach signed copy
             <input type="file" aria-label="Attach signed copy" disabled={busy || !!form} onChange={(event) => {
               const chosen = event.currentTarget.files?.[0];
@@ -210,10 +229,10 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signi
             }} />
           </label>}
           {state?.action === 'open' && <button type="button" className="button" disabled={busy || !!form} onClick={() => void openCopy()}>Open</button>}
-          {state?.signing && <button type="button" className="button" disabled={busy || !!form} onClick={openVoid}>Void signing…</button>}
+          {!readOnlyHeld && state?.signing && <button type="button" className="button" disabled={busy || !!form} onClick={openVoid}>Void signing…</button>}
         </div>
       </div>
-      {contractKeep && !contractKeep.kept && !state?.signing && (
+      {!readOnlyHeld && contractKeep && !contractKeep.kept && !state?.signing && (
         <div className="contract-keep-row" data-contract-keep="">
           <label className="contract-keep-field">
             <span>Project name</span>

@@ -1,16 +1,45 @@
 import { contingencyCents, contingencyLedger, customerDrawUsage, drawTotals, issuedDraws, issuedTaxCredits, lineCeilingCents, lineContractCents, priorBilledCents, recordedCostCents, type DrawHelperRow } from './engine.ts';
 import { legacyTaxCredits } from './line-tax.ts';
-import { checkedSum, type Draw, type DrawBook } from './model.ts';
+import { checkedSum, isBillingHeld, type ArchivedFigure, type Draw, type DrawBook } from './model.ts';
 
-/** The contract and billed amounts cover the same work as the Schedule of Values. */
-export function drawJobSummary(book: DrawBook) {
-  const lineAmounts = book.lines.map((line) => line.pricing === 'cost_plus'
-    ? lineContractCents(line, recordedCostCents(book, line.lineId), lineCeilingCents(book, line)) : lineCeilingCents(book, line));
-  const contractCents = sumKnown([contingencyLedger(book).allocatedCents ?? 0, ...lineAmounts]);
-  const billedCents = checkedSum([
+/**
+ * A job whose carried billing is held has no operative contract total or balance: what the source recorded is
+ * shown as archived history, kept apart by standing, and the submitted Draws as billed to date (not paid).
+ */
+export const heldComputedLimits = 'Line limits, left amounts and the Contingency balance on a held job are computed from the carried rows only to keep the saved draft within them. They are not a contract total, a balance or money available to bill.';
+
+export function heldHistoryView(book: DrawBook) {
+  if (!isBillingHeld(book)) return null;
+  const billingHold = book.transfer!.billingHold!;
+  const figures = book.transfer?.archivedFigures ?? [];
+  const standing = (status: ArchivedFigure['status']) => figures.filter((figure) => figure.status === status);
+  return {
+    billingHold,
+    billedToDateCents: jobBilledCents(book),
+    archived: standing('recorded'),
+    approved: standing('approved'),
+    pending: standing('pending'),
+    closedLineIds: book.lines.filter((line) => line.done).map((line) => line.lineId),
+    computedLimits: heldComputedLimits,
+  };
+}
+
+export type HeldHistoryView = NonNullable<ReturnType<typeof heldHistoryView>>;
+
+function jobBilledCents(book: DrawBook): number {
+  return checkedSum([
     ...book.lines.map((line) => priorBilledCents(book, line.lineId)),
     ...issuedDraws(book).map((draw) => contingencyCents(book, draw)),
   ]);
+}
+
+/** The contract and billed amounts cover the same work as the Schedule of Values. */
+export function drawJobSummary(book: DrawBook) {
+  if (isBillingHeld(book)) return { contractCents: null, billedCents: jobBilledCents(book), leftCents: null, billingHeld: true as const };
+  const lineAmounts = book.lines.map((line) => line.pricing === 'cost_plus'
+    ? lineContractCents(line, recordedCostCents(book, line.lineId), lineCeilingCents(book, line)) : lineCeilingCents(book, line));
+  const contractCents = sumKnown([contingencyLedger(book).allocatedCents ?? 0, ...lineAmounts]);
+  const billedCents = jobBilledCents(book);
   return { contractCents, billedCents, leftCents: contractCents == null ? null : Math.max(0, contractCents - billedCents - customerDrawUsage(book)) };
 }
 
@@ -54,6 +83,8 @@ export function sheetContingencyCharges(draws: readonly Draw[]) {
 }
 
 export function wholeJobFigures(book: DrawBook, lines: readonly DrawHelperRow[]) {
+  // A held job's approved, final and left totals would only restate computed limits as a contract and a balance.
+  if (isBillingHeld(book)) return { approvedCents: null, finalCents: null, differenceCents: null, leftCents: null };
   const ledger = contingencyLedger(book);
   const funded = ledger.allocatedCents ?? 0;
   const approvedCents = sumKnown([funded, ...lines.map((line) => line.approvedCents)]);
@@ -85,7 +116,7 @@ export function drawColumnAmounts(book: DrawBook, draws: readonly Draw[]) {
     }
     return [draw.drawId, {
       lines,
-      subtotalCents: snapshot ? book.amountsIncludeTax || snapshot.amountsIncludeTax ? snapshot.totals.customerChargeCents : snapshot.totals.subtotalCents
+      subtotalCents: snapshot ? book.amountsIncludeTax || snapshot.amountsIncludeTax || snapshot.totals.subtotalCents === null ? snapshot.totals.customerChargeCents : snapshot.totals.subtotalCents
         : drawTotals(book, draw.drawId).grossCents,
     }] as const;
   }));

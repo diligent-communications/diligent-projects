@@ -2,7 +2,7 @@ import { billDocumentFromReadAnswer, bytesToBase64 } from '../draws/client.ts';
 import type { ContractStatus } from '../draws/contract.ts';
 import { readChosenFile } from '../draws/draws-documents.ts';
 import { callDrawsOperation, type EstimateLockStatus } from '../draws/http-transport.ts';
-import { messageForCode, type ContractSigning, type OwnerContractAmounts } from '../draws/model.ts';
+import { messageForCode, type ContractSigning, type HistoryTransfer, type OwnerContractAmounts } from '../draws/model.ts';
 import { sha256HexBytes } from '../draws/packet.ts';
 
 export type ContractStanding = {
@@ -13,6 +13,8 @@ export type ContractStanding = {
     acceptedRevision: number | null;
     packetDigest: string | null;
     signings: ContractSigning[];
+    billingHeld?: true;
+    billingHold?: NonNullable<HistoryTransfer['billingHold']>;
     ownerContract?: OwnerContractAmounts;
   };
 };
@@ -86,6 +88,9 @@ export async function readRecordAcceptance(jobId: string, fetcher?: typeof fetch
   const lock = answer.result as EstimateLockStatus | null;
   if (!lock?.locked || lock.drawRevision == null || lock.acceptedRevision == null) {
     return refused('estimate_not_accepted', 'Accept the estimate first.');
+  }
+  if (lock.billingHeld) {
+    return refused('carried_billing_held', messageForCode('carried_billing_held'));
   }
   const { packet, acceptedRevision } = lock;
   if (packet && (packet.jobId !== jobId || packet.revision !== acceptedRevision)) {

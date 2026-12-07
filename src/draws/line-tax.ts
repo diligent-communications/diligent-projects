@@ -74,7 +74,10 @@ export function splitDrawBilling(rows: readonly BilledRow[], rateBps: number | n
 export function legacyTaxCredits(packet: DrawPacketSnapshot) {
   const lines = new Map<string, number>();
   const contingency = new Map<string, number>();
-  if (packet.amountsIncludeTax || packet.totals.taxCents === 0) return { lines, contingency };
+  const taxCents = packet.totals.taxCents;
+  if (packet.amountsIncludeTax || taxCents === 0) return { lines, contingency };
+  // A tax split is missing only on a carried Draw, which is always tax-inclusive; never credit a guessed tax.
+  if (taxCents === null) throw new DrawsError('history_unsupported', { drawId: packet.drawId, reason: 'tax_split_unavailable' });
   const rows = [
     ...packet.groups.flatMap((group) => group.lines.map((line) => ({ id: line.lineId, cents: line.currentCents, taxable: line.taxable, credits: lines }))),
     ...(packet.schema === 'draw-packet/v2' ? [
@@ -88,7 +91,7 @@ export function legacyTaxCredits(packet: DrawPacketSnapshot) {
   let credited = 0;
   for (const row of rows) {
     cumulative += BigInt(row.cents);
-    const next = roundRatio(cumulative * BigInt(packet.totals.taxCents), BigInt(basis));
+    const next = roundRatio(cumulative * BigInt(taxCents), BigInt(basis));
     row.credits.set(row.id, next - credited);
     credited = next;
   }

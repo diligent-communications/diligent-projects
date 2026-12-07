@@ -962,7 +962,7 @@ export const paperWorkflow: Workflow = {
     },
   }, {
     name: 'paper.contract', tool: 'paper_contract', title: 'Read a contract PDF',
-    description: 'Return the verified kept contract PDF (contract-composed v1) for an accepted estimate revision, or with preview: true render a non-persisted draft preview identifying missing or sample setup for the current locked acceptance before first keep. Pass packetDigest to read an exact historical acceptance even when the same revision was reaccepted with a different packet. Unkept acceptances return paper_not_kept unless preview: true is requested for the current locked acceptance; while setup is missing for the current acceptance the refusal names it (details.missing, the form first, then the wording). A DRAFT preview shows a labelled placeholder for the agency page, never the filled original; damaged or mismatched kept files return paper_file_damaged without rebuilding.',
+    description: 'Return the verified kept contract PDF (contract-composed v1) for an accepted estimate revision, or with preview: true render a non-persisted draft preview identifying missing or sample setup for the current locked acceptance before first keep. Pass packetDigest to read an exact historical acceptance even when the same revision was reaccepted with a different packet. Unkept acceptances return paper_not_kept unless preview: true is requested for the current locked acceptance (or carried_billing_held when carried billing is held); while setup is missing for the current acceptance the refusal names it (details.missing, the form first, then the wording). A DRAFT preview shows a labelled placeholder for the agency page, never the filled original; damaged or mismatched kept files return paper_file_damaged without rebuilding.',
     access: 'read', revisioned: false, idempotent: true, destructive: false,
     subject: 'job', app: 'Preview → Contract → Download PDF', appRoutes: [],
     input: {
@@ -1034,6 +1034,9 @@ export const paperWorkflow: Workflow = {
       if (!entry) {
         const wasAccepted = lock.history.some((event) => event.kind === 'accepted' && event.estimateRevision === revision);
         if (wasAccepted) {
+          if (isBillingHeld(record.book)) {
+            throw new OperationFailure('carried_billing_held', messageForCode('carried_billing_held'), { jobId, revision });
+          }
           throw new OperationFailure('paper_not_kept', 'This accepted estimate has no kept contract PDF.', { jobId, revision });
         }
         throw new OperationFailure('estimate_not_accepted', `Revision ${revision} of job ${jobId} is not an accepted estimate.`, { jobId, revision });
@@ -1064,6 +1067,10 @@ export const paperWorkflow: Workflow = {
               readiness: keptPreview.readiness,
             }
           : file;
+      }
+
+      if (isBillingHeld(record.book)) {
+        throw new OperationFailure('carried_billing_held', messageForCode('carried_billing_held'), { jobId, revision });
       }
 
       if (!preview || !currentAcceptance) {
