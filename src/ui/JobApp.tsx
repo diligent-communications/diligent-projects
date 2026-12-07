@@ -40,6 +40,16 @@ import { jobHref, routeFromHash, type JobRoute, type Route } from '../shell/rout
 import { estimateStatus, removeStatusItem, setStatusItem } from '../shell/status';
 
 
+export function estimateLockFooterLabel(estimateLock: { locked: boolean; billingHeld?: boolean } | null | undefined): string {
+  if (estimateLock?.locked === true) {
+    return estimateLock.billingHeld ? 'Historic estimate · billing held' : 'Accepted estimate';
+  }
+  if (estimateLock) {
+    return estimateLock.billingHeld ? 'Unlocked working copy · billing held' : 'Unlocked working copy';
+  }
+  return 'Acceptance status unavailable';
+}
+
 const template = freezeTemplate(templateData as EstimateTemplate);
 
 const routeTitles: Record<Route['name'], string> = {
@@ -754,7 +764,7 @@ function JobWorkspace({ jobId, route, jobCount, jobStage, jobContractStage, init
   const onEstimateScreen = screen === 'estimate';
   const jobPage = screen === 'job';
   const amountLocked = estimateLock?.locked === true;
-  const lockLabel = amountLocked ? 'Accepted estimate' : estimateLock ? 'Unlocked working copy' : 'Acceptance status unavailable';
+  const lockLabel = estimateLockFooterLabel(estimateLock);
   // The job record's item shows on the screens that show that record: the Job page, Estimate and Preview.
   const jobRecordOpen = screen === 'job' || screen === 'estimate' || screen === 'preview';
   screenOpenRef.current = jobRecordOpen;

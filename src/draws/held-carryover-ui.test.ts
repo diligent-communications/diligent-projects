@@ -22,7 +22,7 @@ import { drawsStoreFor } from '../../server/draws-store.ts';
 import { createJobStore } from '../../server/job-store.ts';
 import { runOperation, type OperationAnswer } from '../../server/operations.ts';
 import { emptyContingencyForm } from './client.ts';
-import { drawHelperRows } from './engine.ts';
+import { drawHelperRows, issueBlockers } from './engine.ts';
 import { drawSheetRows } from './draws-sheet.ts';
 import { drawColumnAmounts, sheetDraws } from './sheet-figures.ts';
 import type { DrawBook } from './model.ts';
@@ -52,6 +52,14 @@ let contractBarState: typeof import('../ui/ContractBar.tsx').contractBarState;
 let PreviewScreen: typeof import('../ui/PreviewScreen.tsx').PreviewScreen;
 let EstimateHeaderFacts: typeof import('../ui/EstimateScreen.tsx').EstimateHeaderFacts;
 let JobPage: typeof import('../ui/JobPage.tsx').JobPage;
+let estimateLockFooterLabel: typeof import('../ui/JobApp.tsx').estimateLockFooterLabel;
+let DrawSummary: typeof import('./DrawSummary.tsx').DrawSummary;
+let visibleIssueReasons: typeof import('./DrawSummary.tsx').visibleIssueReasons;
+let AppShell: typeof import('../shell/AppShell.tsx').AppShell;
+let estimateStatus: typeof import('../shell/status.ts').estimateStatus;
+let phoneFooterItems: typeof import('../shell/status.ts').phoneFooterItems;
+let removeStatusItem: typeof import('../shell/status.ts').removeStatusItem;
+let setStatusItem: typeof import('../shell/status.ts').setStatusItem;
 
 before(async () => {
   Object.assign(globalThis, browserGlobals);
@@ -74,6 +82,10 @@ before(async () => {
   ({ PreviewScreen } = await vite.ssrLoadModule('/src/ui/PreviewScreen.tsx'));
   ({ EstimateHeaderFacts } = await vite.ssrLoadModule('/src/ui/EstimateScreen.tsx'));
   ({ JobPage } = await vite.ssrLoadModule('/src/ui/JobPage.tsx'));
+  ({ estimateLockFooterLabel } = await vite.ssrLoadModule('/src/ui/JobApp.tsx'));
+  ({ DrawSummary, visibleIssueReasons } = await vite.ssrLoadModule('/src/draws/DrawSummary.tsx'));
+  ({ AppShell } = await vite.ssrLoadModule('/src/shell/AppShell.tsx'));
+  ({ estimateStatus, phoneFooterItems, removeStatusItem, setStatusItem } = await vite.ssrLoadModule('/src/shell/status.ts'));
 });
 
 after(async () => {
@@ -417,4 +429,91 @@ test('PreviewScreen, ContractBar, EstimateHeaderFacts and JobPage distinguish he
   assert.match(jobText, /BillingHeld/);
   assert.match(jobText, /Billed to date\$8,390\.00/);
   assert.equal(jobText.includes('Left'), false);
+});
+
+test('held Estimate footer and held Draws issue guidance avoid contradictory accepted/signing instructions while keeping ordinary case unchanged', async (t) => {
+  const { store, run, pineBook, cedarBook } = seedStore(t);
+
+  // 1. Held Draws issue guidance: underlying issueBlockers keeps carried_billing_held and contract_not_signed,
+  //    while the rendered DrawsScreen / DrawSummary UI puts the billing-held explanation first and suppresses
+  //    "Record the contract as signed before issuing this Draw."
+  const heldBlockers = issueBlockers(pineBook, 'pine-draw-4');
+  assert.ok(heldBlockers.includes('carried_billing_held'), 'underlying held blockers retain carried_billing_held');
+  assert.ok(heldBlockers.includes('contract_not_signed'), 'underlying held blockers retain contract_not_signed');
+  const heldVisible = visibleIssueReasons(pineBook, heldBlockers);
+  assert.equal(heldVisible[0], 'carried_billing_held');
+  assert.equal(heldVisible.includes('contract_not_signed'), false);
+
+  const heldScreenHost = await mount(t, createElement(DrawsScreen, { initialBook: pineBook }));
+  const heldItems = [...heldScreenHost.querySelectorAll('.issue-blockers li')].map((el) => el.textContent ?? '');
+  assert.ok(heldItems.length > 0, 'held draft renders issue guidance');
+  assert.match(heldItems[0]!, /Billing on this job is held: its history was carried from earlier records, and its contract and funding basis are not yet approved\./);
+  assert.equal(heldItems.some((text) => text.includes('Record the contract as signed')), false, 'held draft suppresses contradictory signing guidance');
+  const heldIssueBtn = [...heldScreenHost.querySelectorAll('button')].find((btn) => btn.textContent?.includes('Issue Draw')) as unknown as { disabled: boolean } | undefined;
+  assert.equal(heldIssueBtn?.disabled, true, 'held Issue Draw button stays disabled');
+
+  // Ordinary unsigned Cedar draft keeps "Record the contract as signed before issuing this Draw."
+  const ordinarySummaryHost = await mount(t, createElement(DrawSummary, {
+    book: cedarBook,
+    draw: cedarBook.draws.find((draw) => draw.drawId === 'draw-4')!,
+    locked: false,
+    pending: {},
+    draftControls: null,
+  }));
+  const ordinaryItems = [...ordinarySummaryHost.querySelectorAll('.issue-blockers li')].map((el) => el.textContent ?? '');
+  assert.ok(ordinaryItems.includes('Record the contract as signed before issuing this Draw.'), 'ordinary unsigned draft keeps signing guidance');
+
+  // 2. Held vs ordinary Estimate footer status in the actual AppShell status footer (including 360px phoneFooterItems).
+  const pineLock = ok(run('estimate.lock_status', { jobId: pineJobId })) as { locked: boolean; billingHeld?: boolean };
+  const cedarLock = ok(run('estimate.lock_status', { jobId: cedarJobId })) as { locked: boolean; billingHeld?: boolean };
+  assert.equal(estimateLockFooterLabel(pineLock), 'Historic estimate · billing held');
+  assert.equal(estimateLockFooterLabel({ locked: false, billingHeld: true }), 'Unlocked working copy · billing held');
+  assert.equal(estimateLockFooterLabel(cedarLock), 'Accepted estimate');
+  assert.equal(estimateLockFooterLabel({ locked: false }), 'Unlocked working copy');
+  assert.equal(estimateLockFooterLabel(null), 'Acceptance status unavailable');
+
+  const pineJob = store.readJob(pineJobId)!;
+  const savedRecord: LocalRecord = {
+    snapshot: pineJob.snapshot,
+    baseRevision: pineJob.revision,
+    pending: null,
+    conflict: null,
+    tabNotice: null,
+    saveState: 'synced',
+    documentSync: {},
+    documentLocal: {},
+    pinnedPreview: null,
+    localRevision: 1,
+    stored: true,
+    browserSaveError: false,
+  };
+  const baseStatus = estimateStatus(savedRecord, false, true, () => {}, false);
+  const heldLabel = estimateLockFooterLabel(pineLock);
+  const heldFooterItem = { ...baseStatus, short: `${heldLabel} · ${baseStatus.short}`, detail: `${heldLabel}. ${baseStatus.detail}` };
+  assert.equal(heldFooterItem.state, baseStatus.state, 'held footer preserves saved state');
+  assert.equal(heldFooterItem.tone, baseStatus.tone, 'held footer preserves tone');
+  assert.equal(phoneFooterItems([heldFooterItem]).visible[0]?.short, 'Historic estimate · billing held · Saved');
+
+  t.after(async () => { await act(async () => { removeStatusItem('estimate'); }); });
+  setStatusItem(heldFooterItem);
+  const shellHost = await mount(t, createElement(AppShell, {
+    route: { name: 'estimate', jobId: pineJobId },
+    jobId: pineJobId,
+    customer: pineJob.snapshot.customerName,
+    stage: { hasEstimate: true, accepted: true, toConfirm: null },
+    jobCount: 2,
+    title: 'Estimate',
+    showJobTabs: true,
+    children: createElement('div', null, 'Estimate body'),
+  }));
+  const footerText = shellHost.querySelector('footer')?.textContent ?? '';
+  assert.match(footerText, /Historic estimate · billing held · Saved/);
+  assert.equal(footerText.includes('Accepted estimate'), false, 'held Estimate footer never says Accepted estimate');
+
+  // Ordinary Estimate footer keeps "Accepted estimate · Saved".
+  const ordinaryLabel = estimateLockFooterLabel(cedarLock);
+  const ordinaryFooterItem = { ...baseStatus, short: `${ordinaryLabel} · ${baseStatus.short}`, detail: `${ordinaryLabel}. ${baseStatus.detail}` };
+  await act(async () => { setStatusItem(ordinaryFooterItem); });
+  const ordinaryFooterText = shellHost.querySelector('footer')?.textContent ?? '';
+  assert.match(ordinaryFooterText, /Accepted estimate · Saved/);
 });

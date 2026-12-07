@@ -3,7 +3,7 @@ import type { ReactNode } from 'react';
 import { issueGate, offersReload, ownValue, type PendingState } from './client.ts';
 import { drawKindLabel } from './draws-sheet.ts';
 import { drawTotals, issueBlockers } from './engine.ts';
-import { drawChargeLabels, formatMoney, isFiledOriginal, messageForCode, type Actor, type Draw, type DrawBook } from './model.ts';
+import { drawChargeLabels, formatMoney, isBillingHeld, isFiledOriginal, messageForCode, type Actor, type Draw, type DrawBook } from './model.ts';
 import { buildDraftPacketPreview, formatVariance } from './packet.ts';
 
 const blockerText: Record<string, string> = {
@@ -19,6 +19,13 @@ const blockerText: Record<string, string> = {
 
 function reasonText(code: string): string {
   return ownValue(blockerText, code) ?? messageForCode(code);
+}
+
+/** While carried billing is held, keep the billing-held explanation first and suppress contradictory signing guidance. */
+export function visibleIssueReasons(book: DrawBook, reasons: readonly string[]): string[] {
+  if (!isBillingHeld(book)) return [...reasons];
+  const filtered = reasons.filter((code) => code !== 'contract_not_signed');
+  return filtered.includes('carried_billing_held') ? filtered : ['carried_billing_held', ...filtered];
 }
 
 function actorText(actor: Actor | undefined): string {
@@ -61,6 +68,7 @@ export function DrawSummary({
   const closeout = !locked && draw.final ? buildDraftPacketPreview(book, draw.drawId).totals.final?.overall : undefined;
   const blockers = issueBlockers(book, draw.drawId);
   const gate = issueGate(blockers, pending);
+  const visibleReasons = visibleIssueReasons(book, gate.reasons);
 
   return (
     <section className="draw-summary" aria-label="Draw totals">
@@ -90,10 +98,10 @@ export function DrawSummary({
         </p>
       ) : (
         <div className="issue-row">
-          {gate.reasons.length > 0 || issueDisabledReason ? (
+          {visibleReasons.length > 0 || issueDisabledReason ? (
             <ul className="issue-blockers" aria-label="Before this Draw can be issued">
               {issueDisabledReason && <li>{issueDisabledReason}</li>}
-              {gate.reasons.map((code) => (
+              {visibleReasons.map((code) => (
                 <li key={code}>{reasonText(code)}</li>
               ))}
             </ul>
