@@ -190,6 +190,7 @@ const messages: Record<string, string> = {
   issue_date_invalid: 'The issue date must be a real date written YYYY-MM-DD, within one day of today.',
   invoice_not_draft: 'This invoice is issued or void and cannot be edited. Void it and issue a corrected one instead.',
   invoice_already_issued: 'This invoice is already issued.',
+  carried_billing_held: 'Billing on this job is held: its Draw history was carried from earlier records and its contract and funding basis are not yet approved. No invoice can be issued for it.',
   invoice_not_issued: 'This invoice is not issued.',
   invoice_already_void: 'This invoice is already void.',
   invoice_not_void: 'Only a void invoice can be replaced.',

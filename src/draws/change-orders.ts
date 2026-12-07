@@ -199,6 +199,7 @@ export function voidChangeOrder(book: DrawBook, changeOrderId: string, reason: s
   const order = findChangeOrder(book, changeOrderId);
   if (order.status !== 'approved') throw new DrawsError('change_order_not_approved', { changeOrderId });
   if (book.draws.some((draw) => entryCents(draw, changeOrderId) > 0)) throw new DrawsError('change_order_billed', { changeOrderId });
+  if (book.carriedOrderUses?.some((use) => use.changeOrderId === changeOrderId)) throw new DrawsError('change_order_billed', { changeOrderId, reason: 'billed_within_lines' });
   if (findLine(book, changeOrderId).manualCostCents !== null || book.bills.some((bill) => bill.attachedLineId === changeOrderId)) {
     throw new DrawsError('change_order_has_costs', { changeOrderId });
   }

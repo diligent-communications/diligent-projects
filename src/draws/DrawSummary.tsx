@@ -7,6 +7,7 @@ import { drawChargeLabels, formatMoney, isFiledOriginal, messageForCode, type Ac
 import { buildDraftPacketPreview, formatVariance } from './packet.ts';
 
 const blockerText: Record<string, string> = {
+  carried_billing_held: 'Billing on this job is held: its history was carried from earlier records, and its contract and funding basis are not yet approved.',
   draw_empty: 'Bill at least one line or Contingency row.',
   line_ceiling_exceeded: 'A line would bill past its billing limit.',
   contingency_overdraw: 'Contingency rows exceed the pool balance.',

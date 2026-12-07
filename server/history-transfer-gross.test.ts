@@ -1,7 +1,9 @@
 // Gross-only Draw carryover: a history whose source records hold the submitted gross but not every original or tax
 // split is carried with those gaps stated, never filled. The ledger matches the complete history to the cent, refusals
 // write nothing, a replay writes nothing, a backup and a fresh store reopen the working draft exactly, and no path
-// shows, makes or invoices paper for a missing original. Synthetic job "Cedar" only, in disposable stores.
+// shows, makes or invoices paper for a missing original. Because the gaps leave the basis unsettled, the job's billing
+// is held (Zac, item 540 e16902): the saved draft is kept as saved and nothing issues, even after a signing.
+// Synthetic job "Cedar" only, in disposable stores.
 
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -70,8 +72,9 @@ function setup(t: TestContext, kept: readonly (keyof typeof files)[] = grossOnly
 /** The ledger figures a reviewer reconciles, without the evidence fields that differ by design. */
 function ledger(expected: Row) {
   return {
-    lines: expected.lines, changeOrders: expected.changeOrders, contingency: expected.contingency, draft: expected.draft,
-    draws: expected.draws.map((draw: Row) => [draw.drawId, draw.drawNumber, draw.submittedOn, draw.totalCents, draw.priorBilledCents, draw.billedToDateCents, draw.leftToBillCents, draw.rebuildTaxCents]),
+    lines: expected.lines, changeOrders: expected.changeOrders, contingency: expected.contingency,
+    draft: expected.draft && { ...expected.draft, blockers: expected.draft.blockers.filter((code: string) => code !== 'carried_billing_held') },
+    draws: expected.draws.map((draw: Row) => [draw.drawId, draw.drawNumber, draw.submittedOn, draw.totalCents, draw.priorBilledCents, draw.billedToDateCents, draw.leftToBillCents]),
   };
 }
 
@@ -83,8 +86,13 @@ test('a gross-only history reconciles to the same cents as the complete one and 
 
   assert.deepEqual(ledger(gross), ledger(full), 'same gross arithmetic: prior billed, left, change order, Contingency and draft');
   assert.deepEqual(full.evidenceGaps, [], 'the complete history states no gap');
+  assert.equal(full.billingHold, null, 'the complete history is not held');
+  assert.deepEqual(gross.billingHold, { reason: 'contract_and_funding_basis_pending', because: ['original_unavailable', 'tax_split_unstated'] });
   assert.deepEqual(full.draws.map((draw: Row) => draw.taxSplit), ['stated', 'stated', 'stated']);
 
+  // A Draw with no stated split keeps no present-day tax choice, so Projects makes no tax figure for it to compare.
+  assert.deepEqual(gross.draws.map((draw: Row) => draw.rebuildTaxCents), [null, null, 53273]);
+  assert.deepEqual(full.draws.map((draw: Row) => draw.rebuildTaxCents), [40385, 60521, 53273]);
   assert.deepEqual(gross.draws.map((draw: Row) => [draw.drawNumber, draw.taxSplit, draw.subtotalCents, draw.taxCents, draw.taxDifferenceCents]), [
     [1, 'unavailable', null, null, null],
     [2, 'unavailable', null, null, null],
@@ -99,7 +107,7 @@ test('a gross-only history reconciles to the same cents as the complete one and 
   assert.deepEqual(gross.draws[0].original, { unavailable: true, sourceRevision: 'synthetic-rev-d1', evidence: 'Synthetic gross archive, Draw 1 row' });
   assert.deepEqual(gross.draws[1].earlierVersions, [{ submittedOn: '2026-10-10', customerChargeCents: 780000,
     original: { unavailable: true, sourceRevision: 'synthetic-rev-d2-v1', evidence: 'Synthetic revision log, Draw 2 first version' } }]);
-  assert.deepEqual(gross.draft, { drawId: 'draw-4', numberWhenIssued: 4, totalCents: 213624, blockers: ['contract_not_signed'] }, 'the existing gates only');
+  assert.deepEqual(gross.draft, { drawId: 'draw-4', numberWhenIssued: 4, totalCents: 213624, blockers: ['carried_billing_held', 'contract_not_signed'] }, 'held, then the existing gates');
 
   const imported = ok(s.importIt('gross-1'));
   assert.equal(imported.replayed, false);
@@ -142,9 +150,9 @@ test('every gross-only refusal is named and writes nothing; missing evidence is 
     ['another Draw’s file standing in for Draw 1', (h) => { h.draws[0].original = files.d2!.document; }, 'history_original', { reason: 'reused', drawNumber: 2, alsoDrawNumber: 1 }],
     ['an earlier version’s file standing in for the submission', (h) => { h.draws[2].original = files['d3-v1']!.document; }, 'history_original', { reason: 'reused' }],
     ['a file the source has but Projects was not given', (h) => { h.draws[0].original = files.d1!.document; }, 'history_original', { reason: 'missing' }],
-    ['billing past an approval', (h) => { h.draft.entries[0].currentCents = 149500; }, 'history_over_approved'],
+    ['issued billing past an approval', (h) => { h.draws[2].entries[0].currentCents += 1; h.draws[2].customerChargeCents += 1; h.draws[2].subtotalCents += 1; }, 'history_over_approved'],
     ['a change order with no approval date', (h) => { delete h.changeOrders[0].approvedOn; }, 'history_change_order'],
-    ['Contingency past the pool', (h) => { h.contingencyFundedCents = 70000; }, 'history_over_approved'],
+    ['issued Contingency past the pool', (h) => { h.contingencyFundedCents = 60000; }, 'history_over_approved'],
   ];
   const before = storeBytes(s.directory);
   for (const [name, change, code, details] of cases) {
@@ -231,17 +239,34 @@ test('backup and a fresh store reopen the working draft exactly; the kept origin
   assert.equal(refused(s.run('backup.export', {}), 'backup_incomplete_draw_original')!.details!.drawNumber, 2);
 });
 
-test('after a synthetic signing, Draft 4 issues as Draw 4 over the gross-only history with one new invoice', (t) => {
+test('saved draft amounts past a limit are kept and listed as held, never refused or issued', (t) => {
+  const s = setup(t);
+  const history = cedarGrossHistory();
+  history.draft.entries[0].currentCents = 149500;
+  history.contingencyFundedCents = 70000;
+  history.draws.forEach((draw: Row) => { draw.contingencyFundedThen = 70000; });
+  const expected = ok(s.check(history)).expected;
+  assert.deepEqual(expected.draft.heldRows, [{ lineId: 'roof', savedCents: 149500, maxCurrentCents: 149499 }, { lineId: null, savedCents: 10000, maxCurrentCents: 5000 }]);
+  assert.deepEqual(expected.billingHold.because, ['original_unavailable', 'tax_split_unstated', 'held_draft_amounts']);
+  assert.ok(expected.draft.blockers.includes('line_ceiling_exceeded') && expected.draft.blockers.includes('contingency_overdraw'), 'the limits still block');
+  ok(s.call('draws.import_history', { requestId: 'held-1', expectedEstimateRevision: s.revision, reviewedDigest: ok(s.check(history)).historyDigest, history }));
+  const draft = s.record().book.draws.find((draw) => draw.drawId === 'draw-4')!;
+  assert.equal(draft.status, 'draft');
+  assert.equal(draft.entries.find((entry) => entry.lineId === 'roof')!.currentCents, 149500, 'kept exactly as saved');
+  assert.equal(ok(s.call('draws.get_book')).data.book.draws.filter((draw: Row) => draw.status === 'issued').length, 3, 'a draft is never prior billing');
+  refused(s.write('draws.set_line_amount', { drawId: 'draw-4', lineId: 'roof', currentCents: 149501 }), 'line_ceiling_exceeded');
+  ok(s.write('draws.set_line_amount', { drawId: 'draw-4', lineId: 'roof', currentCents: 149000 }));
+});
+
+test('billing stays held after a synthetic signing: Draw 4 does not issue and no invoice is made for the job', (t) => {
   const s = setup(t);
   ok(s.importIt('gross-1'));
-  refused(s.write('draws.issue_draw', { drawId: 'draw-4', issueDate: today }), 'contract_not_signed');
+  refused(s.write('draws.issue_draw', { drawId: 'draw-4', issueDate: today }), 'carried_billing_held');
   ok(s.write('contract.record_signed', { signedBy: 'Synthetic Cedar Customer', signedOn: '2026-12-01' }));
-  const issued = ok(s.write('draws.issue_draw', { drawId: 'draw-4', issueDate: today }));
-  const draw4 = s.record().book.draws.find((draw) => draw.drawId === 'draw-4')!;
-  assert.deepEqual([draw4.issue!.drawNumber, draw4.issue!.snapshot.totals.priorBilledCents, draw4.issue!.snapshot.totals.customerChargeCents], [4, 2098025, 213624]);
-  assert.deepEqual([draw4.issue!.snapshot.totals.subtotalCents, draw4.issue!.snapshot.totals.taxCents], [197343, 16281], 'Draw 4 splits its own tax as any new Draw');
-  const invoices = Object.values(billingStoreFor(s.store).read().invoices);
-  assert.deepEqual(invoices.map((invoice) => invoice.invoiceId), [issued.invoice.invoiceId], 'only Draw 4 is invoiced');
-  const carried = s.record().book.draws.filter((draw) => draw.drawId !== 'draw-4');
-  assert.ok(carried.every((draw) => draw.issue!.invoiceId === undefined), 'carried Draws stay without invoices');
+  const before = storeBytes(s.directory);
+  const held = refused(s.write('draws.issue_draw', { drawId: 'draw-4', issueDate: today }), 'carried_billing_held')!;
+  assert.deepEqual(held.details!.blockers, ['carried_billing_held']);
+  assert.deepEqual(ok(s.call('draws.get_draw', { drawId: 'draw-4' })).data.blockers, ['carried_billing_held'], 'the signing clears only its own gate');
+  assert.deepEqual(storeBytes(s.directory), before, 'the refusal writes nothing');
+  assert.equal(readdirSync(s.directory).includes('billing.json'), false, 'no invoice');
 });

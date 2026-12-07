@@ -168,7 +168,14 @@ export type ChangeOrderApproval = {
   recordedAt: string;
   actor: Actor;
   requestId: string;
+  /**
+   * Only on an order carried from earlier records by `draws.import_history`: how the source says the approval was
+   * given and who recorded it there. A carried order never claims a signed copy, so `signature` is always null.
+   */
+  carried?: CarriedApproval;
 };
+
+export type CarriedApproval = { method: 'verbal' | 'written'; recordedBy: string; signature: null; evidence: string };
 
 export const maxChangeOrderScopeLength = 4000;
 
@@ -372,6 +379,32 @@ export type DrawBook = {
   contract?: { signings: ContractSigning[] };
   /** Present on a book created by `draws.import_history`. Its approved cents came from the carried records. */
   transfer?: HistoryTransfer;
+  /**
+   * Only on a book created by `draws.import_history`: change-order cents the source billed inside estimate line rows.
+   * Each moves that much billing limit from the order to the line, so the cents are counted once: the submitted rows
+   * stay as submitted and the order cannot bill them again. Never written after the transfer.
+   */
+  carriedOrderUses?: CarriedOrderUse[];
+};
+
+/**
+ * Change-order cents billed within one submitted estimate line row. `row_link` is a link the source packet holds for
+ * that row; `ledger_coverage` is a frozen ledger debit of the order tied to the row by replaying the source's frozen caps.
+ * Attribution is always declared from the source, never inferred from matching totals.
+ */
+export type CarriedOrderUse = {
+  changeOrderId: string; drawId: string; lineId: string; cents: number;
+  basis: 'row_link' | 'ledger_coverage'; sourceRef: string; evidence: string;
+};
+
+/** A figure from the archived records, kept as sourced history only: never a contract acceptance, a pool or a balance. */
+export type ArchivedFigure = {
+  label: string;
+  /** Signed: an archived deficit is negative. */
+  cents: number;
+  status: 'recorded' | 'approved' | 'pending';
+  sourceRef: string;
+  evidence: string;
 };
 
 /** The one write that carried a job's submitted Draw history in. `sourceAcceptedOn` stays null: no acceptance date is invented. */
@@ -382,6 +415,16 @@ export type HistoryTransfer = {
   estimateRevision: number;
   historyDigest: string;
   sourceAcceptedOn: null;
+  /**
+   * Set when the carried history leaves the contract or funding basis unsettled (missing originals or tax facts, change
+   * orders billed inside line rows, archived figures, closed lines or held draft amounts). While it is set no Draw on
+   * the job issues and no invoice is issued for the job. There is no release from it yet.
+   */
+  billingHold?: { reason: 'contract_and_funding_basis_pending'; at: string };
+  /** Archived contract and Contingency figures, kept as sourced history only. */
+  archivedFigures?: ArchivedFigure[];
+  /** Lines the source records closed. Each is carried finished, with no release to Contingency. */
+  closedLines?: { lineId: string; sourceRef: string; evidence: string }[];
 };
 
 export type PacketLine = DrawItemFields & {
@@ -777,6 +820,7 @@ const messages: Record<string, string> = {
   approval_date_invalid: 'Enter a real approval date that is today or earlier.',
   contract_already_signed: 'This accepted contract is already recorded as signed.',
   contract_not_signed: 'Record the contract as signed before issuing this Draw.',
+  carried_billing_held: 'Billing on this job is held: its history was carried from earlier records and its contract and funding basis are not yet approved. Nothing can be issued or invoiced for it.',
   contract_document_exists: 'This signing already has a copy attached.',
   estimate_unlocked: 'Accept and lock the estimate before recording the signing.',
   signer_name_required: 'Enter the name of the customer who signed, up to 200 characters.',
@@ -854,7 +898,7 @@ const messages: Record<string, string> = {
   history_lines: 'Every billable estimate line needs exactly one approved amount, and every billed row must name one of those lines or an approved change order. Nothing was saved.',
   history_totals: 'A carried Draw does not add up: its rows must equal its stated total, and its subtotal plus tax must equal that total (or both be null when the source does not state them). Nothing was saved.',
   history_over_approved: 'The carried billing and draft would bill past an approved amount or the Contingency pool. Nothing was saved.',
-  history_change_order: 'Each carried change order needs a unique number, a description, an amount, a tax choice, the approver and the approval date, and must be approved before any Draw bills it. Nothing was saved.',
+  history_change_order: 'Each carried change order needs a unique number, a description, an amount, its tax choice (or null when the source does not state it), the approver and the approval date, and must be approved before any Draw bills it. Cents it billed inside line rows must be declared row by row from a source link or ledger replay and must cover each line’s overage exactly. Nothing was saved.',
   history_original: 'Every carried Draw and earlier version needs its own filed original stored first with the same SHA-256 and size (draws.keep_history_original), or marked unavailable in the source records. One file cannot stand for two submissions. Nothing was saved.',
   history_unsupported: 'This history has something the transfer does not carry yet, such as tax added on the Draw total, grouped rows, credits or a Final Draw. Nothing was saved.',
   history_date: 'Each carried date must be a real day, no later than today, in Draw order. Nothing was saved.',

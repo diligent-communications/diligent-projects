@@ -53,12 +53,25 @@ export function attributedDrawLabel(book: DrawBook, lineId: string): string | nu
 
 /** The total that this row can bill across all Draws. */
 export function lineCeilingCents(book: DrawBook, line: DrawLine): number | null {
-  if (line.pricing !== 'cost_plus') return line.approvedCents - (activeLineRelease(book, line.lineId)?.cents ?? 0);
+  if (line.pricing !== 'cost_plus') return line.approvedCents - (activeLineRelease(book, line.lineId)?.cents ?? 0) + carriedOrderUseCents(book, line);
   const current = findLine(book, line.lineId);
   const entries = costPlusLineEntries(book, current);
   if (!entries.length) return current.manualCostCents === 0 ? costPlusPrice(book, current, 0)?.grossCents ?? null : null;
   if (entries.some(({ price }) => price === null)) return null;
   return checkedSum(entries.map(({ price }) => price!.grossCents));
+}
+
+/**
+ * Billing limit moved by carried change-order uses: in on the estimate line whose submitted rows billed the order's
+ * cents, out of the order. The total limit is unchanged, and each billed cent is counted once.
+ */
+export function carriedOrderUseCents(book: DrawBook, line: DrawLine): number {
+  let cents = 0;
+  for (const use of book.carriedOrderUses ?? []) {
+    if (use.lineId === line.lineId) cents = checkedAdd(cents, use.cents);
+    if (line.changeOrderId !== undefined && use.changeOrderId === line.changeOrderId) cents = checkedAdd(cents, -use.cents);
+  }
+  return cents;
 }
 
 /** The published contract basis is distinct from the ceiling that controls new billing. */
@@ -578,6 +591,7 @@ export function issueBlockers(book: DrawBook, drawId: string): string[] {
   const draw = findDraw(book, drawId);
   if (draw.status === 'issued') return ['draw_already_issued'];
   const blockers: string[] = [];
+  if (book.transfer?.billingHold) blockers.push('carried_billing_held');
   if (!book.amountsIncludeTax) blockers.push('estimate_tax_inclusive_required');
   if (!contractOpensBilling(book, recordedContractAcceptance(book))) blockers.push('contract_not_signed');
   const totals = drawTotals(book, drawId);
