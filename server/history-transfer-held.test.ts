@@ -1,0 +1,429 @@
+// Held Draw carryover ("Carry with billing held"): a history that leaves the contract and funding
+// basis unsettled is carried with every submitted gross row kept whole, each change-order cent the source billed inside
+// line rows consumed exactly once, closed lines finished with no Contingency credit, archived figures kept as sourced
+// history only, unknown tax and approval details left unknown, and the saved draft kept exactly with its over-limit
+// amounts held. Nothing can issue or invoice on the job. Synthetic jobs "Pine" (held) and "Cedar" (ordinary) only.
+
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import test, { type TestContext } from 'node:test';
+import { cedarEstimateImport, cedarHistory, cedarJobId, files, pineEstimateImport, pineHeldHistory, pineJobId } from '../checks/history-transfer-fixture.ts';
+import { drawHelperRows } from '../src/draws/engine.ts';
+import { drawSheetRows, drawSheetView } from '../src/draws/draws-sheet.ts';
+import type { Actor } from '../src/draws/model.ts';
+import { drawColumnAmounts, sheetDraws } from '../src/draws/sheet-figures.ts';
+import { jobMoney } from '../src/ui/job-facts.ts';
+import { billingStoreFor } from './billing-store.ts';
+import { catchUpDrawInvoices } from './draw-invoices.ts';
+import { drawsStoreFor } from './draws-store.ts';
+import { createJobStore, type JobStore } from './job-store.ts';
+import { runOperation, type OperationAnswer } from './operations.ts';
+
+const agent: Actor = { kind: 'agent', label: 'Synthetic transfer agent' };
+const now = '2026-12-07T12:00:00.000Z';
+const today = '2026-12-07';
+type Row = Record<string, any>;
+
+function storeBytes(directory: string) {
+  const kept: Record<string, string> = {};
+  for (const name of readdirSync(directory, { recursive: true }) as string[]) {
+    const path = join(directory, name);
+    if (statSync(path).isFile()) kept[name] = readFileSync(path, 'base64');
+  }
+  return kept;
+}
+
+function ok(answer: OperationAnswer): Row {
+  if (!answer.ok) assert.fail(`${answer.operation} refused: ${answer.error.code} ${answer.error.message} ${JSON.stringify(answer.error.details ?? {})}`);
+  return answer.result as Row;
+}
+
+function refused(answer: OperationAnswer, code: string) {
+  assert.equal(answer.ok, false, `should be refused with ${code}`);
+  if (!answer.ok) assert.equal(answer.error.code, code, `${answer.error.message} ${JSON.stringify(answer.error.details ?? {})}`);
+  return answer.ok ? null : answer.error;
+}
+
+/** One job's operations in a store. */
+function jobIn(store: JobStore, jobId: string) {
+  const run = (name: string, input: Row) => runOperation(store, name, input, agent, () => now, () => today, true);
+  const call = (name: string, input: Row = {}) => run(name, { jobId, ...input });
+  const record = () => drawsStoreFor(store).read(jobId)!;
+  const write = (name: string, input: Row = {}) => call(name, { baseRevision: record().revision, requestId: `${name}-${record().revision}`, ...input });
+  return { store, run, call, record, write };
+}
+
+/** A disposable store with the synthetic job's estimate and the given originals kept. */
+function prepare(store: JobStore, jobId: string, estimate: Row, kept: readonly (keyof typeof files)[]) {
+  const s = jobIn(store, jobId);
+  const revision = ok(s.run('estimate.import', estimate)).revision as number;
+  for (const name of kept) {
+    const file = files[name]!;
+    ok(s.call('draws.keep_history_original', { sha256: file.document.sha256, byteLength: file.document.byteLength, documentBase64: file.bytes.toString('base64') }));
+  }
+  const check = (history: Row) => s.call('draws.check_history', { expectedEstimateRevision: revision, history });
+  const importIt = (requestId: string, history: Row) =>
+    s.call('draws.import_history', { requestId, expectedEstimateRevision: revision, reviewedDigest: ok(check(history)).historyDigest, history });
+  return { ...s, revision, check, importIt };
+}
+
+function setup(t: TestContext) {
+  const directory = mkdtempSync(join(tmpdir(), 'projects-held-transfer-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const store = createJobStore(directory);
+  return { directory, store, pine: prepare(store, pineJobId, pineEstimateImport(), ['d2']) };
+}
+
+const sum = (values: number[]) => values.reduce((total, value) => total + value, 0);
+
+test('the held carryover keeps every submitted gross row and consumes each change-order cent exactly once', (t) => {
+  const { directory, pine } = setup(t);
+  const expected = ok(pine.check(pineHeldHistory())).expected;
+
+  // Conservation: what was billed, what is approved and what is left agree to the cent, with no draft counted as billing.
+  const billed = sum(expected.draws.map((draw: Row) => draw.totalCents));
+  assert.equal(billed, 839000);
+  assert.equal(sum(expected.lines.map((line: Row) => line.billedCents)) + sum(expected.changeOrders.map((order: Row) => order.billedCents)), billed, 'each billed cent sits on one row');
+  const basis = sum(expected.lines.map((line: Row) => line.approvedCents)) + sum(expected.changeOrders.map((order: Row) => order.amountCents));
+  assert.equal(basis, 839000);
+  assert.deepEqual([...expected.lines, ...expected.changeOrders].map((row: Row) => row.leftCents + row.draftCents),
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 'the approved basis less the issued billing leaves nothing to bill');
+  assert.deepEqual(expected.lines.map((line: Row) => line.draftCents), [0, 0, 0, 1000, 2000, 3000, 4000, 5000], 'the held draft is not billing');
+  assert.deepEqual(expected.changeOrders.map((order: Row) => [order.number, order.amountCents, order.billedCents, order.billedWithinLinesCents, order.leftCents]),
+    [[1, 15000, 0, 15000, 0], [2, 24000, 0, 24000, 0]], 'both orders are consumed by the line rows that billed them, so neither can bill again');
+  assert.deepEqual(expected.lines.filter((line: Row) => line.changeOrderCents).map((line: Row) => [line.lineId, line.billedCents, line.changeOrderCents]),
+    [['p1', 115000, 15000], ['p2', 109000, 9000], ['p3', 115000, 15000]]);
+  assert.deepEqual(expected.changeOrderUses.map((use: Row) => [use.changeOrderId, use.drawId, use.lineId, use.cents, use.basis]), [
+    ['co-early', 'pine-draw-2', 'p1', 15000, 'row_link'],
+    ['co-gen-7f3a', 'pine-draw-3', 'p2', 9000, 'ledger_coverage'],
+    ['co-gen-7f3a', 'pine-draw-3', 'p3', 15000, 'ledger_coverage'],
+  ], 'the source basis of each link is kept as given');
+
+  // Unknown historical facts stay unknown; nothing is borrowed from today's estimate.
+  assert.deepEqual(expected.draws.map((draw: Row) => [draw.taxSplit, draw.taxRateBps, draw.rebuildTaxCents]), [['unavailable', null, null], ['unavailable', null, null], ['unavailable', null, null]]);
+  assert.deepEqual(expected.changeOrders.map((order: Row) => [order.taxable, order.approval]), [
+    [null, { method: 'verbal', recordedBy: 'Synthetic office recorder A', signature: null, evidence: 'Synthetic order register A' }],
+    [null, { method: 'verbal', recordedBy: 'Synthetic office recorder B', signature: null, evidence: 'Synthetic order register B' }],
+  ]);
+
+  // Closures and archived figures: sourced history only, never a pool, a credit or a balance.
+  assert.deepEqual(expected.closedLines.map((closed: Row) => closed.lineId), ['p1', 'p2', 'p4', 'p5', 'p6', 'p7']);
+  assert.deepEqual(expected.lines.filter((line: Row) => line.closed).map((line: Row) => line.lineId), ['p1', 'p2', 'p4', 'p5', 'p6', 'p7']);
+  assert.deepEqual(expected.contingency, { fundedCents: null, issuedCents: 0, draftCents: 0, leftCents: null }, 'no active Contingency balance');
+  assert.deepEqual(expected.archivedFigures, pineHeldHistory().archivedFigures, 'archived figures are kept exactly, statuses included');
+
+  // The saved draft: kept exactly, its five over-limit amounts held, and the job held.
+  assert.deepEqual(expected.draft.heldRows, [
+    { lineId: 'p4', savedCents: 1000, maxCurrentCents: 0 }, { lineId: 'p5', savedCents: 2000, maxCurrentCents: 0 },
+    { lineId: 'p6', savedCents: 3000, maxCurrentCents: 0 }, { lineId: 'p7', savedCents: 4000, maxCurrentCents: 0 },
+    { lineId: 'p8', savedCents: 5000, maxCurrentCents: 0 },
+  ]);
+  assert.deepEqual(expected.draft.blockers, ['carried_billing_held', 'contract_not_signed', 'line_ceiling_exceeded']);
+  assert.deepEqual(expected.billingHold, { reason: 'contract_and_funding_basis_pending', because: [
+    'original_unavailable', 'tax_split_unstated', 'tax_rate_unstated', 'tax_choice_unstated', 'change_order_billed_within_lines',
+    'approval_from_source_register', 'archived_figures', 'closed_lines', 'held_draft_amounts'] });
+
+  ok(pine.importIt('pine-1', pineHeldHistory()));
+  const { book } = pine.record();
+  const issued = book.draws.filter((draw) => draw.status === 'issued');
+  assert.deepEqual(issued.map((draw) => draw.entries.filter((entry) => entry.currentCents).map((entry) => `${entry.lineId}:${entry.currentCents}`).join(' ')),
+    ['p1:60000 p2:50000 p3:40000 p4:100000 p5:100000', 'p1:55000 p6:100000 p7:100000', 'p2:59000 p3:75000 p8:100000'], 'submitted rows stay whole');
+  assert.deepEqual(issued.map((draw) => draw.issue!.snapshot.totals.customerChargeCents), [350000, 255000, 234000]);
+  assert.ok(issued.every((draw) => draw.issue!.snapshot.taxRateBps === null && draw.issue!.snapshot.groups.every((group) => group.lines.every((line) => line.taxable === null))),
+    'carried snapshots keep no present-day rate or tax choice');
+  assert.equal(book.taxRateBps, 825, 'new Draws keep the estimate rate');
+  assert.deepEqual(issued.map((draw) => (draw.issue!.original as Row).unavailable ?? (draw.issue!.original as Row).sha256), [true, files.d2!.document.sha256, true]);
+  assert.match((issued[0]!.issue!.original as Row).evidence, /unsent captures/);
+  assert.equal(book.lineFinishMovements, undefined, 'no release is recorded for a closure');
+  assert.deepEqual(book.changeOrders!.map((order) => [order.taxable, order.document, order.approval!.approvedBy]), [
+    [undefined, null, 'Synthetic verbal approver A'], [undefined, null, 'Synthetic verbal approver B']]);
+  assert.deepEqual(book.transfer!.billingHold, { reason: 'contract_and_funding_basis_pending', at: now });
+  const draft = book.draws.find((draw) => draw.drawId === 'pine-draw-4')!;
+  assert.deepEqual([draft.status, draft.issue, draft.entries.filter((entry) => entry.currentCents).map((entry) => entry.currentCents)], ['draft', null, [1000, 2000, 3000, 4000, 5000]]);
+  assert.equal(readdirSync(directory).includes('billing.json'), false, 'no invoice');
+});
+
+test('carried change orders and lines cannot bill the consumed cents again', (t) => {
+  const { pine } = setup(t);
+  ok(pine.importIt('pine-1', pineHeldHistory()));
+  refused(pine.write('draws.set_line_amount', { drawId: 'pine-draw-4', lineId: 'co-gen-7f3a', currentCents: 1 }), 'line_ceiling_exceeded');
+  refused(pine.write('draws.set_line_amount', { drawId: 'pine-draw-4', lineId: 'co-early', currentCents: 1 }), 'line_ceiling_exceeded');
+  refused(pine.write('draws.set_line_amount', { drawId: 'pine-draw-4', lineId: 'p3', currentCents: 1 }), 'line_ceiling_exceeded');
+  refused(pine.write('draws.set_line_amount', { drawId: 'pine-draw-4', lineId: 'p8', currentCents: 5001 }), 'line_ceiling_exceeded');
+  refused(pine.write('draws.set_line_amount', { drawId: 'pine-draw-4', lineId: 'p4', currentCents: 1001 }), 'line_finished');
+  refused(pine.write('draws.void_change_order', { changeOrderId: 'co-gen-7f3a', reason: 'Synthetic' }), 'change_order_billed');
+  refused(pine.write('draws.set_line_amount', { drawId: 'pine-draw-4', lineId: 'p8', currentCents: 4000 }), 'line_ceiling_exceeded');
+  ok(pine.write('draws.set_line_amount', { drawId: 'pine-draw-4', lineId: 'p8', currentCents: 0 }));
+  assert.equal(pine.record().book.draws.find((draw) => draw.drawId === 'pine-draw-4')!.entries.find((entry) => entry.lineId === 'p8')!.currentCents, 0, 'a held amount can be cleared, never raised or re-entered past the limit');
+});
+
+test('unproven or inconsistent carried facts are refused by name and write nothing', (t) => {
+  const { directory, pine } = setup(t);
+  const cases: [string, (history: Row) => void, string, Row?][] = [
+    ['matching totals given as the basis', (h) => { h.changeOrders[1].billedOnLines.basis = 'totals_match'; }, 'history_change_order', { reason: 'attribution_basis' }],
+    ['an order billed in line rows with no allocation', (h) => { delete h.changeOrders[1].billedOnLines; }, 'history_over_approved', { reason: 'over_approved_then' }],
+    ['an allocation 1 cent short of the overage', (h) => { h.changeOrders[1].billedOnLines.rows[1].cents = 14999; }, 'history_over_approved', { reason: 'over_approved_then' }],
+    ['1 cent allocated to a line with no overage', (h) => { h.changeOrders[1].amountCents = 24001; h.changeOrders[1].billedOnLines.rows.push({ drawId: 'pine-draw-3', lineId: 'p8', cents: 1 }); }, 'history_change_order', { reason: 'attribution_not_overage' }],
+    ['an allocation past the submitted row', (h) => { h.changeOrders[0].billedOnLines.rows[0].cents = 55001; }, 'history_change_order', { reason: 'attributed_beyond_row' }],
+    ['an allocation past the order', (h) => { h.changeOrders[0].amountCents = 14999; }, 'history_change_order', { reason: 'attributed_beyond_order' }],
+    ['an allocation on a Draw before the approval', (h) => { h.draws[2].changeOrderIdsThen = ['co-early']; }, 'history_change_order', { reason: 'billed_before_approval' }],
+    ['an allocation on a Draw not carried', (h) => { h.changeOrders[0].billedOnLines.rows[0].drawId = 'pine-draw-9'; }, 'history_change_order', { reason: 'billed_on_unknown_draw' }],
+    ['an allocation with no source reference', (h) => { delete h.changeOrders[0].billedOnLines.sourceRef; }, 'invalid_input'],
+    ['a signature claimed for a verbal approval', (h) => { h.changeOrders[0].approval.signature = 'on file'; }, 'history_change_order', { reason: 'signature_not_carried' }],
+    ['a verbal approval with no recorder', (h) => { delete h.changeOrders[0].approval.recordedBy; }, 'invalid_input'],
+    ['a closure with no evidence', (h) => { delete h.lines[0].closed.evidence; }, 'invalid_input'],
+    ['an archived figure in part cents', (h) => { h.archivedFigures[3].cents = -6000.5; }, 'money_not_whole_cents'],
+    ['an archived figure with no status', (h) => { delete h.archivedFigures[0].status; }, 'invalid_input'],
+    ['a stated split with no rate', (h) => { h.draws[0].subtotalCents = 323326; h.draws[0].taxCents = 26674; }, 'invalid_input'],
+    ['a stated rate other than the estimate', (h) => { h.taxRateBps = 900; }, 'history_unsupported', { reason: 'tax_rate_differs_from_estimate' }],
+    ['issued billing past every limit', (h) => { h.draws[2].entries[2].currentCents += 1; h.draws[2].customerChargeCents += 1; }, 'history_over_approved'],
+  ];
+  const before = storeBytes(directory);
+  for (const [index, [name, change, code, details]] of cases.entries()) {
+    const history = pineHeldHistory();
+    change(history);
+    const error = refused(pine.check(history), code)!;
+    for (const [key, value] of Object.entries(details ?? {})) assert.deepEqual(error.details![key], value, `${name}: ${key}`);
+    const imported = pine.call('draws.import_history', { requestId: `bad-${index}`, expectedEstimateRevision: pine.revision, reviewedDigest: 'b'.repeat(64), history });
+    assert.equal(imported.ok, false, name);
+    assert.deepEqual(storeBytes(directory), before, `${name} writes nothing`);
+  }
+});
+
+test('replay writes nothing; a changed body under the same request and a second transfer are refused', (t) => {
+  const { directory, pine } = setup(t);
+  const first = ok(pine.importIt('pine-1', pineHeldHistory()));
+  const bytes = storeBytes(directory);
+  const replay = ok(pine.call('draws.import_history', { requestId: 'pine-1', expectedEstimateRevision: pine.revision, reviewedDigest: first.data.historyDigest, history: pineHeldHistory() }));
+  assert.equal(replay.replayed, true);
+  assert.deepEqual(storeBytes(directory), bytes);
+  const changed = pineHeldHistory();
+  changed.changeOrders[1].billedOnLines.basis = 'row_link';
+  refused(pine.call('draws.import_history', { requestId: 'pine-1', expectedEstimateRevision: pine.revision, reviewedDigest: first.data.historyDigest, history: changed }), 'request_id_reused');
+  refused(pine.call('draws.import_history', { requestId: 'pine-2', expectedEstimateRevision: pine.revision, reviewedDigest: first.data.historyDigest, history: pineHeldHistory() }), 'book_exists');
+  assert.deepEqual(storeBytes(directory), bytes);
+});
+
+test('backup and a fresh store reopen the held book and its held Draw 4 exactly', (t) => {
+  const { pine } = setup(t);
+  ok(pine.importIt('pine-1', pineHeldHistory()));
+  const before = pine.record();
+  const gate = ok(pine.call('draws.get_draw', { drawId: 'pine-draw-4' })).data;
+  assert.deepEqual(gate.blockers, ['carried_billing_held', 'contract_not_signed', 'line_ceiling_exceeded']);
+
+  const manifest = ok(pine.run('backup.export', {}));
+  const restored = mkdtempSync(join(tmpdir(), 'projects-held-restored-'));
+  t.after(() => rmSync(restored, { recursive: true, force: true }));
+  for (const entry of manifest.entries as Row[]) {
+    const { bytesBase64 } = ok(pine.run('backup.read_entry', { path: entry.path, sha256: entry.sha256 }));
+    mkdirSync(dirname(join(restored, entry.path)), { recursive: true });
+    writeFileSync(join(restored, entry.path), Buffer.from(bytesBase64, 'base64'));
+  }
+  assert.ok((manifest.entries as Row[]).some((entry) => entry.path === `bill-documents/${pineJobId}/${files.d2!.document.sha256}`), 'the one kept original is backed up');
+  const r = jobIn(createJobStore(restored), pineJobId);
+  assert.deepEqual(r.record().book, before.book, 'the held book, its uses, closures, archived figures and draft reopen exactly');
+  assert.equal(r.record().revision, before.revision);
+  assert.deepEqual(ok(r.call('draws.get_draw', { drawId: 'pine-draw-4' })).data, gate, 'Draw 4 reopens held, with the same amounts and gates');
+  refused(r.write('draws.issue_draw', { drawId: 'pine-draw-4', issueDate: today }), 'carried_billing_held');
+  assert.deepEqual(Buffer.from(ok(r.call('draws.read_history_original', { drawId: 'pine-draw-2' })).data.bytesBase64, 'base64'), files.d2!.bytes);
+});
+
+test('no issue or recovery path bills the held job, and an unrelated job bills as before', (t) => {
+  const { store, pine } = setup(t);
+  const cedar = prepare(store, cedarJobId, cedarEstimateImport(), Object.keys(files) as (keyof typeof files)[]);
+  ok(cedar.importIt('cedar-1', cedarHistory()));
+  ok(pine.importIt('pine-1', pineHeldHistory()));
+  assert.equal(cedar.record().book.transfer!.billingHold, undefined, 'a complete history is not held');
+
+  // Draw issue, contract signing (including sign-and-attach), contract paper, draft PDF and funding: all held with zero writes.
+  const pineBefore = storeBytes(store.directory);
+  const held = refused(pine.write('draws.issue_draw', { drawId: 'pine-draw-4', issueDate: today }), 'carried_billing_held')!;
+  assert.deepEqual(held.details!.blockers, ['carried_billing_held', 'contract_not_signed', 'line_ceiling_exceeded']);
+  refused(pine.write('contract.record_signed', { signedBy: 'Synthetic Pine Customer', signedOn: '2026-12-01' }), 'carried_billing_held');
+  refused(pine.write('contract.record_signed', {
+    signedBy: 'Synthetic Pine Customer', signedOn: '2026-12-01',
+    document: { fileName: 'synthetic-pine-signed.pdf', mediaType: 'application/pdf' },
+    documentBase64: Buffer.from('%PDF-1.4\n% Synthetic Pine signed contract attempt\n%%EOF\n').toString('base64'),
+  }), 'carried_billing_held');
+  refused(pine.write('contract.attach_signed_copy', {
+    document: { fileName: 'synthetic-pine-copy.pdf', mediaType: 'application/pdf' },
+    documentBase64: Buffer.from('%PDF-1.4\n% Synthetic Pine copy attempt\n%%EOF\n').toString('base64'),
+  }), 'carried_billing_held');
+  refused(pine.write('contract.keep_paper', { estimateRevision: 1, packetDigest: 'a'.repeat(64) }), 'carried_billing_held');
+  refused(pine.call('paper.contract', {}), 'carried_billing_held');
+  refused(pine.call('paper.contract', { preview: true }), 'carried_billing_held');
+  refused(pine.call('paper.draw', { drawId: 'pine-draw-4' }), 'carried_billing_held');
+  refused(pine.write('draws.fund_contingency', { fundedCents: 40000 }), 'carried_billing_held');
+  refused(pine.call('estimate.accept', { requestId: 'reaccept-held', contingencyCents: 40000 }), 'carried_billing_held');
+  assert.deepEqual(storeBytes(store.directory), pineBefore, 'held refusals write no records, files or bytes');
+
+  // Contract, lock and preview readbacks visibly distinguish the historic held estimate lock from active contract signing.
+  const contractRead = ok(pine.call('contract.read')).data;
+  assert.equal(contractRead.status, 'not_signed');
+  assert.equal(contractRead.billingHeld, true);
+  assert.deepEqual(contractRead.billingHold, { reason: 'contract_and_funding_basis_pending', at: now });
+  assert.deepEqual(contractRead.signings, []);
+  const lockRead = ok(pine.call('estimate.lock_status'));
+  assert.equal(lockRead.locked, true);
+  assert.equal(lockRead.billingHeld, true);
+  assert.deepEqual(lockRead.billingHold, { reason: 'contract_and_funding_basis_pending', at: now });
+  const previewRead = ok(pine.call('preview.read'));
+  assert.equal(previewRead.accepted, true);
+  assert.equal(previewRead.billingHeld, true);
+  assert.deepEqual(previewRead.billingHold, { reason: 'contract_and_funding_basis_pending', at: now });
+  assert.equal(previewRead.signed, 'not_signed');
+
+  // The billing hold cannot be escaped by unlocking and re-accepting.
+  ok(pine.write('estimate.unlock', { reason: 'Synthetic test unlock on held job' }));
+  const afterUnlock = storeBytes(store.directory);
+  refused(pine.call('estimate.accept', { requestId: 'escape-reaccept', contingencyCents: 40000 }), 'carried_billing_held');
+  refused(pine.write('draws.fund_contingency', { fundedCents: 40000 }), 'carried_billing_held');
+  refused(pine.write('contract.record_signed', { signedBy: 'Synthetic Pine Customer', signedOn: '2026-12-01' }), 'carried_billing_held');
+  refused(pine.write('draws.issue_draw', { drawId: 'pine-draw-4', issueDate: today }), 'carried_billing_held');
+  assert.deepEqual(storeBytes(store.directory), afterUnlock, 'unlocked held job still refuses re-accept, funding, signing and issue');
+
+  // The unrelated, complete job signs and issues its Draw 4 as before, with one invoice.
+  const cedarContractRead = ok(cedar.call('contract.read')).data;
+  assert.equal('billingHeld' in cedarContractRead, false);
+  ok(cedar.write('contract.record_signed', { signedBy: 'Synthetic Cedar Customer', signedOn: '2026-12-01' }));
+  const cedarIssued = ok(cedar.write('draws.issue_draw', { drawId: 'draw-4', issueDate: today }));
+  assert.equal(cedar.record().book.draws.find((draw) => draw.drawId === 'draw-4')!.issue!.drawNumber, 4);
+
+  // Standalone invoices: refused for the held job, issued for the unrelated one.
+  const run = (name: string, input: Row) => runOperation(store, name, input, agent, () => now, () => today, true);
+  ok(run('billing.update_settings', { baseRevision: (billingStoreFor(store).read().settings as Row).revision, requestId: 'seller',
+    business: { name: 'Synthetic Builder Co', address: '1 Example Way', phone: '555-0100', email: 'test@example.invalid', website: '', signerName: 'Avery Example', signerTitle: 'Owner' } }));
+  ok(run('billing.create_customer', { requestId: 'buyer', customerId: 'buyer', name: 'Synthetic buyer', billingAddress: '10 Oak St' }));
+  const standalone = (invoiceId: string, jobId: string) => {
+    ok(run('billing.create_invoice', { requestId: `draft-${invoiceId}`, invoiceId, customerId: 'buyer', jobId }));
+    ok(run('billing.put_invoice_line', { requestId: `line-${invoiceId}`, invoiceId, baseRevision: 1, line: { lineId: 'ln-1', description: 'Synthetic work', amountCents: 10_000 } }));
+    ok(run('billing.update_invoice', { requestId: `rate-${invoiceId}`, invoiceId, baseRevision: 2, changes: { taxRateBps: 825 } }));
+    return run('billing.issue_invoice', { invoiceId, baseRevision: 3, requestId: `issue-${invoiceId}`, issueDate: today });
+  };
+  const pineInvoice = refused(standalone('pine-standalone', pineJobId), 'carried_billing_held')!;
+  assert.deepEqual(pineInvoice.details, { jobId: pineJobId });
+  ok(standalone('cedar-standalone', cedarJobId));
+
+  // Recovery paths: no invoice is caught up, finished, reopened or reprinted from carried rows.
+  const caughtUp = catchUpDrawInvoices(billingStoreFor(store), drawsStoreFor(store), now);
+  assert.deepEqual(caughtUp.failed, []);
+  refused(pine.call('draws.finish_invoice', { drawId: 'pine-draw-3', invoiceId: 'inv-synthetic-missing' }), 'carried_billing_held');
+  refused(pine.write('draws.reopen_draw', { drawId: 'pine-draw-3' }), 'invoice_not_void');
+  refused(pine.call('draws.reprint_packet', { drawId: 'pine-draw-1' }), 'draw_transferred_original');
+  refused(pine.call('paper.draw', { drawId: 'pine-draw-2' }), 'paper_not_kept');
+  const invoices = Object.values(billingStoreFor(store).read().invoices) as Row[];
+  assert.deepEqual(invoices.filter((invoice) => invoice.status === 'issued').map((invoice) => invoice.invoiceId).sort(),
+    [cedarIssued.invoice.invoiceId, 'cedar-standalone'].sort(), 'only the unrelated job is invoiced');
+  assert.equal(invoices.some((invoice) => invoice.status === 'issued' && (invoice.draft?.jobId ?? invoice.jobId) === pineJobId), false);
+
+  // Existing record reads keep working on both jobs.
+  assert.equal(ok(pine.call('draws.get_book')).data.book.draws.length, 4);
+  assert.equal(ok(cedar.call('draws.get_book')).data.book.draws.filter((draw: Row) => draw.status === 'issued').length, 4);
+});
+
+test('the held draft shows profit Not calculated where carried gross hides unknown tax, and keeps every gross figure', (t) => {
+  const { pine } = setup(t);
+  ok(pine.importIt('pine-1', pineHeldHistory()));
+  const before = ok(pine.call('draws.get_draw', { drawId: 'pine-draw-4' })).data;
+  ok(pine.write('draws.set_manual_cost', { lineId: 'p8', manualCostCents: 60000 }));
+  ok(pine.write('draws.set_cost_override', { lineId: 'p8', overrideCostCents: 65000 }));
+  ok(pine.write('draws.set_manual_cost', { lineId: 'p3', manualCostCents: 50000 }));
+  const after = ok(pine.call('draws.get_draw', { drawId: 'pine-draw-4' })).data;
+  const row = (lineId: string) => (after.helperRows as Row[]).find((item) => item.lineId === lineId)!;
+
+  // p8 was billed 100000 gross on carried Draw 3, which states no split, rate or tax choice.
+  const p8 = row('p8');
+  assert.deepEqual([p8.priorBilledCents, p8.actualDrawCents, p8.toDateCents, p8.recordedCostCents, p8.overrideCostCents], [100000, 5000, 105000, 60000, 65000]);
+  assert.deepEqual([p8.profitToDateCents, p8.basisProfitToDateCents, p8.status], [null, null, { tone: 'gray', label: 'Not calculated' }]);
+  const p3 = row('p3');
+  assert.deepEqual([p3.priorBilledCents, p3.toDateCents, p3.profitToDateCents, p3.status.label], [115000, 115000, null, 'Not calculated']);
+
+  // Recording cost changes no gross, balance, total or gate, and the hold stays.
+  assert.deepEqual([after.totals, after.blockers, after.contingency, after.wholeJob], [before.totals, before.blockers, before.contingency, before.wholeJob]);
+  assert.deepEqual((after.helperRows as Row[]).map((item) => [item.lineId, item.priorBilledCents, item.toDateCents, item.ceilingCents]),
+    (before.helperRows as Row[]).map((item) => [item.lineId, item.priorBilledCents, item.toDateCents, item.ceilingCents]));
+  refused(pine.write('draws.issue_draw', { drawId: 'pine-draw-4', issueDate: today }), 'carried_billing_held');
+});
+
+test('a held job reads its archived figures as history, billed to date as submitted, and no contract total or balance', (t) => {
+  const { store, pine } = setup(t);
+  const cedar = prepare(store, cedarJobId, cedarEstimateImport(), Object.keys(files) as (keyof typeof files)[]);
+  const history = pineHeldHistory();
+  history.draws[1].entries.find((entry: Row) => entry.lineId === 'p6').currentCents = 60000; // closed p6 keeps 40000 unbilled
+  history.draws[1].customerChargeCents -= 40000;
+  const expected = ok(pine.check(history)).expected;
+  ok(pine.importIt('pine-1', history));
+  const ordinaryExpected = ok(cedar.check(cedarHistory())).expected;
+  ok(cedar.importIt('cedar-1', cedarHistory()));
+  const figures = history.archivedFigures as Row[];
+  const standing = (status: string) => figures.filter((figure) => figure.status === status);
+  const held = {
+    billingHold: { reason: 'contract_and_funding_basis_pending', at: now },
+    billedToDateCents: 799000,
+    archived: standing('recorded'), approved: standing('approved'), pending: standing('pending'),
+    closedLineIds: ['p1', 'p2', 'p4', 'p5', 'p6', 'p7'],
+    computedLimits: 'Line limits, left amounts and the Contingency balance on a held job are computed from the carried rows only to keep the saved draft within them. They are not a contract total, a balance or money available to bill.',
+  };
+  assert.deepEqual([held.archived.length, held.approved.map((figure) => figure.cents), held.pending.map((figure) => figure.cents)], [3, [-39000], [12000, -3000]],
+    'the approved deficit and the pending projections stay apart and are never summed');
+  assert.deepEqual(expected.heldHistory, held, 'the transfer summary reads the same');
+
+  const book = ok(pine.call('draws.get_book')).data;
+  assert.deepEqual(book.summary, { contractCents: null, billedCents: 799000, leftCents: null, billingHeld: true });
+  assert.deepEqual(book.heldHistory, held);
+  const draw = ok(pine.call('draws.get_draw', { drawId: 'pine-draw-4' })).data;
+  assert.deepEqual(draw.wholeJob, { approvedCents: null, finalCents: null, differenceCents: null, leftCents: null });
+  assert.deepEqual(draw.heldHistory, held);
+  // Gross and closed-line state stay exact underneath.
+  const p6 = (draw.helperRows as Row[]).find((row) => row.lineId === 'p6')!;
+  assert.deepEqual([p6.priorBilledCents, p6.actualDrawCents, p6.done, p6.unusedAllowanceCents], [60000, 3000, true, 37000]);
+
+  // The sheet's Left to bill leaves out a closed line of a held job; the Closed view still lists it.
+  // Derived Approved, Left, Final and Difference subtotals are suppressed on Lines total, Change orders total and Total,
+  // whole job (including this positive-Left variant where closed p6 keeps 37000 unbilled), while per-Draw billed and
+  // draft amounts stay exact.
+  const record = pine.record().book;
+  const rows = drawHelperRows(record, 'pine-draw-4');
+  const columns = drawColumnAmounts(record, sheetDraws(record));
+  const sheet = drawSheetRows(record, rows, sheetDraws(record), columns, true);
+  const totalRows = Object.fromEntries(sheet.filter((row) => row.kind === 'total').map((row) => [row.key, row.totals]));
+  for (const key of ['total', 'change-orders-total', 'whole-job'] as const) {
+    assert.deepEqual(
+      [totalRows[key]!.approvedCents, totalRows[key]!.leftCents, totalRows[key]!.finalCents, totalRows[key]!.differenceCents],
+      [null, null, null, null],
+      `${key} suppresses operative Approved/Left/Final/Difference subtotals on a held-by-basis sheet`,
+    );
+  }
+  assert.deepEqual(totalRows.total!.amounts, { 'pine-draw-1': 350000, 'pine-draw-2': 215000, 'pine-draw-3': 234000, 'pine-draw-4': 15000 });
+  assert.deepEqual(totalRows['change-orders-total']!.amounts, { 'pine-draw-1': 0, 'pine-draw-2': 0, 'pine-draw-3': 0, 'pine-draw-4': 0 });
+  assert.deepEqual(totalRows['whole-job']!.amounts, { 'pine-draw-1': 350000, 'pine-draw-2': 215000, 'pine-draw-3': 234000, 'pine-draw-4': 15000 });
+  const lines = (show: 'Left to bill' | 'Closed') => drawSheetView(sheet, record, 'pine-draw-4', columns, '', show).sheet
+    .filter((row) => row.kind === 'line').map((row) => row.key);
+  assert.deepEqual(lines('Left to bill'), []);
+  assert.ok(lines('Closed').includes('line:p6'));
+  const facts = jobMoney({ jobId: pineJobId } as never, { kind: 'accepted', state: { book: record } } as never, 'contract' as never);
+  assert.deepEqual(facts, { kind: 'contract', summary: { contractCents: null, billedCents: 799000, leftCents: null, billingHeld: true } });
+
+  // An ordinary job reads exactly as before: no held figures, a contract total and a balance, and numeric sheet subtotals.
+  const ordinaryBook = cedar.record().book;
+  const ordinaryColumns = drawColumnAmounts(ordinaryBook, sheetDraws(ordinaryBook));
+  const ordinarySheet = drawSheetRows(ordinaryBook, drawHelperRows(ordinaryBook, 'draw-4'), sheetDraws(ordinaryBook), ordinaryColumns, true);
+  const ordinaryTotals = Object.fromEntries(ordinarySheet.filter((row) => row.kind === 'total').map((row) => [row.key, row.totals]));
+  for (const key of ['total', 'change-orders-total', 'whole-job'] as const) {
+    assert.equal(typeof ordinaryTotals[key]!.approvedCents, 'number', `${key} keeps numeric Approved on an ordinary job`);
+    assert.equal(typeof ordinaryTotals[key]!.leftCents, 'number', `${key} keeps numeric Left on an ordinary job`);
+    assert.equal(typeof ordinaryTotals[key]!.finalCents, 'number', `${key} keeps numeric Final on an ordinary job`);
+    assert.equal(typeof ordinaryTotals[key]!.differenceCents, 'number', `${key} keeps numeric Difference on an ordinary job`);
+  }
+  const ordinary = ok(cedar.call('draws.get_book')).data;
+  assert.equal('heldHistory' in ordinary, false);
+  assert.equal('billingHeld' in ordinary.summary, false);
+  assert.equal(typeof ordinary.summary.contractCents, 'number');
+  assert.equal(typeof ordinary.summary.leftCents, 'number');
+  const ordinaryDraw = ok(cedar.call('draws.get_draw', { drawId: 'draw-4' })).data;
+  assert.equal('heldHistory' in ordinaryDraw, false);
+  assert.equal(typeof ordinaryDraw.wholeJob.leftCents, 'number');
+  assert.equal('heldHistory' in ordinaryExpected, false);
+});

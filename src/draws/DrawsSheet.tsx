@@ -7,7 +7,7 @@ import { CellInput, CellMessage } from '../grid/cells.tsx';
 import type { SheetRow } from '../grid/SheetGrid.tsx';
 import { Icon } from '../shell/icons.tsx';
 import type { DrawHelperRow } from './engine.ts';
-import { formatMoney, formatRate, maxLineNoteLength, parseDrawAmount, parsePercent, type Draw, type DrawAmountInput, type DrawBook } from './model.ts';
+import { formatMoney, formatRate, isBillingHeld, maxLineNoteLength, parseDrawAmount, parsePercent, type Draw, type DrawAmountInput, type DrawBook } from './model.ts';
 import { type Apply, pctText, type PaneKey, useDraftField } from './draws-screen-shared.ts';
 import { useDrawsDeviceChoice } from './useDraft.ts';
 
@@ -105,7 +105,7 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
           <div className={`cell cell-main${hasDetail ? ' draw-order-total' : ''}`} data-lines-total={row.key === 'total' ? selectedAmount : undefined}>
             <span className={hasDetail ? 'draw-order-total-title' : 'row-title'}>{hasDetail ? row.label.slice(0, detailAt) : row.label}</span>
             {hasDetail ? <span className="draw-order-total-detail">{row.label.slice(detailAt + 1)}</span> : null}
-            <span className="row-narrow">{costPlusJob ? 'Billable' : 'Left'} <Money cents={limit} /></span>
+            {isBillingHeld(context.book) ? null : <span className="row-narrow">{costPlusJob ? 'Billable' : 'Left'} <Money cents={limit} /></span>}
           </div>
         ),
         approved: <div className="cell cell-money"><Money cents={totals.approvedCents} /></div>,

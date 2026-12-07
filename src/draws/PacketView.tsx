@@ -213,7 +213,7 @@ export function PacketView({ book, draw, invoiceStatus }: { book: DrawBook; draw
     }
     return <DraftPaperView book={book} draw={draw} />;
   }
-  if (draw.issue?.original) return <CarriedOriginalView key={draw.issue.original.sha256} jobId={book.jobId} draw={draw} />;
+  if (draw.issue?.original) return <CarriedOriginalView key={draw.drawId} jobId={book.jobId} draw={draw} />;
   if (draw.issue?.paper) return <KeptPaperView key={`${draw.issue.paper.sha256}:${invoiceStatus}`} jobId={book.jobId} drawId={draw.drawId} invoiceId={draw.issue.invoiceId} />;
   try {
     return <DrawPacket packet={reprintPacket(book, draw.drawId)} />;

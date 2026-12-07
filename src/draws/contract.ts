@@ -1,5 +1,5 @@
 import type { KeptDrawPaper } from '../documents/paper.ts';
-import { DrawsError, isWholeCents, maxBillDocumentBytes, type Actor, type BillDocument, type ContractSigning, type DrawBook } from './model.ts';
+import { DrawsError, isBillingHeld, isWholeCents, maxBillDocumentBytes, type Actor, type BillDocument, type ContractSigning, type DrawBook } from './model.ts';
 
 export type ContractStatus = 'not_accepted' | 'not_signed' | 'needs_signature' | 'signed_copy_pending' | 'signed_copy_attached';
 
@@ -35,7 +35,11 @@ export function readContract(book: DrawBook | null, acceptance: ContractAcceptan
   if (acceptedRevision === null) status = 'not_accepted';
   else if (signing) status = signing.document ? 'signed_copy_attached' : 'signed_copy_pending';
   else status = signings.some((item) => !item.void) ? 'needs_signature' : 'not_signed';
-  return { status, acceptedRevision, packetDigest, signings };
+  const billingHold = book && isBillingHeld(book) ? book.transfer!.billingHold! : undefined;
+  return {
+    status, acceptedRevision, packetDigest, signings,
+    ...(billingHold ? { billingHeld: true as const, billingHold } : {}),
+  };
 }
 
 /** Ready for use when issuing is gated. Old books without an accepted revision can still issue. */
@@ -44,6 +48,7 @@ export function contractOpensBilling(book: DrawBook, acceptance: ContractAccepta
 }
 
 export function recordContractSigning(book: DrawBook, acceptance: ContractAcceptance, input: SigningInput, today: string, context: SigningContext) {
+  if (isBillingHeld(book)) throw new DrawsError('carried_billing_held');
   const { acceptedRevision, packetDigest, locked, contractPaper } = acceptance;
   if (acceptedRevision === null) throw new DrawsError('estimate_not_accepted');
   if (!locked) throw new DrawsError('estimate_unlocked');
@@ -82,6 +87,7 @@ function replaceSigning(book: DrawBook, signing: ContractSigning) {
 }
 
 export function attachContractCopy(book: DrawBook, acceptance: ContractAcceptance, document: BillDocument) {
+  if (isBillingHeld(book)) throw new DrawsError('carried_billing_held');
   const signing = liveContractSigning(book, acceptance);
   if (!signing) throw new DrawsError('contract_not_signed');
   if (signing.document) throw new DrawsError('contract_document_exists', { signingId: signing.signingId });

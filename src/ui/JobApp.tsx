@@ -840,9 +840,11 @@ function JobWorkspace({ jobId, route, jobCount, jobStage, jobContractStage, init
           groupedItems={workingNames?.items.filter((item) => item.grouped)}
           hasOwnerItems={workingDraft?.lines.some((line) => line.ownerSupplied)}
           existingBook={drawsStanding?.kind === 'accepted' ? drawsStanding.state.book : undefined}
-          blocked={estimateLock.drawRevision !== null && drawsStanding?.kind !== 'accepted'
-            ? 'The saved Draw book is unavailable.'
-            : canPinPreview(record, unsavedEdit) ? null : 'Accept uses the estimate saved on the local API. Finish your edits and let it save first.'}
+          blocked={estimateLock.billingHeld
+            ? 'Billing on this job is held until a contract and funding basis is approved.'
+            : estimateLock.drawRevision !== null && drawsStanding?.kind !== 'accepted'
+              ? 'The saved Draw book is unavailable.'
+              : canPinPreview(record, unsavedEdit) ? null : 'Accept uses the estimate saved on the local API. Finish your edits and let it save first.'}
           onAccepted={() => {
             reloadDraws();
             const current = routeFromHash(window.location.hash);
@@ -898,7 +900,7 @@ function JobWorkspace({ jobId, route, jobCount, jobStage, jobContractStage, init
     </>,
     onEstimate ? estimateActions : jobActions,
     onPreview ? null : onEstimate ? 'Estimate' : 'Job',
-    onEstimate && screenDraft ? <EstimateHeaderFacts draft={screenDraft} locked={amountLocked} previouslyAccepted={Boolean(estimateLock?.history.length)} onChange={updateDraft} />
+    onEstimate && screenDraft ? <EstimateHeaderFacts draft={screenDraft} locked={amountLocked} billingHeld={Boolean(estimateLock?.billingHeld)} previouslyAccepted={Boolean(estimateLock?.history.length)} onChange={updateDraft} />
       : undefined,
   );
 }

@@ -12,8 +12,8 @@ import { createHash } from 'node:crypto';
 import { buildDrawFace, drawInvoiceLines, faceDigest } from '../src/billing/engine.ts';
 import { buildDrawWaiver, type WaiverSettings } from '../src/billing/waiver.ts';
 import { BillingError, billingMessage, type Invoice, type InvoiceLine, type InvoiceStatus, type PreparedDrawInvoice } from '../src/billing/model.ts';
-import { findDraw, latestIssuedDraw } from '../src/draws/engine.ts';
-import type { Draw, DrawBook } from '../src/draws/model.ts';
+import { findDraw, issueBlockers, latestIssuedDraw } from '../src/draws/engine.ts';
+import { isBillingHeld, messageForCode, type Draw, type DrawBook } from '../src/draws/model.ts';
 import { OperationFailure } from './catalog.ts';
 import { allocateInvoiceNumber, nextNumberHolder, settingsWithWording, type BillingDatabase, type BillingStore } from './billing-store.ts';
 import type { WordingStore } from './documents-store.ts';
@@ -66,6 +66,11 @@ export function checkDrawIssue(billing: BillingStore, draws: DrawsStore, input: 
   if (!record || ownValue(record.journal, input.requestId)) return;
   const draw = record.book.draws.find((item) => item.drawId === input.drawId);
   if (!draw || draw.status !== 'draft') return;
+  if (isBillingHeld(record.book)) {
+    throw new OperationFailure('carried_billing_held', messageForCode('carried_billing_held'), {
+      jobId: input.jobId, drawId: input.drawId, blockers: issueBlockers(record.book, input.drawId),
+    });
+  }
   const database = billing.read();
   requireWaiver(database.settings.waivers, draw.final);
   if (input.billToCustomerId !== undefined && !ownValue(database.customers, input.billToCustomerId)) {
@@ -97,6 +102,9 @@ export function finishPendingDrawInvoices(billing: BillingStore, draws: DrawsSto
  * already exists it is returned unchanged. A Draw issued before Draw invoices (no invoice ID) gets none: null.
  */
 export function issueDrawInvoice(billing: BillingStore, book: DrawBook, drawId: string, at: string): DrawInvoiceFact | null {
+  if (isBillingHeld(book)) {
+    throw new OperationFailure('carried_billing_held', messageForCode('carried_billing_held'), { jobId: book.jobId, drawId });
+  }
   const draw = findDraw(book, drawId);
   const issue = draw.issue;
   if (draw.status !== 'issued' || !issue?.invoiceId) return null;

@@ -5,7 +5,7 @@ import { maxCostCodeLength, taxChoiceText, type ContingencyRow, type DrawBook } 
 import type { Apply } from './draws-screen-shared.ts';
 
 /** The Contingency pool: what is funded, issued, held by drafts and left, and the approved amount. */
-export function PoolPane({ ledger, apply }: { ledger: ReturnType<typeof contingencyLedger>; apply: Apply }) {
+export function PoolPane({ ledger, held = false, apply }: { ledger: ReturnType<typeof contingencyLedger>; held?: boolean; apply: Apply }) {
   return (
     <div className="draws-pool-detail" data-remaining-cents={ledger.remainingCents ?? 'unfunded'}>
       <dl className="helper-rows">
@@ -28,10 +28,14 @@ export function PoolPane({ ledger, apply }: { ledger: ReturnType<typeof continge
           <dd><Money cents={ledger.remainingCents} missing="Not funded" /></dd>
         </div>
       </dl>
-      {/* Scope `*`: the pool is on every Draw's packet, so an unapplied or refused amount blocks every issue. */}
-      <div className="helper-fields">
-        <MoneyField draftKey={draftKey('fund', '*')} label={`Approved ${ledger.label}`} value={ledger.fundedCents} onCommit={(cents) => apply({ type: 'fund_contingency', fundedCents: cents })} />
-      </div>
+      {held ? (
+        <p className="draws-meta" role="note">Billing on this job is held until a contract and funding basis is approved, so Contingency funding cannot be set.</p>
+      ) : (
+        /* Scope `*`: the pool is on every Draw's packet, so an unapplied or refused amount blocks every issue. */
+        <div className="helper-fields">
+          <MoneyField draftKey={draftKey('fund', '*')} label={`Approved ${ledger.label}`} value={ledger.fundedCents} onCommit={(cents) => apply({ type: 'fund_contingency', fundedCents: cents })} />
+        </div>
+      )}
     </div>
   );
 }

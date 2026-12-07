@@ -5,7 +5,7 @@
 import type { SheetColumn } from '../grid/layout.ts';
 import { attributedDrawLabel, attributedDrawLine, type DrawHelperRow, type ProfitStatus } from './engine.ts';
 import { ownValue, type DrawInvoiceFact } from './client.ts';
-import { checkedSum, type ChangeOrder, type ContingencyRow, type Draw, type DrawBook } from './model.ts';
+import { checkedSum, isBillingHeld, type ChangeOrder, type ContingencyRow, type Draw, type DrawBook } from './model.ts';
 import { groupLinesForPacket } from './packet.ts';
 import { lineFinish, lineLimitCell, sheetContingencyCharges, sheetDrawNumber, sumKnown, wholeJobFigures, type DrawColumnAmounts, type WholeJobFigures } from './sheet-figures.ts';
 
@@ -121,16 +121,25 @@ export function lineIdOfKey(key: string): string | null {
   return key.startsWith('line:') ? key.slice('line:'.length) : null;
 }
 
-/** A subtotal keeps its existing line membership across all Draw columns. */
-export function drawLineTotals(lines: readonly DrawHelperRow[], columns: DrawColumnAmounts): DrawTotalsRow {
+/**
+ * A subtotal keeps its existing line membership across all Draw columns. On a held-by-basis sheet, derived Approved,
+ * Left, Final and Difference subtotals are suppressed so they do not read as operative contract or balance figures,
+ * while exact per-Draw billed and draft amounts stay intact.
+ */
+export function drawLineTotals(lines: readonly DrawHelperRow[], columns: DrawColumnAmounts, billingHeld = false): DrawTotalsRow {
+  const priorCents = checkedSum(lines.map((line) => line.priorBilledCents));
+  const amounts = Object.fromEntries([...columns].map(([drawId, { lines: entries }]) =>
+    [drawId, checkedSum(lines.map((line) => entries.get(line.lineId) ?? 0))]));
+  if (billingHeld) {
+    return { approvedCents: null, priorCents, leftCents: null, finalCents: null, differenceCents: null, amounts };
+  }
   return {
     approvedCents: sumKnown(lines.map((line) => line.approvedCents)),
-    priorCents: checkedSum(lines.map((line) => line.priorBilledCents)),
+    priorCents,
     leftCents: sumKnown(lines.map((line) => lineLimitCell(line, false))),
     finalCents: sumKnown(lines.map((line) => lineFinish(line).finalCents)),
     differenceCents: sumKnown(lines.map((line) => lineFinish(line).differenceCents)),
-    amounts: Object.fromEntries([...columns].map(([drawId, { lines: entries }]) =>
-      [drawId, checkedSum(lines.map((line) => entries.get(line.lineId) ?? 0))])),
+    amounts,
   };
 }
 
@@ -214,11 +223,12 @@ export function drawSheetRows(book: DrawBook, lines: readonly DrawHelperRow[], d
       for (const sibling of siblings) append(lineRow(sibling));
     }
   }
+  const held = isBillingHeld(book);
   const costPlusJob = book.pricing === 'cost_plus';
   const totaledLines = bidLines.filter((line) => (line.pricing === 'cost_plus') === costPlusJob);
-  const totals = drawLineTotals(totaledLines, columns);
+  const totals = drawLineTotals(totaledLines, columns, held);
   if (costPlusJob) {
-    totals.billableCents = totals.leftCents;
+    totals.billableCents = held ? null : totals.leftCents;
   }
   // Cost-Plus lines stay in the bands above this row and are not in its sum. Name it as the packet does.
   // A Fixed-Price-only job, and a job whose every line is Cost-Plus, keeps "Lines total".
@@ -234,8 +244,8 @@ export function drawSheetRows(book: DrawBook, lines: readonly DrawHelperRow[], d
     // Still show every row if older saved links do not lead back to a visible root.
     for (const { row } of orderRows) append(row);
     if (editable) sheet.push({ kind: 'change-order-add', key: 'change-orders-add', className: 'draws-contingency-add' });
-    const orderTotals = drawLineTotals(approved.map(({ line }) => line), columns);
-    if (costPlusJob) orderTotals.billableCents = orderTotals.approvedCents;
+    const orderTotals = drawLineTotals(approved.map(({ line }) => line), columns, held);
+    if (costPlusJob) orderTotals.billableCents = held ? null : orderTotals.approvedCents;
     sheet.push({ kind: 'total', key: 'change-orders-total', className: 'row-total', label: orderLabel, totals: orderTotals });
   }
   sheet.push({ kind: 'band', key: 'band:contingency', className: 'row-band-category', name: book.contingency.label });
@@ -286,7 +296,7 @@ export function drawSheetView(sheet: readonly DrawSheetRow[], book: DrawBook, dr
       matching.add(row.key);
       const billed = line ? column?.get(line.lineId) : row.kind === 'contingency' && row.drawId === drawId ? row.row.amountCents : undefined;
       if (show === 'All' || (show === 'Billed on this Draw' && billed !== undefined && billed !== 0)
-        || (show === 'Left to bill' && line && line.unusedAllowanceCents > 0) || (show === 'Closed' && line?.done)) visible.add(row.key);
+        || (show === 'Left to bill' && line && line.unusedAllowanceCents > 0 && !(line.done && isBillingHeld(book))) || (show === 'Closed' && line?.done)) visible.add(row.key);
     }
   }
   // A displayed child follows its parent, so this also retains ancestors of nested changes, without changing their order.

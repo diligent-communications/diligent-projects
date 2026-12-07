@@ -44,7 +44,7 @@ export type RecordSignedEvent =
 
 const stopCodes = new Set([
   'stale_base_revision', 'estimate_revision_changed', 'estimate_not_accepted', 'estimate_unlocked',
-  'contract_already_signed', 'request_id_reused', 'paper_file_damaged',
+  'contract_already_signed', 'carried_billing_held', 'request_id_reused', 'paper_file_damaged',
 ]);
 
 export function recordSignedAnswer(result: { ok: true } | { ok: false; code: string; message: string }): WriteAnswer {
