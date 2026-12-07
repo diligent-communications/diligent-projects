@@ -31,7 +31,7 @@ import {
 } from '../src/documents/proposal-paper.ts';
 import type { DrawPaperFile, KeptDrawPaper, PaperDescription, PaperFile, PaperIdentity } from '../src/documents/paper.ts';
 import { paperFallbackFonts, UnsupportedPaperText, type PaperFallbackFont, type PaperTextMode } from '../src/documents/paper-text.ts';
-import { messageForCode, type AcceptedEstimatePacket } from '../src/draws/model.ts';
+import { isBillingHeld, messageForCode, type AcceptedEstimatePacket } from '../src/draws/model.ts';
 import { buildDraftPacketPreview } from '../src/draws/packet.ts';
 import { estimatePacketDigest } from '../src/jobs/packet.ts';
 import { readBusinessLogo } from './billing-logo.ts';
@@ -814,7 +814,7 @@ export const paperWorkflow: Workflow = {
   refusals: {
     paper_file_damaged: 500, logo_digest_mismatch: 500, paper_render_failed: 500, paper_not_saved: 503, invoice_face_mismatch: 503,
     paper_not_kept: 404, unknown_draw: 404, unknown_invoice: 404, estimate_not_accepted: 409, estimate_unlocked: 409,
-    estimate_tax_inclusive_required: 422, invoice_text_unsupported: 422, proposal_text_unsupported: 422, contract_text_unsupported: 422,
+    estimate_tax_inclusive_required: 422, carried_billing_held: 422, invoice_text_unsupported: 422, proposal_text_unsupported: 422, contract_text_unsupported: 422,
     packet_digest_mismatch: 422, legacy_packet_unsupported: 422, mixed_pricing_unsupported: 422, cost_plus_allowances_unsupported: 422,
     cost_plus_fee_missing: 422, cost_plus_fee_ambiguous: 422, cost_plus_lines_mismatch: 422, allowance_mismatch: 422,
     proposal_damaged: 422, proposal_mismatch: 422, logo_conflict: 422, wording_invalid: 422, acceptance_invalid: 422,
@@ -1168,7 +1168,7 @@ export const paperWorkflow: Workflow = {
     },
   }, {
     name: 'paper.draw', tool: 'paper_draw', title: 'Read a Draw packet PDF',
-    description: 'Render a draft or return the kept PDF of an issued Draw. Supply invoiceId for a particular issue, including a void. Old issues return paper_not_kept.',
+    description: 'Render a draft or return the kept PDF of an issued Draw. Supply invoiceId for a particular issue, including a void. Old issues return paper_not_kept; drafts on a book with billing held return carried_billing_held.',
     access: 'read', revisioned: false, idempotent: true, destructive: false,
     subject: 'Draw packet', app: 'Draws → Packet → Download PDF', appRoutes: [],
     input: {
@@ -1209,6 +1209,10 @@ export const paperWorkflow: Workflow = {
           ...(digest ? { digest } : {}),
         });
         return preview ? { ...file, preview: files.readPreview(reference) } : file;
+      }
+      if (isBillingHeld(record.book)) {
+        const code = 'carried_billing_held';
+        throw new OperationFailure(code, messageForCode(code), { jobId, drawId });
       }
       if (!record.book.amountsIncludeTax) {
         const code = 'estimate_tax_inclusive_required';
