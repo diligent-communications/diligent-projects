@@ -7,6 +7,7 @@ import {
   checkedSum,
   DrawsError,
   exactLineMarkup,
+  isBillingHeld,
   isBps,
   isDrawsId,
   isWholeCents,
@@ -767,9 +768,50 @@ function assertLineOpenFor(book: DrawBook, draw: Draw, lineId: string, currentCe
   if (currentCents > standing) throw new DrawsError('line_finished', { lineId, standingCents: standing, attemptedCents: currentCents });
 }
 
+/**
+ * True when `drawId` is the exact carried working draft named on a held Draw book.
+ * Missing, null, or blank `carriedDraftId` means no draft is named as carried.
+ */
+export function isHeldCarriedDraft(book: DrawBook, drawId: string): boolean {
+  if (!isBillingHeld(book)) return false;
+  const carriedDraftId = book.transfer?.carriedDraftId;
+  if (typeof carriedDraftId !== 'string' || carriedDraftId.trim() === '' || carriedDraftId !== drawId) return false;
+  const draw = book.draws.find((item) => item.drawId === drawId);
+  return draw?.status === 'draft';
+}
+
+/**
+ * True when a line's saved amount on a held carried draft cannot be restored by ordinary editing:
+ * the line has a positive saved amount and either is closed or exceeds its current billing limit.
+ */
+export function isHeldCarriedLineAmountLocked(book: DrawBook, drawId: string, lineId: string): boolean {
+  if (!isHeldCarriedDraft(book, drawId)) return false;
+  const draw = book.draws.find((item) => item.drawId === drawId);
+  const line = book.lines.find((item) => item.lineId === lineId);
+  if (!draw || !line) return false;
+  const standing = entryCents(draw, lineId);
+  if (standing <= 0) return false;
+  return line.done || lineAmountRefusal(book, draw, lineId, standing) !== null;
+}
+
+/**
+ * True when a Contingency row on a held carried draft cannot be restored by ordinary editing:
+ * Contingency is unfunded or overdrawn, or the row's tax choice is unstated.
+ */
+export function isHeldCarriedContingencyRowLocked(book: DrawBook, drawId: string, rowId: string): boolean {
+  if (!isHeldCarriedDraft(book, drawId)) return false;
+  const draw = book.draws.find((item) => item.drawId === drawId);
+  const row = draw?.contingencyRows.find((item) => item.rowId === rowId);
+  if (!row) return false;
+  if (row.taxable === undefined) return true;
+  const ledger = contingencyLedger(book);
+  return ledger.allocatedCents == null || ledger.remainingCents == null || ledger.remainingCents < 0;
+}
+
 function putEntry(book: DrawBook, drawId: string, lineId: string, currentCents: number, percentCompleteBps: number | null): DrawBook {
   const draft = findDraft(book, drawId);
   findLine(book, lineId);
+  if (isHeldCarriedLineAmountLocked(book, drawId, lineId)) throw new DrawsError('carried_billing_held', { drawId, lineId });
   assertLineOpenFor(book, draft, lineId, currentCents);
   if (activeLineRelease(book, lineId)) return cloneBook(book);
   const refusal = lineAmountRefusal(book, draft, lineId, currentCents);
@@ -794,6 +836,8 @@ export function setLineAmount(book: DrawBook, drawId: string, lineId: string, cu
 /** Apply what the helper suggests on this draft, using the book being saved. */
 export function applySuggestion(book: DrawBook, drawId: string, lineId: string): DrawBook {
   findDraft(book, drawId);
+  findLine(book, lineId);
+  if (isHeldCarriedLineAmountLocked(book, drawId, lineId)) throw new DrawsError('carried_billing_held', { drawId, lineId });
   const row = drawHelperRow(book, drawId, lineId);
   if (row.done) throw new DrawsError('line_finished', { lineId });
   if (row.suggestedBillCents === null) throw new DrawsError('suggestion_missing', { lineId });
@@ -812,6 +856,7 @@ export function applyPercentComplete(book: DrawBook, drawId: string, lineId: str
 export function billRemainder(book: DrawBook, drawId: string, lineId: string): DrawBook {
   const draft = findDraft(book, drawId);
   const line = findLine(book, lineId);
+  if (isHeldCarriedLineAmountLocked(book, drawId, lineId)) throw new DrawsError('carried_billing_held', { drawId, lineId });
   if (line.done) throw new DrawsError('line_finished', { lineId });
   const availability = lineAvailability(book, line, drawId);
   if (availability.customerUsedCents > 0) return setLineAmount(book, drawId, lineId, Math.max(0, availability.remainingCents ?? 0));
@@ -1055,6 +1100,7 @@ export function chooseContingencyTax(book: DrawBook, drawId: string, rowId: stri
 export function removeContingencyRow(book: DrawBook, drawId: string, rowId: string): DrawBook {
   const draw = findDraft(book, drawId);
   if (!draw.contingencyRows.some((row) => row.rowId === rowId)) throw new DrawsError('unknown_contingency_row', { rowId });
+  if (isHeldCarriedContingencyRowLocked(book, drawId, rowId)) throw new DrawsError('carried_billing_held', { drawId, rowId });
   const next = cloneBook(book);
   const target = findDraw(next, drawId);
   target.contingencyRows = target.contingencyRows.filter((row) => row.rowId !== rowId);
@@ -1063,6 +1109,7 @@ export function removeContingencyRow(book: DrawBook, drawId: string, rowId: stri
 
 export function removeDraft(book: DrawBook, drawId: string): DrawBook {
   const draft = findDraft(book, drawId);
+  if (isHeldCarriedDraft(book, drawId)) throw new DrawsError('carried_billing_held', { drawId });
   const locked = draft.entries.find(({ lineId, currentCents }) => currentCents > 0 && activeLineRelease(book, lineId));
   if (locked) throw new DrawsError('line_finish_draft_in_use', { drawId, lineId: locked.lineId });
   // A reopened Draw keeps its number only while every lower-numbered Draw stays counted. Deleting a reopened draft

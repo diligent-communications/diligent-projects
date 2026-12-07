@@ -372,6 +372,12 @@ export type HistoryTransfer = {
    * packet PDF is prepared or exported for the job.
    */
   billingHold?: { reason: 'contract_and_funding_basis_pending'; at: string };
+  /**
+   * Working draft ID carried in with a held transfer, or `null` when no working draft was carried.
+   * Both `null` and omission mean no draft is named as carried; only an exact nonempty ID matching a working draft
+   * qualifies for carried-draft preservation while billing is held.
+   */
+  carriedDraftId?: string | null;
 };
 
 /** True when the book's carried history holds billing while its contract and funding basis remain pending. */
