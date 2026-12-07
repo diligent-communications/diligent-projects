@@ -1034,6 +1034,11 @@ function mergeAcceptedBook(
     if (billed.has(line.lineId) && next?.approvedCents !== line.approvedCents && !samePrice) {
       throw new DrawsRefusal('estimate_line_billed', `${line.label} already has billing. Keep its approved amount at ${formatMoney(line.approvedCents)} before accepting again.`, { lineId: line.lineId, approvedCents: line.approvedCents });
     }
+    // A carried billed line keeps its carried approved cents. Changing its tax choice or the rate would recalculate them,
+    // possibly below what was already billed, so it is refused like a changed price.
+    if (current.transfer && billed.has(line.lineId) && next && !keepCarried && next.approvedCents !== line.approvedCents) {
+      throw new DrawsRefusal('estimate_line_billed', `${line.label} was carried from earlier records with billing. Keep its price, tax choice and the tax rate, so its approved amount stays at ${formatMoney(line.approvedCents)}, before accepting again.`, { lineId: line.lineId, approvedCents: line.approvedCents });
+    }
     if (!next && (
       current.bills.some((bill) => bill.attachedLineId === line.lineId) ||
       current.draws.some((draw) => draw.entries.some((entry) => entry.lineId === line.lineId) ||

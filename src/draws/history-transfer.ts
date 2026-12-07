@@ -403,6 +403,10 @@ export function buildHistoryBook(history: unknown, context: HistoryContext) {
     for (const [lineId] of source.approvedThen ?? []) {
       if (!estimateCents.has(lineId)) throw new DrawsError('history_lines', { ...where, lineId, reason: 'approved_then_not_a_line' });
     }
+    // Approvals as of a Draw are stated for every line or for none: a partial list would mix that date's basis with today's.
+    for (const lineId of source.approvedThen ? estimateCents.keys() : []) {
+      if (!source.approvedThen!.has(lineId)) throw new DrawsError('history_lines', { ...where, lineId, reason: 'approved_then_incomplete' });
+    }
     for (const changeOrderId of source.changeOrderIdsThen) {
       const order = orderById.get(changeOrderId);
       if (!order) throw new DrawsError('history_change_order', { ...where, changeOrderId, reason: 'unknown' });
@@ -432,12 +436,14 @@ export function buildHistoryBook(history: unknown, context: HistoryContext) {
     }
     const issuedAt = source.submittedAt ?? source.submittedOn;
     const chargeId = context.chargeIdFor(source.drawId);
-    const { snapshot, rebuildTaxCents } = submittedSnapshot(asOfBook(book, source, issued), source, issuedAt, chargeId);
+    const asOf = asOfBook(book, source, issued);
+    checkWithinApprovedThen(asOf, issued, source, where);
+    const { snapshot, rebuildTaxCents } = submittedSnapshot(asOf, source, issuedAt, chargeId);
     const priorIssues: PriorIssue[] = source.earlierVersions.map((version) => ({
       invoiceId: null, drawNumber: source.drawNumber, issueDate: version.submittedOn, requestId: context.requestId,
       original: version.original, customerChargeCents: version.customerChargeCents,
     }));
-    const asOfLines = asOfBook(book, source, issued).lines;
+    const asOfLines = asOf.lines;
     issued.push({
       drawId: source.drawId, status: 'issued',
       entries: asOfLines.map((line) => {
@@ -486,6 +492,26 @@ export function buildHistoryBook(history: unknown, context: HistoryContext) {
   };
   assertBookComputable(book);
   return { book, summary: summarize(book, estimateCents, reports, draftId) };
+}
+
+/**
+ * Billing through one Draw within the approvals in force when it was submitted: each line, each change order approved by
+ * then, and the pool funded then. A Draw that billed past them cannot be carried as submitted, so it is refused by name.
+ */
+function checkWithinApprovedThen(asOf: DrawBook, issued: Draw[], source: HistoryDraw, where: Record<string, unknown>) {
+  const before = { ...asOf, draws: issued };
+  for (const line of asOf.lines) {
+    const currentCents = source.entries.find((entry) => entry.lineId === line.lineId)?.currentCents ?? 0;
+    const billedCents = checkedAdd(priorBilledCents(before, line.lineId), currentCents);
+    if (billedCents > line.approvedCents) {
+      throw new DrawsError('history_over_approved', { ...where, lineId: line.lineId, approvedCents: line.approvedCents, billedCents, reason: 'over_approved_then' });
+    }
+  }
+  const poolCents = checkedAdd(contingencyLedger(before).issuedCents, checkedSum(source.contingencyRows.map((row) => row.amountCents)));
+  const funded = source.contingencyFundedThen;
+  if (poolCents > 0 && (funded === null || poolCents > funded)) {
+    throw new DrawsError('history_over_approved', { ...where, lineId: null, fundedCents: funded, billedCents: poolCents, reason: 'over_funded_then' });
+  }
 }
 
 /** Cumulative billing, with the draft, within today's approved amount on every line and within the funded pool. */

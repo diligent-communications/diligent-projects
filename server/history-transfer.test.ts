@@ -365,3 +365,69 @@ test('the listener catch-up issues no invoice for a carried Draw', (t) => {
   assert.deepEqual([caughtUp.issued, caughtUp.failed], [[], []]);
   assert.equal(existsSync(join(s.directory, 'billing.json')), false, 'no invoice record is written');
 });
+
+test('approvals as of a Draw are stated for every line, and its billing stays within them, or the history is refused', (t) => {
+  const s = setup(t);
+  keepAll(s);
+  const approvedThen = (frame: number) => [{ lineId: 'demo', approvedCents: 129900 }, { lineId: 'frame', approvedCents: frame }, { lineId: 'roof', approvedCents: 649499 }, { lineId: 'permit', approvedCents: 50000 }];
+  const withDraw = (index: number, change: Row) => { const history = cedarHistory(); Object.assign(history.draws[index], change); return history; };
+  const cases: [string, Row, string, Row][] = [
+    ['a partial list mixes that date with today', withDraw(0, { approvedThen: [{ lineId: 'frame', approvedCents: 1299000 }] }), 'history_lines', { lineId: 'demo', reason: 'approved_then_incomplete' }],
+    ['Draw 1 billed past the frame approved then', withDraw(0, { approvedThen: approvedThen(399999) }), 'history_over_approved', { lineId: 'frame', approvedCents: 399999, billedCents: 400000, reason: 'over_approved_then' }],
+    ['Draw 2 billed frame past it by its date', withDraw(1, { approvedThen: approvedThen(899999) }), 'history_over_approved', { lineId: 'frame', approvedCents: 899999, billedCents: 900000, reason: 'over_approved_then' }],
+    ['Draw 2 drew past the pool funded then', withDraw(1, { contingencyFundedThen: 39999 }), 'history_over_approved', { fundedCents: 39999, billedCents: 40000, reason: 'over_funded_then' }],
+  ];
+  for (const [label, history, code, details] of cases) {
+    const before = storeBytes(s.store);
+    for (const answer of [s.check(history), s.call('draws.import_history', { requestId: `r-${cases.findIndex((item) => item[0] === label)}`, expectedEstimateRevision: s.revision, reviewedDigest: '0'.repeat(64), history })]) {
+      if (answer.operation === 'draws.import_history') { refused(answer, 'history_review_changed'); continue; }
+      const error = refused(answer, code)!;
+      for (const [key, value] of Object.entries(details)) assert.deepEqual(error.details![key], value, `${label}: ${key}`);
+    }
+    assert.deepEqual(storeBytes(s.store), before, `${label}: nothing written`);
+  }
+
+  // Exactly at the approval in force: carried, with that Draw's snapshot on that date's basis and today's approvals on the book.
+  const history = withDraw(1, { approvedThen: approvedThen(900000), contingencyFundedThen: 40000 });
+  ok(s.importIt('import-then', history));
+  const book = s.record().book;
+  assert.equal(book.lines.find((line) => line.lineId === 'frame')!.approvedCents, 1299000);
+  assert.equal(book.draws.find((draw) => draw.drawId === 'draw-2')!.issue!.snapshot.totals.customerChargeCents, 794125);
+});
+
+test('re-acceptance that would recalculate a billed carried line through its tax choice or the rate is refused, and nothing changes', (t) => {
+  const s = setup(t);
+  keepAll(s);
+  ok(s.importIt('import-1'));
+  const before = JSON.stringify(s.record().book);
+  const revision = () => s.store.readJob(jobId)!.revision;
+  ok(s.write('estimate.unlock', { reason: 'Synthetic tax choice change' }));
+  const unlocked = JSON.stringify({ ...s.record().book, estimateHistory: undefined, revision: undefined });
+
+  ok(s.call('estimate.set_taxable', { baseRevision: revision(), requestId: 'roof-untaxed', lineIds: ['roof'], taxable: false }));
+  const flag = refused(s.call('estimate.accept', { requestId: 'reaccept-flag', contingencyCents: 200000 }), 'estimate_line_billed')!;
+  assert.deepEqual(flag.details, { lineId: 'roof', approvedCents: 649499 });
+  assert.match(flag.message, /carried from earlier records with billing/);
+  ok(s.call('estimate.set_taxable', { baseRevision: revision(), requestId: 'roof-taxed', lineIds: ['roof'], taxable: true }));
+
+  ok(s.call('estimate.set_tax_rate', { baseRevision: revision(), requestId: 'rate', taxRateBps: 700 }));
+  const rate = refused(s.call('estimate.accept', { requestId: 'reaccept-rate', contingencyCents: 200000 }), 'estimate_line_billed')!;
+  assert.equal(rate.details!.lineId, 'demo', 'the first billed taxable line is named');
+  assert.equal(JSON.stringify({ ...s.record().book, estimateHistory: undefined, revision: undefined }), unlocked, 'the carried book is unchanged');
+  assert.ok(JSON.parse(before).transfer);
+});
+
+test('a new acceptance prints the estimate\u2019s own figures while the book keeps the carried cents and the carried Draws', (t) => {
+  const s = setup(t);
+  keepAll(s);
+  ok(s.importIt('import-1'));
+  const issuedBefore = JSON.stringify(s.record().book.draws.filter((draw) => draw.status === 'issued'));
+  ok(s.write('estimate.unlock', { reason: 'Synthetic re-acceptance' }));
+  ok(s.call('estimate.accept', { requestId: 'reaccept', contingencyCents: 200000 }));
+  const lock = ok(s.call('estimate.lock_status'));
+  const roof = (lock.packet.lines as Row[]).find((line) => line.id === 'roof')!;
+  assert.equal(roof.chargeCents + roof.taxCents, 649500, 'the new paper states the estimate\u2019s figure');
+  const book = s.record().book;
+  assert.equal(book.lines.find((line) => line.lineId === 'roof')!.approvedCents, 649499, 'billing keeps the carried figure');
+  assert.equal(JSON.stringify(book.draws.filter((draw) => draw.status === 'issued')), issuedBefore, 'carried Draws and their originals are unchanged');
+});
