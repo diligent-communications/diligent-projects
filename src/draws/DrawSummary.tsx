@@ -79,7 +79,11 @@ export function DrawSummary({
           <div><dt>Variance</dt><dd>{formatVariance(closeout.varianceCents)}</dd></div>
         </> : null}
       </dl>
-      {locked ? (
+      {locked && draw.issue?.original ? (
+        <p className="draws-meta">
+          Submitted {displayDate(draw.issue.snapshot.issueDate)} as {drawKindLabel(draw)} {draw.issue.drawNumber}. Carried from earlier records; the filed original is in the Packet view.
+        </p>
+      ) : locked ? (
         <p className="draws-meta">
           Issued {displayDate(draw.issue?.snapshot.issueDate)} as {drawKindLabel(draw)} {draw.issue?.drawNumber}{draw.issue?.invoiceNumber ? ` (${draw.issue.invoiceNumber})` : ''} by {actorText(draw.issue?.actor)}.
         </p>

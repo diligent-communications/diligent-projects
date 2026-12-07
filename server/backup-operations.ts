@@ -48,5 +48,5 @@ const operations: OperationDefinition[] = [
 export const backupWorkflow: Workflow = {
   name: 'backup',
   operations,
-  refusals: { backup_entry_unknown: 404, backup_changed: 409, backup_unreadable: 503, backup_incomplete_invoice_paper: 503, backup_too_large: 413 },
+  refusals: { backup_entry_unknown: 404, backup_changed: 409, backup_unreadable: 503, backup_incomplete_invoice_paper: 503, backup_incomplete_draw_original: 503, backup_too_large: 413 },
 };

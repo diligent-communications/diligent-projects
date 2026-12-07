@@ -599,3 +599,33 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* A Draw carried from earlier records: its filed originals, newest first, to open or download. */
+.draws-screen .draws-carried-files {
+  display: grid;
+  gap: var(--base-size-12);
+  margin: var(--base-size-12) 0;
+  padding: 0;
+  list-style: none;
+}
+
+.draws-screen .draws-carried-files > li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--base-size-8) var(--base-size-12);
+}
+
+.draws-screen .draws-carried-file {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--base-size-4) var(--base-size-12);
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.draws-screen .draws-carried-file .draws-meta {
+  overflow-wrap: anywhere;
+}
