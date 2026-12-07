@@ -249,6 +249,34 @@ const unknownNotConfirmed = { status: 'outcome_unknown', appliedOnDevice: false 
 /** How long a typed Revert waits for the page to render its queued drop before its outcome is unknown. */
 const revertSettleMs = 2000;
 
+/** The "Keep this browser's copy" write still waiting for the API's answer, with the revision it was compared against. */
+function unansweredKeep(record: LocalRecord | null) {
+  const { keep, pending, baseRevision } = record ?? {};
+  return keep && !keep.refused && pending?.opId === keep.opId && baseRevision != null ? { opId: keep.opId, compared: baseRevision } : null;
+}
+
+/**
+ * The outcome of the write that carries "Keep this browser's copy". The choice is reported as applied only once the API
+ * has accepted that write or refused its content. A stale answer applies nothing. With no answer to the write it is
+ * unknown, never refused, since the API may have saved it.
+ */
+function afterKeep(sent: { opId: string; compared: number }, flushed: LocalRecord | null, applied: () => void): DeviceOutcome {
+  if (!flushed || flushed.browserSaveError || !flushed.stored) return unknownNotConfirmed;
+  if (flushed.keep?.refused && flushed.keep.opId === sent.opId) return changed();
+  // The base only moves past the compared revision once the API holds the kept copy, even if a later write then stopped.
+  if ((flushed.baseRevision ?? -1) > sent.compared) {
+    applied();
+    const caughtUp = flushed.saveState === 'synced' && !flushed.pending;
+    return { status: 'saved', revision: caughtUp ? flushed.baseRevision! : sent.compared + 1 };
+  }
+  if (flushed.conflict || flushed.tabNotice) return changed();
+  if (unansweredKeep(flushed)?.opId === sent.opId) {
+    return flushed.saveState === 'damaged' ? afterFlush(flushed) : unknownNotConfirmed;
+  }
+  applied();
+  return afterFlush(flushed);
+}
+
 /** The outcome of a choice that queued a save: the confirmed revision, the save's refusal, or unknown. */
 function afterFlush(flushed: LocalRecord | null): DeviceOutcome {
   if (!flushed || flushed.browserSaveError || !flushed.stored) return unknownAfterApply;
@@ -396,10 +424,17 @@ export function createJobDeviceActions(options: {
         const kept = await keepThisCopy(workspace);
         if (!kept) return unavailable();
         if (kept.tabNotice) return changed();
-        applied();
-        if (kept.browserSaveError || !kept.stored) return unknownAfterApply;
-        if (kept.conflict) return appliedOnDevice;
-        return afterFlush(await flush(jobId, (record) => workspace.update((live) => live ? reconcileSyncResult(live, record) : record)));
+        const unsaved = kept.browserSaveError || !kept.stored;
+        // Keeping the tab's copy is a choice between two copies in this browser, so storing it applies it. Keeping the
+        // browser's copy over the API's is settled by the API's answer to its write.
+        const sent = action === 'keep_browser_copy' && !unsaved ? unansweredKeep(kept) : null;
+        if (!sent) {
+          applied();
+          if (unsaved) return unknownAfterApply;
+          if (kept.conflict) return appliedOnDevice;
+        }
+        const flushed = await flush(jobId, (record) => workspace.update((live) => live ? reconcileSyncResult(live, record) : record));
+        return sent ? afterKeep(sent, flushed, applied) : afterFlush(flushed);
       }
       case 'use_other_tab': {
         const result = await useOther(workspace);
@@ -420,6 +455,9 @@ export function createJobDeviceActions(options: {
         return record.stored && !record.browserSaveError ? appliedOnDevice : unknownAfterApply;
       }
       case 'retry': {
+        // A retry that resends an unanswered Keep is answered as that Keep.
+        const sent = unansweredKeep(workspace.get());
+        if (sent) return afterKeep(sent, await retrySync(workspace), applied);
         applied();
         return afterFlush(await retrySync(workspace));
       }

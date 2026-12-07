@@ -84,10 +84,22 @@ async function fixture(t: TestContext) {
   const realFetch = globalThis.fetch;
   let cut = false;
   let loseCreateAnswer = false;
+  let loseDraftAnswer = false;
+  let beforeDraft: (() => Promise<void>) | null = null;
   globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
     if (typeof url !== 'string' || !url.startsWith('/')) return realFetch(url, init);
     if (cut) throw new TypeError('fetch failed');
+    const draft = init?.method === 'POST' && url.endsWith('/draft');
+    if (draft && beforeDraft) {
+      const run = beforeDraft;
+      beforeDraft = null;
+      await run();
+    }
     const response = await realFetch(`${api}${url}`, init);
+    if (draft && loseDraftAnswer) {
+      loseDraftAnswer = false;
+      throw new TypeError('The save answer was lost');
+    }
     if (loseCreateAnswer && init?.method === 'POST' && url === '/api/jobs') {
       loseCreateAnswer = false;
       throw new TypeError('The create answer was lost');
@@ -131,6 +143,7 @@ async function fixture(t: TestContext) {
   };
   const seed = (operation: string, input: Record<string, unknown>) => ok(runOperation(jobs, operation, input, actor, () => new Date().toISOString()));
   const revision = (jobId: string) => jobs.readJob(jobId)!.revision;
+  const appSaves = (jobId: string) => jobs.readJob(jobId)!.history.filter(({ operation }) => operation === 'app.sync_snapshot').map((entry) => entry.revision);
 
   // One browser profile: tabs share its local storage (the profile ID) and its job store, each with its own page session.
   const values = new Map<string, string>();
@@ -347,7 +360,11 @@ async function fixture(t: TestContext) {
   };
 
   return {
-    api, cli, mcp, seed, revision, memory, tab, bridge, read, request, result, act, values,
+    api, cli, mcp, seed, revision, appSaves, memory, tab, bridge, read, request, result, act, values,
+    /** Run once while the next save is on its way: after anything the page read, before the API compares it. */
+    beforeDraft: (run: () => Promise<void>) => { beforeDraft = run; },
+    /** The next save reaches the API, but its answer does not come back. */
+    loseDraftAnswer: () => { loseDraftAnswer = true; },
     cut: (value: boolean) => { cut = value; },
     loseCreateAnswer: () => { loseCreateAnswer = true; },
   };
@@ -563,6 +580,108 @@ test('an API comparison: a newer API revision is compared again, Keep this brows
     ['synced', useRevision + 1, '500 Example Road', '555-0100', null]);
   assert.equal(fx.revision(useId), useRevision + 1, 'using the API copy writes no revision');
   assert.deepEqual((await fx.read(fx.mcp, a.subject(useId))).actions, []);
+});
+
+/** A job whose estimate this tab changed while another writer saved first: the tab shows the API comparison. */
+async function estimateComparison(fx: Awaited<ReturnType<typeof fixture>>, a: ReturnType<Awaited<ReturnType<typeof fixture>>['tab']>, jobId: string) {
+  fx.seed('job.create', { jobId, ...details });
+  fx.seed('estimate.start', { jobId, baseRevision: 1, requestId: `${jobId}-start` });
+  await a.open(jobId);
+  await a.edit(jobId, { draft: setQuantity(a.record(jobId)!.snapshot.draft!, 'exterior-doors', 7) });
+  ok(await fx.cli('job.update_details', { jobId, baseRevision: 2, requestId: `${jobId}-elsewhere`, customerPhone: '555-0199' }));
+  assert.equal((await a.flush(jobId))?.saveState, 'conflict');
+  await a.settle();
+}
+
+/** What a refused or unanswered choice must leave as it found it. */
+const beforeChoice = (record: LocalRecord) => structuredClone({
+  snapshot: record.snapshot, baseRevision: record.baseRevision, pending: record.pending,
+  documentSync: record.documentSync, documentLocal: record.documentLocal,
+});
+const doors = (snapshot: JobSnapshot) => snapshot.draft?.lines.find((line) => line.lineId === 'exterior-doors')?.quantityThousandths;
+
+test('a Keep the API refuses as stale puts nothing on the device: the copy, pending write and base stay, only the comparison is new', async (t) => {
+  const fx = await fixture(t);
+  const a = fx.tab('a');
+  const jobId = 'synthetic-keep-refused';
+  await estimateComparison(fx, a, jobId);
+  const before = beforeChoice(a.record(jobId)!);
+  assert.deepEqual([before.baseRevision, before.pending?.submitted, doors(before.snapshot)], [2, true, 7000]);
+  a.type(jobId, { field: 'quantity', lineId: 'materials', text: '12x', applied: '10', message: pendingQuantityMessage(10_000) });
+  await a.settle();
+
+  const shown = await fx.read(fx.mcp, a.subject(jobId));
+  const input = fx.request(shown, 'keep_browser_copy');
+  let midway: Receipt | undefined;
+  fx.beforeDraft(async () => {
+    ok(await fx.mcp('job.update_details', { jobId, baseRevision: 3, requestId: 'moved-in-flight', siteLabel: '400 Example Road' }));
+    midway = await fx.result(fx.cli, input.requestId);
+  });
+  ok(await fx.cli('device_edits.act', input));
+  await a.settle();
+
+  assert.deepEqual([midway?.status, midway?.appliedOnDevice], ['claimed', undefined], 'nothing is reported as applied while the API has not answered');
+  const receipt = await fx.result(fx.mcp, input.requestId);
+  assert.deepEqual([receipt.status, receipt.cause?.code, receipt.appliedOnDevice], ['refused', 'device_state_changed', undefined]);
+  assert.deepEqual([fx.revision(jobId), fx.appSaves(jobId)], [4, []], 'the refused choice wrote no revision');
+  const shownRecord = a.record(jobId)!;
+  assert.deepEqual(beforeChoice(shownRecord), before);
+  assert.deepEqual(beforeChoice((await fx.memory.store.loadRecord(jobId))!), before);
+  assert.deepEqual([shownRecord.saveState, shownRecord.conflict?.serverRevision, shownRecord.conflict?.serverSnapshot.siteLabel],
+    ['conflict', 4, '400 Example Road']);
+  assert.deepEqual(a.typed(jobId).map(({ text }) => text), ['12x']);
+
+  const again = await fx.read(fx.cli, a.subject(jobId));
+  assert.equal(again.value.comparison?.revision, 4);
+  assert.deepEqual(again.actions.map(({ action }) => action).filter((action) => !action.startsWith('revert')), ['keep_browser_copy', 'use_api_copy']);
+  refused(await fx.cli('device_edits.act', { ...fx.request(shown, 'keep_browser_copy', 'old-read') }), 'device_state_changed');
+  const kept = await fx.act(fx.cli, again, 'keep_browser_copy', a.settle);
+  assert.deepEqual([kept.status, kept.revision], ['saved', 5]);
+  assert.deepEqual([fx.revision(jobId), fx.appSaves(jobId)], [5, [5]], 'one revision for the fresh choice');
+  const job = ok<{ snapshot: JobSnapshot }>(await fx.mcp('job.read', { jobId }));
+  assert.deepEqual([job.snapshot.siteLabel, job.snapshot.customerPhone, doors(job.snapshot)], [details.siteLabel, '555-0100', 7000], 'the whole kept copy');
+});
+
+test('a Keep whose save answer is lost is unknown, never refused, and Retry settles it with the same write', async (t) => {
+  const fx = await fixture(t);
+  const a = fx.tab('a');
+  const jobId = 'synthetic-keep-lost-answer';
+  await estimateComparison(fx, a, jobId);
+
+  fx.loseDraftAnswer();
+  const lost = await fx.act(fx.mcp, await fx.read(fx.cli, a.subject(jobId)), 'keep_browser_copy', a.settle);
+  assert.deepEqual([lost.status, lost.appliedOnDevice, lost.cause], ['outcome_unknown', false, undefined]);
+  assert.deepEqual([fx.revision(jobId), fx.appSaves(jobId)], [4, [4]], 'the API had committed it');
+  const sent = a.record(jobId)!.pending!;
+
+  const waiting = await fx.read(fx.mcp, a.subject(jobId));
+  assert.deepEqual(waiting.actions.map(({ action }) => action), ['retry']);
+  const retried = await fx.act(fx.cli, waiting, 'retry', a.settle);
+  assert.deepEqual([retried.status, retried.revision], ['saved', 4]);
+  assert.deepEqual([fx.revision(jobId), fx.appSaves(jobId)], [4, [4]], 'the replay writes nothing more');
+  const settled = (await fx.memory.store.loadRecord(jobId))!;
+  assert.deepEqual([settled.pending, settled.baseRevision, settled.keep], [null, 4, undefined]);
+  assert.ok(sent.submitted);
+});
+
+test('a Keep that never reached the API goes back to the copy it replaced once the API proves it stale', async (t) => {
+  const fx = await fixture(t);
+  const a = fx.tab('a');
+  const jobId = 'synthetic-keep-unsent';
+  await estimateComparison(fx, a, jobId);
+  const before = beforeChoice(a.record(jobId)!);
+
+  const shown = await fx.read(fx.cli, a.subject(jobId));
+  fx.cut(true);
+  const unsent = await fx.act(fx.mcp, shown, 'keep_browser_copy', a.settle);
+  assert.deepEqual([unsent.status, unsent.appliedOnDevice], ['outcome_unknown', false]);
+  fx.cut(false);
+  ok(await fx.cli('job.update_details', { jobId, baseRevision: 3, requestId: 'moved-offline', siteLabel: '400 Example Road' }));
+  await a.settle();
+  const retried = await fx.act(fx.cli, await fx.read(fx.mcp, a.subject(jobId)), 'retry', a.settle);
+  assert.deepEqual([retried.status, retried.cause?.code, retried.appliedOnDevice], ['refused', 'device_state_changed', undefined]);
+  assert.deepEqual(beforeChoice(a.record(jobId)!), before);
+  assert.deepEqual([a.record(jobId)!.conflict?.serverRevision, fx.revision(jobId), fx.appSaves(jobId)], [4, 4, []]);
 });
 
 test('a locked estimate refuses the sync by name, Retry keeps that refusal, and the accepted amount stays', async (t) => {
