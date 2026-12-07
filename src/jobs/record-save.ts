@@ -1,4 +1,4 @@
-import { canonicalJson, documentFlagsForSnapshot, isBlankSnapshot, sameJobSnapshot, withLocalSnapshot, type DocumentCopy, type JobSnapshot, type LocalRecord } from './revision.ts';
+import { canonicalJson, carryOntoRefusal, documentFlagsForSnapshot, isBlankSnapshot, missedKeepRefusal, sameJobSnapshot, withLocalSnapshot, type DocumentCopy, type JobSnapshot, type LocalRecord } from './revision.ts';
 
 /**
  * `refresh` is a strict compare-and-set for loading the API's newer revision: it is stored only when the stored
@@ -59,7 +59,7 @@ function resolveSyncSave(stored: LocalRecord, incoming: LocalRecord): SaveOutcom
   const sameRevision = stored.localRevision === incoming.localRevision
     && !sameJobSnapshot(stored.snapshot, incoming.snapshot)
     && !isBlankSnapshot(stored.snapshot);
-  if (newer || sameRevision) return { status: 'stale', stored: asStored(stored, null) };
+  if (newer || sameRevision || missedKeepRefusal(incoming, stored)) return { status: 'stale', stored: asStored(stored, null) };
   return {
     status: 'stored',
     record: asStored({
@@ -152,6 +152,18 @@ function resolveEditSave(stored: LocalRecord, incoming: LocalRecord): SaveOutcom
         documentSync: mergeDocumentSync(stored, incoming),
         documentLocal: mergeLocalBytes(incoming.snapshot, stored, incoming),
         createOrigin: null,
+      }, stored),
+    };
+  }
+  // This tab's flush stored a refused Keep before the screen heard about it: the screen's edit joins the restored copy.
+  if (!incoming.tabNotice && sameWriter(stored, incoming) && missedKeepRefusal(incoming, stored)) {
+    const joined = carryOntoRefusal(incoming, stored);
+    return {
+      status: 'stored',
+      record: asStored({
+        ...joined,
+        documentSync: mergeDocumentSync(stored, incoming),
+        documentLocal: mergeLocalBytes(joined.snapshot, stored, incoming),
       }, stored),
     };
   }

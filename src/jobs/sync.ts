@@ -10,6 +10,8 @@ import {
   applyConflict,
   mergeSyncWrite,
   canonicalJson,
+  refusesKeep,
+  withoutKeep,
   sameJobSnapshot,
   documentFlagsForSnapshot,
   retireMismatchedOp,
@@ -577,7 +579,7 @@ async function submitPending(current: LocalRecord): Promise<LocalRecord> {
     pending: { ...current.pending, submitted: true },
   };
   current = await rememberSync(frozen);
-  if (current.tabNotice || !current.pending || current.baseRevision == null) return current;
+  if (current.conflict || current.tabNotice || !current.pending || current.baseRevision == null) return current;
   const sentSnapshot = structuredClone(current.pending.snapshot);
   const sentOp = current.pending.opId;
   const response = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}/draft`, {
@@ -591,7 +593,7 @@ async function submitPending(current: LocalRecord): Promise<LocalRecord> {
     return rememberSync(applyAck(latest, result as unknown as AcceptedAck, sentSnapshot));
   }
   if (result.status === 'conflict' && typeof result.serverRevision === 'number' && result.prior) {
-    return rememberSync(applyConflict(latest, result as unknown as ConflictResult));
+    return rememberConflict(latest, result as unknown as ConflictResult);
   }
   if (result.reason === 'op_id_content_mismatch') {
     const base = latest.pending?.opId === sentOp ? latest : { ...latest, pending: { opId: sentOp, snapshot: sentSnapshot, submitted: true } };
@@ -604,7 +606,7 @@ async function submitPending(current: LocalRecord): Promise<LocalRecord> {
     // current copy under a new op ID, so the next edit (or Retry) replaces what was refused.
     const live = await loadRecord(jobId) ?? latest;
     await rememberSync({
-      ...live,
+      ...withoutKeep(live),
       pending: live.pending ? { opId: `op-${crypto.randomUUID()}`, snapshot: structuredClone(live.snapshot), submitted: false } : null,
       saveState: 'offline',
       syncError: 'rejected',
@@ -613,6 +615,29 @@ async function submitPending(current: LocalRecord): Promise<LocalRecord> {
     throw new ApiRejected(reason, { code, message: typeof result.reason === 'string' ? result.reason : reason });
   }
   throw new ApiRejected(reason);
+}
+
+/**
+ * A refused Keep moves the copy back to an earlier base and pending write, which a sync write may not do. It is stored
+ * as a resolution of exactly the record it was worked out from, and worked out again if that record moved meanwhile.
+ */
+async function rememberConflict(latest: LocalRecord, result: ConflictResult): Promise<LocalRecord> {
+  let current = latest;
+  for (let attempt = 0; attempt < 8 && refusesKeep(current, result); attempt += 1) {
+    const outcome = await storage.saveRecord({
+      ...applyConflict(current, result),
+      localRevision: current.localRevision + 1,
+      expectedStoredRevision: current.localRevision,
+    }, 'resolution');
+    if (outcome.status === 'stored') {
+      broadcastStored(outcome.record);
+      noteFlush(outcome.record);
+      return outcome.record;
+    }
+    current = outcome.stored;
+  }
+  // Still unstored after those attempts: the write stays queued, and sending it again meets the same refusal.
+  return refusesKeep(current, result) ? current : rememberSync(applyConflict(current, result));
 }
 
 export type ApiRefresh = { status: 'refreshed' | 'current' | 'skipped' | 'unavailable'; record: LocalRecord | null };

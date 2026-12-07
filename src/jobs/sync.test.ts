@@ -5,7 +5,7 @@ import test from 'node:test';
 import { deriveDraft, freezeTemplate, readEstimateDraft, setManualCost, setQuantity, type EstimateTemplate } from '../estimate/model.ts';
 import { putProposalRow, setProposalPlans } from '../estimate/proposal.ts';
 import { pendingEditsBlockPreview, prunePendingEdits, type PendingEstimateEdits } from '../estimate/quantity-input.ts';
-import { recordAfterApiRefresh, recordAfterTabBroadcast } from './reconcile.ts';
+import { recordAfterApiRefresh, recordAfterTabBroadcast, reconcileSyncResult } from './reconcile.ts';
 import { canPinPreview, pinSavedRevision } from './packet.ts';
 import { createMemoryStore } from './memory-store.ts';
 import {
@@ -1755,4 +1755,138 @@ test('with two tabs, another tab\'s refresh of an agent write never drops this t
   const later = recordAfterTabBroadcast(tabB, announced, false);
   assert.equal(later.baseRevision, 5);
   assert.equal(later.snapshot.draft!.lines.find((line) => line.lineId === 'materials')?.manualCostCents, 5000);
+});
+
+/** A browser copy showing the API comparison, over a fake API whose job another writer keeps moving. */
+async function keptAgainstMovingApi(jobId: string, browser: JobSnapshot, compared: JobSnapshot, patch: Partial<LocalRecord> = {}) {
+  resetSyncForTests();
+  const memory = createMemoryStore();
+  useJobStorage(memory.store);
+  const conflicted = record(browser, {
+    baseRevision: 2,
+    pending: { opId: 'op-before-choice', snapshot: browser, submitted: true },
+    conflict: { serverRevision: 3, serverSnapshot: compared },
+    saveState: 'conflict',
+    writerId: 'tab-a',
+    ...patch,
+  });
+  await memory.store.saveRecord(conflicted, 'sync');
+  const before = (await memory.store.loadRecord(jobId))!;
+  const moved = { ...compared, siteLabel: '400 Example Road' };
+  const sent: Array<{ opId: string; baseRevision: number }> = [];
+  let held: (() => Promise<void>) | null = null;
+  let uploads = 0;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).endsWith('/documents')) {
+      uploads += 1;
+      const { document } = JSON.parse(String(init?.body)) as { document: unknown };
+      return jsonResponse(200, { document });
+    }
+    const body = JSON.parse(String(init?.body)) as { opId: string; baseRevision: number; snapshot: JobSnapshot };
+    sent.push({ opId: body.opId, baseRevision: body.baseRevision });
+    const run = held;
+    held = null;
+    await run?.();
+    return jsonResponse(409, {
+      status: 'conflict', reason: 'stale_base_revision', granularity: 'whole-draft', productionChoice: false,
+      opId: body.opId, baseRevision: body.baseRevision, serverRevision: 4, prior: moved, attempted: body.snapshot,
+    });
+  };
+  const choose = () => persistRecord(keepBrowserCopy(before), 'resolution');
+  return { memory, before, moved, sent, choose, uploads: () => uploads, hold: (run: () => Promise<void>) => { held = run; } };
+}
+
+const choiceFacts = ({ snapshot, baseRevision, pending }: LocalRecord) => ({ snapshot, baseRevision, pending });
+
+test('a stale answer to a Keep puts the copy back as it was, including an estimate the choice had carried in', async () => {
+  const jobId = 'SYN-KEEP-CARRIED';
+  const browser = { ...priced(jobId, 10), draft: null, customerPhone: '555-0142' };
+  const fx = await keptAgainstMovingApi(jobId, browser, priced(jobId, 12));
+  const kept = await fx.choose();
+  assert.equal(quantityOf(kept.snapshot), 12, 'the kept copy carries the compared estimate');
+  const seen: LocalRecord[] = [];
+  const done = (await flushJob(jobId, (next) => seen.push(next)))!;
+  assert.deepEqual(choiceFacts(done), choiceFacts(fx.before));
+  assert.deepEqual([done.conflict?.serverRevision, done.conflict?.serverSnapshot.siteLabel, done.saveState], [4, '400 Example Road', 'conflict']);
+  assert.deepEqual(choiceFacts((await fx.memory.store.loadRecord(jobId))!), choiceFacts(fx.before));
+  assert.deepEqual(choiceFacts(reconcileSyncResult(kept, seen.at(-1)!)), choiceFacts(fx.before), 'the screen hears the same');
+  assert.deepEqual(fx.sent, [{ opId: kept.pending!.opId, baseRevision: 3 }]);
+  await flushJob(jobId);
+  assert.equal(fx.sent.length, 1, 'nothing is sent again without a new choice');
+});
+
+test('work typed while a Keep was on its way stays when the Keep is refused, on the base and pending write from before it', async () => {
+  const jobId = 'SYN-KEEP-TYPED';
+  const fx = await keptAgainstMovingApi(jobId, priced(jobId, 14), priced(jobId, 10));
+  const kept = await fx.choose();
+  let screen = kept;
+  fx.hold(async () => {
+    const live = (await fx.memory.store.loadRecord(jobId))!;
+    screen = await persistRecord(withLocalSnapshot(live, priced(jobId, 21)));
+  });
+  const done = (await flushJob(jobId))!;
+  for (const copy of [done, reconcileSyncResult(screen, done)]) {
+    assert.deepEqual([quantityOf(copy.snapshot), copy.baseRevision, copy.pending?.opId, copy.conflict?.serverRevision, copy.tabNotice],
+      [21, 2, 'op-before-choice', 4, null]);
+  }
+});
+
+test('a value typed and then typed back while a Keep was on its way is the one that stays', async () => {
+  const jobId = 'SYN-KEEP-TYPED-BACK';
+  const fx = await keptAgainstMovingApi(jobId, priced(jobId, 14), priced(jobId, 10));
+  const kept = await fx.choose();
+  const first = await persistRecord(withLocalSnapshot(kept, priced(jobId, 21)));
+  const done = (await flushJob(jobId))!;
+  const back = withLocalSnapshot(first, priced(jobId, 14));
+  assert.equal(quantityOf(reconcileSyncResult(back, done).snapshot), 14);
+  assert.equal(quantityOf((await persistRecord(back)).snapshot), 14);
+});
+
+test('an edit from a screen that has not heard the refusal joins the restored copy, not a second tab warning', async () => {
+  const jobId = 'SYN-KEEP-UNHEARD';
+  const fx = await keptAgainstMovingApi(jobId, priced(jobId, 14), priced(jobId, 10));
+  const kept = await fx.choose();
+  const done = (await flushJob(jobId))!;
+  // The screen still shows the kept copy: its edit is saved, and the flush result reaches it afterwards.
+  const typed = withLocalSnapshot(kept, priced(jobId, 22));
+  assert.deepEqual([quantityOf(reconcileSyncResult(typed, done).snapshot), reconcileSyncResult(typed, done).baseRevision], [22, 2]);
+  const saved = await persistRecord(typed);
+  assert.deepEqual([quantityOf(saved.snapshot), saved.baseRevision, saved.pending?.opId, saved.conflict?.serverRevision, saved.tabNotice, saved.stored],
+    [22, 2, 'op-before-choice', 4, null, true]);
+});
+
+test('a second tab still holding the unanswered Keep cannot write it back over the refusal', async () => {
+  const jobId = 'SYN-KEEP-SECOND-TAB';
+  const fx = await keptAgainstMovingApi(jobId, priced(jobId, 14), priced(jobId, 10));
+  const kept = await fx.choose();
+  await flushJob(jobId);
+  // The other tab loaded the kept copy before the refusal and now marks its own send of it.
+  await saveSyncRecord({ ...kept, pending: { ...kept.pending!, submitted: true } });
+  assert.deepEqual(choiceFacts((await fx.memory.store.loadRecord(jobId))!), choiceFacts(fx.before));
+  // That tab's send was already under way from the copy it had read: it stops at the refusal and posts nothing.
+  const load = fx.memory.store.loadRecord;
+  let stale = 3;
+  fx.memory.store.loadRecord = async (id) => stale-- > 0 ? structuredClone(kept) : load(id);
+  await flushJob(jobId);
+  fx.memory.store.loadRecord = load;
+  assert.deepEqual([fx.sent.length, choiceFacts((await load(jobId))!)], [1, choiceFacts(fx.before)]);
+  // A different tab's own edit on the kept copy is still the two-tab choice, never merged.
+  const other = await persistRecord(withLocalSnapshot({ ...kept, writerId: 'tab-b' }, priced(jobId, 30)));
+  assert.equal(quantityOf(other.snapshot), 30);
+  assert.ok(other.tabNotice);
+});
+
+test('a refused Keep leaves a waiting file attached, with its bytes in this browser', async () => {
+  const jobId = 'SYN-KEEP-FILE';
+  const document = { id: 'doc-waiting', name: 'synthetic-plan.txt', mediaType: 'text/plain', byteLength: 4, sha256: 'ab'.repeat(32) };
+  const fx = await keptAgainstMovingApi(jobId, { ...priced(jobId, 14), documents: [document] }, priced(jobId, 10), {
+    documentSync: { [document.id]: 'browser' }, documentLocal: { [document.id]: true },
+  });
+  await fx.memory.store.saveFile(jobId, document.id, new TextEncoder().encode('plan').buffer);
+  await fx.choose();
+  const done = (await flushJob(jobId))!;
+  assert.deepEqual(choiceFacts(done), choiceFacts(fx.before));
+  assert.equal(done.documentLocal[document.id], true);
+  assert.ok(await fx.memory.store.loadFile(jobId, document.id));
+  assert.equal(fx.uploads(), 1);
 });

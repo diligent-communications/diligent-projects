@@ -123,6 +123,20 @@ export type LocalConflict = {
   serverSnapshot: JobSnapshot;
 };
 
+/**
+ * "Keep this browser's copy" is chosen only when the API takes the one write that carries it, compared against the
+ * revision on screen. Until that answer the record also holds what it held before the choice, so a stale answer puts
+ * it back. A lost answer leaves the write queued, to be settled by sending it again.
+ */
+export type KeepWrite = {
+  opId: string;
+  /** The kept record's localRevision. A copy past it holds work typed after the choice. */
+  localRevision: number;
+  before: { snapshot: JobSnapshot; baseRevision: number | null; pending: PendingWrite | null };
+  /** The API refused the write as stale and the record went back to `before`. */
+  refused?: true;
+};
+
 export type PinnedPreview = {
   revision: number;
   snapshot: JobSnapshot;
@@ -155,7 +169,14 @@ export type LocalRecord = {
   syncError?: 'unreachable' | 'rejected';
   /** The local API's code and wording when it refused the content of the last sync write. */
   syncRefusal?: { code: string; message: string };
+  /** The latest "Keep this browser's copy", while its write is unanswered or after the API refused it. */
+  keep?: KeepWrite;
 };
+
+export function withoutKeep(record: LocalRecord): LocalRecord {
+  const { keep: _keep, ...rest } = record;
+  return rest;
+}
 
 export function documentFlagsForSnapshot(snapshot: JobSnapshot, ...sources: Array<Record<string, true> | undefined>): Record<string, true> {
   const merged: Record<string, true> = {};
@@ -302,21 +323,21 @@ export function keepBrowserCopy(record: LocalRecord): LocalRecord {
   const baseRevision = record.conflict?.serverRevision ?? record.baseRevision;
   const submitted = record.pending?.submitted === true;
   const snapshot = keepEstimateContent(record.snapshot, record.conflict?.serverSnapshot);
+  const opId = submitted || !record.pending ? `op-${crypto.randomUUID()}` : record.pending.opId;
+  const before = { snapshot: record.snapshot, baseRevision: record.baseRevision, pending: record.pending };
+  const localRevision = Math.max(record.localRevision, record.tabNotice?.localRevision ?? 0) + 1;
   return {
-    ...record,
+    ...withoutKeep(record),
+    ...(record.conflict ? { keep: { opId, localRevision, before } } : {}),
     snapshot,
     baseRevision,
-    pending: {
-      opId: submitted || !record.pending ? `op-${crypto.randomUUID()}` : record.pending.opId,
-      snapshot,
-      submitted: false,
-    },
+    pending: { opId, snapshot, submitted: false },
     conflict: null,
     tabNotice: null,
     saveState: 'local',
     stored: false,
     browserSaveError: false,
-    localRevision: Math.max(record.localRevision, record.tabNotice?.localRevision ?? 0) + 1,
+    localRevision,
   };
 }
 
@@ -326,7 +347,7 @@ export function useOtherCopy(record: LocalRecord): LocalRecord {
   const localRevision = Math.max(record.localRevision, record.tabNotice?.localRevision ?? 0) + 1;
   if (record.conflict) {
     return {
-      ...record,
+      ...withoutKeep(record),
       snapshot: structuredClone(record.conflict.serverSnapshot),
       baseRevision: record.conflict.serverRevision,
       pending: null,
@@ -453,6 +474,10 @@ export function mergeSyncWrite(stored: LocalRecord, attempted: LocalRecord): Loc
 }
 
 function mergeSyncWriteFields(stored: LocalRecord, attempted: LocalRecord): LocalRecord {
+  // A sync write made before the refusal of a Keep never puts the kept copy back.
+  if (missedKeepRefusal(attempted, stored)) {
+    return { ...stored, documentSync: { ...stored.documentSync, ...attempted.documentSync }, documentLocal: { ...stored.documentLocal, ...attempted.documentLocal } };
+  }
   const userMoved = !sameJobSnapshot(stored.snapshot, attempted.snapshot);
   const localRevision = Math.max(stored.localRevision, attempted.localRevision);
   const documentSync = { ...stored.documentSync, ...attempted.documentSync };
@@ -829,7 +854,7 @@ export function applyAck(record: LocalRecord, ack: AcceptedAck, sentSnapshot?: J
   if (!sentSnapshot && record.pending?.opId !== ack.opId) return record;
   if (sameJobSnapshot(record.snapshot, sent)) {
     return {
-      ...record,
+      ...withoutKeep(record),
       snapshot: structuredClone(readEstimateSnapshot(sent)),
       baseRevision: ack.revision,
       pending: null,
@@ -841,7 +866,7 @@ export function applyAck(record: LocalRecord, ack: AcceptedAck, sentSnapshot?: J
     ? record.pending.opId
     : `op-${crypto.randomUUID()}`;
   return {
-    ...record,
+    ...withoutKeep(record),
     baseRevision: ack.revision,
     pending: { opId: queued, snapshot: structuredClone(record.snapshot), submitted: false },
     conflict: null,
@@ -849,9 +874,43 @@ export function applyAck(record: LocalRecord, ack: AcceptedAck, sentSnapshot?: J
   };
 }
 
+/** True when this answer refuses, as stale, the write of a Keep that is still waiting for it. */
+export function refusesKeep(record: LocalRecord, conflict: ConflictResult): boolean {
+  const { keep, pending } = record;
+  return keep !== undefined && !keep.refused && keep.opId === conflict.opId && pending?.opId === keep.opId
+    && !sameJobSnapshot(record.snapshot, conflict.prior);
+}
+
+/** True for a copy made from a Keep's result before it heard the API had refused that Keep. */
+export function missedKeepRefusal(copy: LocalRecord, refused: LocalRecord): boolean {
+  return refused.keep?.refused === true && copy.keep !== undefined && !copy.keep.refused && copy.keep.opId === refused.keep.opId;
+}
+
+/** The restored record with anything such a copy has had typed into it since the choice. */
+export function carryOntoRefusal(copy: LocalRecord, refused: LocalRecord): LocalRecord {
+  return copy.localRevision > copy.keep!.localRevision ? withLocalSnapshot(refused, copy.snapshot) : refused;
+}
+
+/** The API moved before it could take the Keep, so nothing was chosen: only the comparison is new. */
+function refuseKeep(record: LocalRecord, conflict: ConflictResult): LocalRecord {
+  const keep = record.keep!;
+  const restored: LocalRecord = {
+    ...record,
+    ...keep.before,
+    conflict: { serverRevision: conflict.serverRevision, serverSnapshot: conflict.prior },
+    saveState: 'conflict',
+    syncError: undefined,
+    syncRefusal: undefined,
+    documentLocal: documentFlagsForSnapshot(keep.before.snapshot, record.documentLocal),
+    keep: { ...keep, refused: true },
+  };
+  return carryOntoRefusal(record, restored);
+}
+
 export function applyConflict(record: LocalRecord, conflict: ConflictResult): LocalRecord {
+  if (refusesKeep(record, conflict)) return refuseKeep(record, conflict);
   if (sameJobSnapshot(record.snapshot, conflict.prior)) {
-    return adoptOrConflict(record, { revision: conflict.serverRevision, snapshot: readEstimateSnapshot(conflict.prior) });
+    return withoutKeep(adoptOrConflict(record, { revision: conflict.serverRevision, snapshot: readEstimateSnapshot(conflict.prior) }));
   }
   return {
     ...record,
