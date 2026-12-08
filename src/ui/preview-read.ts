@@ -1,6 +1,7 @@
 import { callDrawsOperation } from '../draws/http-transport.ts';
 import { contractPacketLayout, type ContractPacketDocument } from '../documents/contract-packet.ts';
 import type { ContractPaperReadiness } from '../documents/contract-paper.ts';
+import type { OriginalTemplateProofOptions, TemplateReadinessReport } from '../documents/original-contract-template.ts';
 import type { PaperFile } from '../documents/paper.ts';
 import { proposalPaper, proposalPaperLayout, type ProposalPaperDocument } from '../documents/proposal-paper.ts';
 import type { Packet } from '../jobs/packet.ts';
@@ -20,6 +21,22 @@ export type WorkingProposalPaperResult =
   | { ok: true; file: EstimatePaperPreviewFile }
   | { ok: false; code: string; message: string };
 
+export type OriginalTemplatePreviewPayload = {
+  templateId: string;
+  title: string;
+  templateSha256: string;
+  filledDocx: {
+    fileName: string;
+    mediaType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+    byteLength: number;
+    sha256: string;
+    bytesBase64: string;
+  };
+  renderedPdfSha256: string | null;
+  renderedPageCount: number;
+  report: TemplateReadinessReport;
+};
+
 export type ContractPaperPreviewFile = PaperFile & {
   preview: ContractPacketDocument;
   kept: boolean;
@@ -31,6 +48,7 @@ export type ContractPaperPreviewFile = PaperFile & {
   accepted: boolean;
   currentAcceptance: boolean;
   readiness: ContractPaperReadiness;
+  originalTemplate?: OriginalTemplatePreviewPayload;
 };
 
 export type ContractPaperResult =
@@ -95,7 +113,17 @@ export async function readAcceptedProposalPaperByDigest(
 
 /** Read a verified kept contract PDF + preview, or an unkept draft preview with setup readiness, from `paper.contract`. */
 export async function readContractPaper(
-  input: { jobId: string; revision?: number; packetDigest?: string; projectName?: string },
+  input: {
+    jobId: string;
+    revision?: number;
+    packetDigest?: string;
+    projectName?: string;
+    templateId?: string;
+    templateInputs?: Record<string, string>;
+    cancellationNoticeApplies?: boolean;
+    proofOptions?: OriginalTemplateProofOptions;
+    renderedAgreementPdfBase64?: string;
+  },
   fetcher?: typeof fetch,
 ): Promise<ContractPaperResult> {
   const answer = await callDrawsOperation('paper.contract', { ...input, preview: true }, fetcher);

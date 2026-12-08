@@ -5,7 +5,8 @@ import { showDocument } from '../draws/draws-documents';
 import type { EstimateLockStatus } from '../draws/http-transport';
 import { readBillDocumentView } from '../draws/vendor-bills';
 import { removeStatusItem, setStatusItem } from '../shell/status';
-import { changeContract, readContractStanding, readRecordAcceptance, readSignedCopy, type ContractStanding, type RecordAcceptance } from './contract-transport';
+import { changeContract, readContractStanding, readRecordAcceptance, readSignedCopy, type ContractStanding, type InstalledContractTemplate, type RecordAcceptance } from './contract-transport';
+import type { OriginalTemplatePreviewPayload } from './preview-read';
 import { RecordSignedDialog, type UnconfirmedSigning } from './RecordSignedDialog';
 import type { RecordDraft, ShownPaper } from './record-signed-state';
 
@@ -60,6 +61,23 @@ export function activeContractConfirmation(confirm: Confirmation | null, current
   return (confirm.kind === 'record' ? state.action === 'record' : Boolean(state.signing)) ? confirm : null;
 }
 
+export type ContractTemplateControls = {
+  templates: readonly InstalledContractTemplate[];
+  selectedTemplateId: string;
+  onTemplateChange: (templateId: string) => void;
+  templateInputs: Record<string, string>;
+  onTemplateInputChange: (key: string, value: string) => void;
+  onTemplateInputsCommit: () => void;
+  cancellationNoticeApplies: boolean | null;
+  onCancellationNoticeChange: (value: boolean | null) => void;
+  renderedPdfName: string | null;
+  renderedPdfPageCount: number;
+  onAttachRenderedPdf: (file: File) => void;
+  onClearRenderedPdf: () => void;
+  onDownloadFilledDocx: () => void;
+  preview: OriginalTemplatePreviewPayload | null;
+};
+
 export type ContractKeepControls = {
   kept: boolean;
   verified: boolean;
@@ -74,6 +92,7 @@ export type ContractKeepControls = {
   onProjectNameChange: (value: string) => void;
   onProjectNameCommit: () => void;
   onKeep: () => void;
+  template?: ContractTemplateControls | null;
 };
 
 export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signingLock, paper, verifiedPaper, draft, setDraft, contractKeep, onRefreshPreview }: {
@@ -253,6 +272,22 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signi
               }}
             />
           </label>
+          {contractKeep.template && contractKeep.template.templates.length > 0 ? (
+            <label className="contract-keep-field" data-contract-template-select="">
+              <span>Template</span>
+              <select
+                className="input"
+                value={contractKeep.template.selectedTemplateId}
+                disabled={contractKeep.busy}
+                onChange={(event) => contractKeep.template?.onTemplateChange(event.target.value)}
+              >
+                <option value="">Standard composed contract</option>
+                {contractKeep.template.templates.map((item) => (
+                  <option key={item.templateId} value={item.templateId}>{item.title}</option>
+                ))}
+              </select>
+            </label>
+          ) : null}
           <div className="contract-keep-actions">
             {contractKeep.previewUpdating ? <span className="contract-keep-note" role="status">Updating preview…</span> : null}
             <button
@@ -266,6 +301,100 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signi
           </div>
         </div>
       )}
+      {!readOnlyHeld && contractKeep && !contractKeep.kept && !state?.signing && contractKeep.template?.selectedTemplateId ? (
+        <div className="contract-template-bar" data-contract-template-controls="">
+          <div className="contract-template-row">
+            <label className="contract-keep-field">
+              <span>Cancellation notice</span>
+              <select
+                className="input"
+                aria-label="Cancellation notice applicability"
+                disabled={contractKeep.busy}
+                value={
+                  contractKeep.template.cancellationNoticeApplies === null
+                    ? ''
+                    : contractKeep.template.cancellationNoticeApplies
+                      ? 'yes'
+                      : 'no'
+                }
+                onChange={(event) => {
+                  const raw = event.target.value;
+                  contractKeep.template?.onCancellationNoticeChange(raw === '' ? null : raw === 'yes');
+                }}
+              >
+                <option value="">Confirm applicability…</option>
+                <option value="no">Does not apply to this signing</option>
+                <option value="yes">Applies (blocks until form is held)</option>
+              </select>
+            </label>
+            <div className="contract-keep-actions">
+              {contractKeep.template.preview?.filledDocx ? (
+                <button
+                  type="button"
+                  className="button"
+                  disabled={contractKeep.busy}
+                  onClick={contractKeep.template.onDownloadFilledDocx}
+                >Download filled DOCX</button>
+              ) : null}
+              <label className="button contract-file-action">
+                {contractKeep.template.renderedPdfName ? 'Replace rendered PDF' : 'Attach rendered PDF'}
+                <input
+                  type="file"
+                  accept="application/pdf,.pdf"
+                  aria-label="Attach rendered original agreement PDF"
+                  disabled={contractKeep.busy}
+                  onChange={(event) => {
+                    const chosen = event.currentTarget.files?.[0];
+                    event.currentTarget.value = '';
+                    if (chosen) contractKeep.template?.onAttachRenderedPdf(chosen);
+                  }}
+                />
+              </label>
+              {contractKeep.template.renderedPdfName ? (
+                <button
+                  type="button"
+                  className="button"
+                  disabled={contractKeep.busy}
+                  onClick={contractKeep.template.onClearRenderedPdf}
+                >Clear PDF</button>
+              ) : null}
+            </div>
+          </div>
+          {contractKeep.template.renderedPdfName ? (
+            <p className="contract-keep-note" role="status">
+              Rendered agreement PDF: {contractKeep.template.renderedPdfName}
+              {contractKeep.template.renderedPdfPageCount > 0 ? ` (${contractKeep.template.renderedPdfPageCount} pages)` : ''}
+            </p>
+          ) : null}
+          {contractKeep.template.preview ? (
+            <details className="contract-template-inputs" data-contract-template-inputs="">
+              <summary>
+                Explicit template entries ({contractKeep.template.preview.report.prefills.length - contractKeep.template.preview.report.missingExplicitInputs.length} of {contractKeep.template.preview.report.prefills.length} confirmed · {contractKeep.template.preview.report.signingBlanks.length} signing blanks preserved)
+              </summary>
+              <div className="contract-template-grid">
+                {contractKeep.template.preview.report.prefills.map((item) => {
+                  const currentValue = contractKeep.template!.templateInputs[item.key] ?? '';
+                  return (
+                    <label key={item.key} className="contract-template-entry">
+                      <span className="contract-template-key">{item.key}</span>
+                      <input
+                        className="input"
+                        type="text"
+                        value={currentValue}
+                        placeholder={item.suggestion ?? item.note}
+                        disabled={contractKeep.busy}
+                        onChange={(event) => contractKeep.template?.onTemplateInputChange(item.key, event.target.value)}
+                        onBlur={contractKeep.template?.onTemplateInputsCommit}
+                      />
+                      <span className="contract-keep-note">{item.note}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            </details>
+          ) : null}
+        </div>
+      ) : null}
       {contractKeep?.error ? (
         <p className="alert-strip is-danger contract-keep-alert" role="alert" data-contract-keep-error="">{contractKeep.error}</p>
       ) : null}

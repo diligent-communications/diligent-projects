@@ -3,12 +3,14 @@ import { framePaper, gray } from './paper-frame.ts';
 import { grayscaleLogo } from './paper-logo.ts';
 import type { PaperDescription, PaperIdentity, PaperLogo } from './paper.ts';
 import type { PaperFallbackFont, PaperTextMode } from './paper-text.ts';
-import type { ImportedPdfPage } from './pdf-page-import.ts';
+import type { ImportedPdfDocument, ImportedPdfPage } from './pdf-page-import.ts';
 import { pdfWriter } from './pdf-writer.ts';
 
 type ReadFallbackFont = (font: PaperFallbackFont) => Uint8Array;
 /** The verified original page for an approved form, by the SHA-256 of the original PDF. */
 export type ReadApprovedForm = (sha256: string) => ImportedPdfPage;
+/** The verified multi-page rendered PDF of a filled original contract template, by its SHA-256. */
+export type ReadOriginalContractPdf = (sha256: string) => ImportedPdfDocument;
 
 export function renderPaper(Engine: typeof jsPDF, paper: PaperDescription, identity: PaperIdentity, font: Uint8Array,
   options?: { textMode: PaperTextMode; readFallbackFont: ReadFallbackFont }) {
@@ -16,7 +18,8 @@ export function renderPaper(Engine: typeof jsPDF, paper: PaperDescription, ident
 }
 
 export function renderPaperFrame(Engine: typeof jsPDF, { width, height, pages }: ReturnType<typeof framePaper>,
-  identity: PaperIdentity, font: Uint8Array, paperLogo?: PaperLogo, readFallbackFont?: ReadFallbackFont, readApprovedForm?: ReadApprovedForm) {
+  identity: PaperIdentity, font: Uint8Array, paperLogo?: PaperLogo, readFallbackFont?: ReadFallbackFont,
+  readApprovedForm?: ReadApprovedForm, readOriginalContractPdf?: ReadOriginalContractPdf) {
   const writer = pdfWriter(Engine, { width, height, identity, font, scriptName: 'AlexBrush', readFallbackFont,
     orientation: width > height ? 'landscape' : 'portrait' });
   const logo = paperLogo ? grayscaleLogo(paperLogo) : undefined;
@@ -44,6 +47,11 @@ export function renderPaperFrame(Engine: typeof jsPDF, { width, height, pages }:
         case 'form': {
           if (!readApprovedForm) throw new Error(`The original ${command.form} page is needed to make this PDF.`);
           writer.importedPage(readApprovedForm(command.sha256), command.fields);
+          break;
+        }
+        case 'original-page': {
+          if (!readOriginalContractPdf) throw new Error('The rendered original contract PDF is needed to make this packet.');
+          writer.importedDocumentPage(readOriginalContractPdf(command.renderedPdfSha256), command.pageIndex);
           break;
         }
       }

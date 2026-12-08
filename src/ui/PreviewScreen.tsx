@@ -1,14 +1,21 @@
 import { useEffect, useRef, useState } from 'react';
 import { sampleWordingNotice } from '../billing/wording-fields.ts';
-import { ContractPaperPreview, downloadContractPdf } from '../documents/ContractPaperPreview';
+import { ContractPaperPreview, downloadContractDocument, downloadContractPdf } from '../documents/ContractPaperPreview';
 import { downloadProposalPdf, ProposalPaperPreview } from '../documents/ProposalPaperPreview';
+import { bytesToBase64 } from '../draws/client';
 import { readEstimateLock, type EstimateLockStatus } from '../draws/http-transport';
 import { previewStatusText, type Packet } from '../jobs/packet';
 import { sameJobSnapshot, type LocalRecord } from '../jobs/revision';
 import { ViewHead } from '../shell/AppShell';
 import { AcceptanceSelect } from './AcceptanceSelect';
 import { ContractBar, type ContractKeepControls } from './ContractBar';
-import { keepContractPaper, readContractStanding, type ContractStanding } from './contract-transport';
+import {
+  keepContractPaper,
+  readContractStanding,
+  readContractTemplates,
+  type ContractStanding,
+  type InstalledContractTemplate,
+} from './contract-transport';
 import { OwnerContractFacts } from '../draws/OwnerItemAdjustment.tsx';
 import { PacketPreview, type PacketView } from './PacketPreview';
 import { fetchPreviewPin, previewPacketDigest, previewPacketMatches, previewPinStep } from './preview-pin';
@@ -94,6 +101,12 @@ export function PreviewScreen({
   const [keepBusy, setKeepBusy] = useState(false);
   const [keepError, setKeepError] = useState<{ key: string; message: string; retryable: boolean } | null>(null);
   const keepRequestRef = useRef<{ key: string; projectName: string; requestId: string } | null>(null);
+  const [installedTemplates, setInstalledTemplates] = useState<InstalledContractTemplate[]>([]);
+  const [selectedTemplate, setSelectedTemplate] = useState<{ key: string; templateId: string } | null>(null);
+  const [templateInputsEdit, setTemplateInputsEdit] = useState<{ key: string; values: Record<string, string> } | null>(null);
+  const [committedTemplateInputs, setCommittedTemplateInputs] = useState<{ key: string; values: Record<string, string> } | null>(null);
+  const [cancellationChoice, setCancellationChoice] = useState<{ key: string; value: boolean | null } | null>(null);
+  const [renderedPdf, setRenderedPdf] = useState<{ key: string; name: string; base64: string } | null>(null);
   const { baseRevision, snapshot } = record;
 
   useEffect(() => { setRecordDraft(null); }, [jobId]);
@@ -114,9 +127,11 @@ export function PreviewScreen({
       refreshSavedCopy(),
       readEstimateLock(jobId),
       contractView ? readContractStanding(jobId) : Promise.resolve(null),
-    ]).then(([, lock, standingResult]) => {
+      contractView ? readContractTemplates() : Promise.resolve(null),
+    ]).then(([, lock, standingResult, templates]) => {
       if (!live) return;
       const contractStanding = standingResult && standingResult.ok ? standingResult.value : null;
+      if (templates !== null) setInstalledTemplates(templates);
       setVisit((previous) => ({
         jobId,
         lock,
@@ -175,6 +190,22 @@ export function PreviewScreen({
   const defaultProjectName = lock?.packet?.siteLabel?.trim() || pinned?.packet?.siteLabel?.trim() || snapshot.siteLabel.trim();
   const currentProjectName = projectNameEdit?.key === acceptanceKey ? projectNameEdit.value : defaultProjectName;
   const activePreviewProjectName = previewProjectName?.key === acceptanceKey ? previewProjectName.value : defaultProjectName;
+  const activeTemplateId = selectedTemplate?.key === acceptanceKey
+    && installedTemplates.some((item) => item.templateId === selectedTemplate.templateId)
+    ? selectedTemplate.templateId
+    : '';
+  const currentTemplateInputs = templateInputsEdit?.key === acceptanceKey ? templateInputsEdit.values : {};
+  const activeTemplateInputs = committedTemplateInputs?.key === acceptanceKey ? committedTemplateInputs.values : {};
+  const activeCancellationApplies = cancellationChoice?.key === acceptanceKey ? cancellationChoice.value : null;
+  const activeRenderedPdf = renderedPdf?.key === acceptanceKey ? renderedPdf : null;
+  const templateQueryKey = activeTemplateId
+    ? JSON.stringify({
+        templateId: activeTemplateId,
+        templateInputs: activeTemplateInputs,
+        cancellationNoticeApplies: activeCancellationApplies,
+        renderedPdfLen: activeRenderedPdf?.base64.length ?? 0,
+      })
+    : '';
   const checked = attempt?.key === currentVisit?.key && attempt?.revision === revision && (!needProposalPaper || attempt.proposalChecked);
 
   useEffect(() => {
@@ -201,22 +232,36 @@ export function PreviewScreen({
     ));
   }, [jobId, revision, lock?.locked, expectedKeptSha, acceptanceKey, expectedContractSha]);
 
+  const requestedPreviewKey = keptContract ? '' : `${activePreviewProjectName}::${templateQueryKey}`;
   const contractChecked = Boolean(
     currentVisit
     && contractPaperState
     && contractPaperState.visitKey === currentVisit.key
     && contractPaperState.acceptanceKey === acceptanceKey
     && contractPaperState.expectedContractSha === expectedContractSha
-    && (keptContract || contractPaperState.requestedProjectName === activePreviewProjectName),
+    && (keptContract || contractPaperState.requestedProjectName === requestedPreviewKey),
   );
 
   useEffect(() => {
     if (!composedContract || !standingReadyForUnkeptDraft || !currentVisit || !visitSettled || revision === null || !expectedDigest || !expectedKeptSha || contractChecked) return;
     let live = true;
-    const requestedProjectName = keptContract ? '' : activePreviewProjectName;
+    const requestedProjectName = requestedPreviewKey;
     const input = keptContract
       ? { jobId, revision, packetDigest: expectedDigest }
-      : { jobId, revision, packetDigest: expectedDigest, ...(requestedProjectName.trim() ? { projectName: requestedProjectName } : {}) };
+      : {
+          jobId,
+          revision,
+          packetDigest: expectedDigest,
+          ...(activePreviewProjectName.trim() ? { projectName: activePreviewProjectName } : {}),
+          ...(activeTemplateId
+            ? {
+                templateId: activeTemplateId,
+                ...(Object.keys(activeTemplateInputs).length ? { templateInputs: activeTemplateInputs } : {}),
+                ...(activeCancellationApplies !== null ? { cancellationNoticeApplies: activeCancellationApplies } : {}),
+                ...(activeRenderedPdf ? { renderedAgreementPdfBase64: activeRenderedPdf.base64 } : {}),
+              }
+            : {}),
+        };
     void readContractPaper(input).then((result) => {
       if (!live || !isCurrent(record)) return;
       let file: ContractPaperPreviewFile | null = null;
@@ -265,7 +310,8 @@ export function PreviewScreen({
     return () => { live = false; };
   }, [
     composedContract, standingReadyForUnkeptDraft, currentVisit, visitSettled, revision, expectedDigest, expectedKeptSha,
-    expectedContractSha, keptContract, acceptanceKey, activePreviewProjectName, contractChecked,
+    expectedContractSha, keptContract, acceptanceKey, activePreviewProjectName, requestedPreviewKey,
+    activeTemplateId, activeTemplateInputs, activeCancellationApplies, activeRenderedPdf, contractChecked,
     jobId, record, isCurrent,
   ]);
 
@@ -427,6 +473,14 @@ export function PreviewScreen({
       estimateRevision: revision,
       packetDigest: expectedDigest,
       ...(trimmed ? { projectName: trimmed } : {}),
+      ...(activeTemplateId
+        ? {
+            templateId: activeTemplateId,
+            ...(Object.keys(currentTemplateInputs).length ? { templateInputs: currentTemplateInputs } : {}),
+            ...(activeCancellationApplies !== null ? { cancellationNoticeApplies: activeCancellationApplies } : {}),
+            ...(activeRenderedPdf ? { renderedAgreementPdfBase64: activeRenderedPdf.base64 } : {}),
+          }
+        : {}),
     });
     if (!isCurrent(record)) return;
     setKeepBusy(false);
@@ -459,6 +513,52 @@ export function PreviewScreen({
     },
     onProjectNameCommit: commitProjectName,
     onKeep() { void handleKeepContract(); },
+    template: installedTemplates.length > 0 ? {
+      templates: installedTemplates,
+      selectedTemplateId: activeTemplateId,
+      onTemplateChange(templateId: string) {
+        setKeepError(null);
+        keepRequestRef.current = null;
+        setSelectedTemplate({ key: acceptanceKey, templateId });
+      },
+      templateInputs: currentTemplateInputs,
+      onTemplateInputChange(key: string, value: string) {
+        setKeepError(null);
+        keepRequestRef.current = null;
+        setTemplateInputsEdit((previous) => ({
+          key: acceptanceKey,
+          values: { ...(previous?.key === acceptanceKey ? previous.values : {}), [key]: value },
+        }));
+      },
+      onTemplateInputsCommit() {
+        setCommittedTemplateInputs({ key: acceptanceKey, values: currentTemplateInputs });
+      },
+      cancellationNoticeApplies: activeCancellationApplies,
+      onCancellationNoticeChange(value: boolean | null) {
+        setKeepError(null);
+        keepRequestRef.current = null;
+        setCancellationChoice({ key: acceptanceKey, value });
+      },
+      renderedPdfName: activeRenderedPdf?.name ?? null,
+      renderedPdfPageCount: displayedContractPaper?.originalTemplate?.renderedPageCount ?? 0,
+      onAttachRenderedPdf(file: File) {
+        setKeepError(null);
+        keepRequestRef.current = null;
+        void file.arrayBuffer().then((buffer) => {
+          setRenderedPdf({ key: acceptanceKey, name: file.name, base64: bytesToBase64(new Uint8Array(buffer)) });
+        });
+      },
+      onClearRenderedPdf() {
+        setKeepError(null);
+        keepRequestRef.current = null;
+        setRenderedPdf(null);
+      },
+      onDownloadFilledDocx() {
+        const docx = displayedContractPaper?.originalTemplate?.filledDocx;
+        if (docx) downloadContractDocument(docx);
+      },
+      preview: displayedContractPaper?.originalTemplate ?? null,
+    } : null,
   } : null;
 
   const canPrint = !condensedProposal && !useComposedContract && !heldContractBlocked && !!packet && !sampleContract;

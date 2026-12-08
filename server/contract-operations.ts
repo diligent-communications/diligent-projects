@@ -11,7 +11,8 @@ import {
 import { decodeBillDocument, DrawsRefusal, readAcceptedEstimatePacket, revisionedWrite, storeBillBytes, type DrawsContext } from './draws-operations.ts';
 import { drawsStoreFor, ownValue, sha256Bytes, type DrawsRecord } from './draws-store.ts';
 import { estimateLockState } from './estimate-lock.ts';
-import { finishProposalPaper, keepContractPaper, verifyKeptContractPaper } from './paper-operations.ts';
+import { contractTemplateIdPattern, maxRenderedAgreementPdfBytes } from './contract-template-store.ts';
+import { finishProposalPaper, keepContractPaper, parseProofOptions, parseTemplateInputs, verifyKeptContractPaper } from './paper-operations.ts';
 
 function acceptedEstimate(context: OperationContext, record: DrawsRecord | null, jobId: string): ContractAcceptance {
   const job = readJobOrThrow(context.store, jobId);
@@ -153,6 +154,11 @@ export const contractOperations: readonly OperationDefinition[] = [
           projectName: { type: 'string', maxLength: 200, description: 'Optional project name frozen on the kept contract. Defaults to the accepted site label when omitted or blank.' },
           additionalOwnerName: { type: 'string', maxLength: 200, description: 'Optional additional owner name printed on the signature block.' },
           includeAdditionalOwner: { type: 'boolean', description: 'Whether to print the optional additional owner signature line (defaults to true).' },
+          templateId: { type: 'string', pattern: contractTemplateIdPattern.source, description: 'Optional installed original contract template ID. Omit to keep the standard composed contract.' },
+          templateInputs: { type: 'object', description: 'Operator-confirmed explicit_input entries keyed by pin field key (for original-template keep).' },
+          cancellationNoticeApplies: { type: 'boolean', description: 'Operator confirmation on whether a statutory cancellation notice applies to this signing (must be false while no form is held).' },
+          proofOptions: { type: 'object', description: 'Optional proof-stage presentation choices: unusedRowMode, zeroAllowanceMode, signingBlankMode.' },
+          renderedAgreementPdfBase64: { type: 'string', maxLength: Math.ceil(maxRenderedAgreementPdfBytes / 3) * 4, description: 'Required when templateId is set: base64 multi-page US Letter PDF rendered from the filled original agreement.' },
         },
       ),
       required: ['jobId', 'baseRevision', 'requestId', 'estimateRevision', 'packetDigest'],
@@ -239,10 +245,18 @@ export const contractOperations: readonly OperationDefinition[] = [
           );
         }
 
+        const parsedInputs = parseTemplateInputs(input.templateInputs);
+        const parsedProof = parseProofOptions(input.proofOptions);
         const kept = keepContractPaper(context.store, jobId, entry, now, {
           ...(input.projectName !== undefined ? { projectName: input.projectName as string } : {}),
           ...(input.additionalOwnerName !== undefined ? { additionalOwnerName: input.additionalOwnerName as string } : {}),
           ...(input.includeAdditionalOwner !== undefined ? { includeAdditionalOwner: input.includeAdditionalOwner as boolean } : {}),
+          ...(input.templateId !== undefined ? { templateId: input.templateId as string } : {}),
+          ...(parsedInputs !== undefined ? { templateInputs: parsedInputs } : {}),
+          ...(input.cancellationNoticeApplies !== undefined ? { cancellationNoticeApplies: input.cancellationNoticeApplies as boolean } : {}),
+          ...(parsedProof !== undefined ? { proofOptions: parsedProof } : {}),
+          ...(input.renderedAgreementPdfBase64 !== undefined ? { renderedAgreementPdfBase64: input.renderedAgreementPdfBase64 as string } : {}),
+          today: context.today(),
         });
 
         const entries = book.acceptedPackets ?? [];
@@ -298,6 +312,7 @@ export const contractWorkflow: Workflow = {
   name: 'contract', operations: contractOperations, defaultRefusalStatus: 422,
   refusals: {
     unknown_document: 404,
+    contract_template_unavailable: 404,
     notice_form_unavailable: 409,
     estimate_not_accepted: 409,
     estimate_unlocked: 409,

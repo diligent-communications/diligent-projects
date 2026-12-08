@@ -16,7 +16,11 @@ export type PaperCommand =
   | { kind: 'logo'; x: number; y: number; width: number; height: number; logo: PaperLogo }
   /** An approved original page carried unchanged, with only its designated fields drawn in. */
   | { kind: 'form'; x: number; y: number; width: number; height: number; form: string; revision: string; sha256: string;
-      fields: readonly { name: string; value: string; x: number; y: number; size: number }[] };
+      fields: readonly { name: string; value: string; x: number; y: number; size: number }[] }
+  /** One lossless page of a rendered original-template contract agreement, carried verbatim with nothing drawn over it. */
+  | { kind: 'original-page'; x: number; y: number; width: number; height: number; title: string; templateSha256: string;
+      renderedPdfSha256: string; pageIndex: number; pageNumber: number; pageCount: number;
+      summary?: readonly { label: string; value: string }[]; signingBlanks?: readonly string[] };
 
 const margin = 28;
 const lineHeight = 14;

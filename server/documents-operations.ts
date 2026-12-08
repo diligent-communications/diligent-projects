@@ -4,6 +4,13 @@ import { baseRevisionField, invalid, OperationFailure, requestHash, requestIdFie
 import { listStatus, loadEntry, paperStatus, wordingStatus } from './documents-store.ts';
 import { noticeToCustomerForm } from '../src/documents/notice-form.ts';
 import { approvedFormState, formFacts, loadApprovedForm, maxApprovedFormBytes } from './approved-form-store.ts';
+import {
+  contractTemplateIdPattern,
+  listContractTemplates,
+  loadContractTemplate,
+  maxContractTemplateBytes,
+  removeContractTemplate,
+} from './contract-template-store.ts';
 
 const paper: FieldSchema = { type: 'string', enum: [...paperIds, exclusionsId], description: 'Paper or list ID.' };
 const revision = baseRevisionField('Documents revision from documents.wording_status.');
@@ -142,10 +149,81 @@ const loadForm: OperationDefinition = {
   },
 };
 
+const templateIdField: FieldSchema = {
+  type: 'string',
+  pattern: contractTemplateIdPattern.source,
+  description: 'Private original contract template ID installed in this workspace.',
+};
+
+const templateStatus: OperationDefinition = {
+  name: 'documents.template_status',
+  tool: 'documents_template_status',
+  access: 'read',
+  title: 'Read original contract template status',
+  description: 'List installed private original contract templates with verified SHA-256, structural counts, and field class counts. Raw template bytes and wording are never returned.',
+  app: 'Settings: Documents status',
+  appRoutes: [],
+  subject: 'contract templates',
+  revisioned: false,
+  idempotent: true,
+  destructive: false,
+  input: { properties: {}, required: [] },
+  run: (context) => ({ templates: listContractTemplates(context.store.directory) }),
+};
+
+const loadTemplate: OperationDefinition = {
+  name: 'documents.load_contract_template',
+  tool: 'documents_load_contract_template',
+  access: 'write',
+  title: 'Load an original contract template',
+  description: 'Load a private original DOCX contract template and its reviewed field pin into this install. Verifies exact SHA-256, byte length, paragraph/table counts, and whole-node tokens before saving; refuses mismatch without writing.',
+  app: 'Settings: Documents',
+  appRoutes: [],
+  subject: 'contract templates',
+  revisioned: false,
+  idempotent: true,
+  destructive: false,
+  input: {
+    properties: {
+      templateId: templateIdField,
+      pin: { type: 'object', description: 'Reviewed original-contract-pin/v1 field map naming templateSha256, structural counts, and pinned token addresses.' },
+      docxBase64: { type: 'string', maxLength: Math.ceil(maxContractTemplateBytes / 3) * 4, description: 'Original DOCX template bytes, base64 encoded.' },
+    },
+    required: ['templateId', 'pin', 'docxBase64'],
+  },
+  run: (context, input) => loadContractTemplate(
+    context.store.directory,
+    input.templateId as string,
+    input.pin,
+    input.docxBase64 as string,
+  ),
+};
+
+const removeTemplate: OperationDefinition = {
+  name: 'documents.remove_contract_template',
+  tool: 'documents_remove_contract_template',
+  access: 'write',
+  title: 'Remove an original contract template',
+  description: 'Remove an installed private original contract template from this install. Already-kept contract PDFs remain immutable.',
+  app: 'Settings: Documents',
+  appRoutes: [],
+  subject: 'contract templates',
+  revisioned: false,
+  idempotent: true,
+  destructive: true,
+  input: {
+    properties: { templateId: templateIdField },
+    required: ['templateId'],
+  },
+  run: (context, input) => removeContractTemplate(context.store.directory, input.templateId as string),
+};
+
 export const documentsWorkflow: Workflow = {
-  name: 'documents', operations: [status, read, load, remove, settings, formStatus, loadForm],
+  name: 'documents',
+  operations: [status, read, load, remove, settings, formStatus, loadForm, templateStatus, loadTemplate, removeTemplate],
   refusals: {
     wording_not_loaded: 404, waiver_text_invalid: 422, contract_text_invalid: 422, wording_save_busy: 423,
     approved_form_unverified: 422, approved_form_save_busy: 423, notice_form_unavailable: 409,
+    contract_template_unverified: 422, contract_template_save_busy: 423, contract_template_unavailable: 404,
   },
 };

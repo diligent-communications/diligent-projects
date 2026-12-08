@@ -42,6 +42,20 @@ export type RecordSignedRequest = SignedCopy & {
   signedOn: string;
 };
 
+import type { OriginalTemplateProofOptions } from '../documents/original-contract-template.ts';
+
+export type InstalledContractTemplate = {
+  templateId: string;
+  title: string;
+  templateSha256: string;
+  templateByteLength: number;
+  bodyParagraphs: number;
+  tables: number;
+  places: number;
+  state: 'verified' | 'unverified' | 'unreadable';
+  reason?: string;
+};
+
 export type KeepContractRequest = {
   jobId: string;
   baseRevision: number;
@@ -49,6 +63,11 @@ export type KeepContractRequest = {
   estimateRevision: number;
   packetDigest: string;
   projectName?: string;
+  templateId?: string;
+  templateInputs?: Record<string, string>;
+  cancellationNoticeApplies?: boolean;
+  proofOptions?: OriginalTemplateProofOptions;
+  renderedAgreementPdfBase64?: string;
 };
 
 export type KeptContractResult = {
@@ -69,6 +88,20 @@ function refused(code: string, message: string): Outcome<never> {
 
 function fromAnswer(answer: { ok: false; error: { code: string; message: string } }): Outcome<never> {
   return refused(answer.error.code, answer.error.message);
+}
+
+export async function readContractTemplates(fetcher?: typeof fetch): Promise<InstalledContractTemplate[]> {
+  const answer = await callDrawsOperation('documents.template_status', {}, fetcher);
+  if (!answer.ok) return [];
+  const result = answer.result as { templates?: unknown } | null;
+  if (!Array.isArray(result?.templates)) return [];
+  return result.templates.filter((item): item is InstalledContractTemplate => (
+    Boolean(item)
+    && typeof item === 'object'
+    && typeof (item as InstalledContractTemplate).templateId === 'string'
+    && typeof (item as InstalledContractTemplate).title === 'string'
+    && (item as InstalledContractTemplate).state === 'verified'
+  ));
 }
 
 export async function readContractStanding(jobId: string, fetcher?: typeof fetch): Promise<Outcome<ContractStanding>> {
