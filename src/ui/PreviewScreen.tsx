@@ -10,7 +10,7 @@ import { sameJobSnapshot, type LocalRecord } from '../jobs/revision';
 import { ViewHead } from '../shell/AppShell';
 import { AcceptanceSelect } from './AcceptanceSelect';
 import { ContractBar, type ContractKeepControls } from './ContractBar';
-import { useHostedSessionMode } from './HostedAuthGate.tsx';
+import { getHostedRuntimeStatus } from './hosted-session.ts';
 import {
   keepContractPaper,
   readContractStanding,
@@ -195,7 +195,8 @@ export function templatePreviewQueryKey(input: {
 export function PreviewScreen({
   record, unsavedEdit, loadRefreshSettled, refreshSavedCopy, isCurrent, onPin, view, onViewChange, onDownloadProposal, onDownloadContract, templateDraftStorage,
 }: PreviewProps) {
-  const originalTemplateEnabled = useHostedSessionMode() === 'local';
+  const runtime = getHostedRuntimeStatus();
+  const originalTemplateEnabled = runtime.kind === 'active' && runtime.mode === 'local';
   const jobId = record.snapshot.jobId;
   const [fallbackDraftStorage] = useState<ContractTemplateDraftStorage>(() => browserContractTemplateDraftStorage());
   const draftStorage = templateDraftStorage ?? fallbackDraftStorage;
