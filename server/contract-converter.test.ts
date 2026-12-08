@@ -7,7 +7,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { inflateSync } from 'node:zlib';
-import { pinSyntheticNoticeForm } from '../checks/approved-form-fixture.ts';
+import { pinSyntheticNoticeForm, syntheticEdgeContentNoticeFormPdf } from '../checks/approved-form-fixture.ts';
+import { noticeToCustomerForm } from '../src/documents/notice-form.ts';
 import { syntheticContractBusiness, syntheticContractWording } from '../checks/contract-paper-fixture.ts';
 import {
   syntheticOriginalContractTemplate,
@@ -104,6 +105,357 @@ function readPdfPages(bytes: Uint8Array) {
   });
 }
 
+type Matrix6 = [number, number, number, number, number, number];
+type Box4 = [number, number, number, number];
+
+type DecodedPdfTextDraw = {
+  text: string;
+  source: 'page' | 'xobject';
+  xobjectName?: string;
+  paintOrder: number;
+  x: number;
+  y: number;
+  fontSizePt: number;
+  box: Box4;
+};
+
+type DecodedPdfXObjectDraw = {
+  name: string;
+  paintOrder: number;
+  ctm: Matrix6;
+  sourceBox: Box4;
+  pageBox: Box4;
+  rawStreamBytes: Uint8Array;
+};
+
+type DecodedPdfPageGeometry = {
+  mediaBox: Box4;
+  xobjects: DecodedPdfXObjectDraw[];
+  texts: DecodedPdfTextDraw[];
+};
+
+function multiplyMatrix(a: Matrix6, b: Matrix6): Matrix6 {
+  // PDF row-vector concatenation: p' = p * b * a (when `b` is concatenated onto current CTM `a`).
+  return [
+    b[0] * a[0] + b[1] * a[2],
+    b[0] * a[1] + b[1] * a[3],
+    b[2] * a[0] + b[3] * a[2],
+    b[2] * a[1] + b[3] * a[3],
+    b[4] * a[0] + b[5] * a[2] + a[4],
+    b[4] * a[1] + b[5] * a[3] + a[5],
+  ];
+}
+
+function transformPoint(m: Matrix6, x: number, y: number): [number, number] {
+  return [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
+}
+
+function transformBox(m: Matrix6, [x0, y0, x1, y1]: Box4): Box4 {
+  const corners = [
+    transformPoint(m, x0, y0),
+    transformPoint(m, x1, y0),
+    transformPoint(m, x0, y1),
+    transformPoint(m, x1, y1),
+  ];
+  return [
+    Math.min(...corners.map((c) => c[0])),
+    Math.min(...corners.map((c) => c[1])),
+    Math.max(...corners.map((c) => c[0])),
+    Math.max(...corners.map((c) => c[1])),
+  ];
+}
+
+function boxesOverlap(a: Box4, b: Box4, epsilon = 0.01): boolean {
+  return a[0] < b[2] - epsilon && a[2] > b[0] + epsilon && a[1] < b[3] - epsilon && a[3] > b[1] + epsilon;
+}
+
+type StreamToken =
+  | { kind: 'num'; value: number }
+  | { kind: 'name'; value: string }
+  | { kind: 'str'; value: string }
+  | { kind: 'arr'; items: StreamToken[] }
+  | { kind: 'op'; value: string };
+
+function tokenizePdfContent(content: string): StreamToken[] {
+  const tokens: StreamToken[] = [];
+  let pos = 0;
+  const len = content.length;
+  const isWs = (c: number) => c === 0 || c === 9 || c === 10 || c === 12 || c === 13 || c === 32;
+  const isDelim = (c: number) => c === 40 || c === 41 || c === 60 || c === 62 || c === 91 || c === 93 || c === 123 || c === 125 || c === 47 || c === 37;
+
+  const skipWs = () => {
+    while (pos < len) {
+      const c = content.charCodeAt(pos);
+      if (isWs(c)) pos += 1;
+      else if (c === 37) {
+        while (pos < len && content.charCodeAt(pos) !== 10 && content.charCodeAt(pos) !== 13) pos += 1;
+      } else break;
+    }
+  };
+
+  const readToken = (): StreamToken | null => {
+    skipWs();
+    if (pos >= len) return null;
+    const c = content.charCodeAt(pos);
+    if (c === 40) {
+      pos += 1;
+      let out = '';
+      let depth = 1;
+      while (pos < len) {
+        const ch = content.charCodeAt(pos++);
+        if (ch === 92) {
+          const next = content.charCodeAt(pos++);
+          if (next === 110) out += '\n';
+          else if (next === 114) out += '\r';
+          else if (next === 116) out += '\t';
+          else if (next >= 48 && next <= 55) {
+            let oct = next - 48;
+            for (let k = 0; k < 2 && pos < len && content.charCodeAt(pos) >= 48 && content.charCodeAt(pos) <= 55; k += 1) {
+              oct = oct * 8 + content.charCodeAt(pos++) - 48;
+            }
+            out += String.fromCharCode(oct & 0xff);
+          } else {
+            out += String.fromCharCode(next);
+          }
+          continue;
+        }
+        if (ch === 40) depth += 1;
+        if (ch === 41 && --depth === 0) return { kind: 'str', value: out };
+        out += String.fromCharCode(ch);
+      }
+      return { kind: 'str', value: out };
+    }
+    if (c === 60 && content.charCodeAt(pos + 1) === 60) {
+      pos += 2;
+      return { kind: 'op', value: '<<' };
+    }
+    if (c === 62 && content.charCodeAt(pos + 1) === 62) {
+      pos += 2;
+      return { kind: 'op', value: '>>' };
+    }
+    if (c === 60) {
+      pos += 1;
+      let hex = '';
+      while (pos < len && content.charCodeAt(pos) !== 62) {
+        const ch = content[pos++]!;
+        if (/[0-9A-Fa-f]/.test(ch)) hex += ch;
+      }
+      pos += 1;
+      if (hex.length % 2) hex += '0';
+      let out = '';
+      for (let i = 0; i < hex.length; i += 2) out += String.fromCharCode(parseInt(hex.slice(i, i + 2), 16));
+      return { kind: 'str', value: out };
+    }
+    if (c === 91) {
+      pos += 1;
+      const items: StreamToken[] = [];
+      for (;;) {
+        skipWs();
+        if (pos >= len || content.charCodeAt(pos) === 93) {
+          pos += 1;
+          return { kind: 'arr', items };
+        }
+        const item = readToken();
+        if (!item) break;
+        items.push(item);
+      }
+      return { kind: 'arr', items };
+    }
+    if (c === 47) {
+      pos += 1;
+      const start = pos;
+      while (pos < len && !isWs(content.charCodeAt(pos)) && !isDelim(content.charCodeAt(pos))) pos += 1;
+      return { kind: 'name', value: content.slice(start, pos) };
+    }
+    const start = pos;
+    while (pos < len && !isWs(content.charCodeAt(pos)) && !isDelim(content.charCodeAt(pos))) pos += 1;
+    const word = content.slice(start, pos);
+    if (/^[+-]?(\d+\.?\d*|\.\d+)$/.test(word)) return { kind: 'num', value: Number(word) };
+    return { kind: 'op', value: word };
+  };
+
+  for (;;) {
+    const tok = readToken();
+    if (!tok) break;
+    tokens.push(tok);
+  }
+  return tokens;
+}
+
+/**
+ * Decode every page of a real emitted PDF: resolves page /Contents and all Form XObjects, executes graphics-state
+ * matrices (`q`/`Q`/`cm`) and text positioning (`BT`/`Tf`/`Tm`/`Td`/`TD`/`Tj`/`TJ`/`Do`) in paint order, and returns
+ * exact page-space coordinates and bounding boxes for every drawn text run and Form XObject.
+ */
+function decodeEmittedPdfGeometry(bytes: Uint8Array): DecodedPdfPageGeometry[] {
+  const file = new PdfFile(bytes, inflate);
+  const root = file.dict(file.trailer.entries.get('Root'), 'Catalog');
+  const pagesDict = file.dict(root.entries.get('Pages'), 'Pages');
+  const kids = file.resolve(pagesDict.entries.get('Kids')) as { items: PdfValue[] };
+
+  return kids.items.map((kid) => {
+    const page = file.dict(kid, 'Page');
+    const mediaBox = (file.resolve(page.entries.get('MediaBox')) as { items: { value: number }[] }).items.map((i) => i.value) as Box4;
+    const contents = page.entries.get('Contents') as { num: number };
+    const stream = file.object(contents.num);
+    const pageContent = latin1(file.decode(stream.value, stream.stream!));
+    const resources = file.resolve(page.entries.get('Resources'));
+    const xobjMap = new Map<string, { bbox: Box4; matrix: Matrix6; rawStreamBytes: Uint8Array; decodedContent: string }>();
+    if (resources?.kind === 'dict') {
+      const xobjs = file.resolve(resources.entries.get('XObject'));
+      if (xobjs?.kind === 'dict') {
+        for (const [name, ref] of xobjs.entries) {
+          if (ref.kind !== 'ref') continue;
+          const obj = file.object(ref.num);
+          if (obj.value.kind !== 'dict' || !obj.stream) continue;
+          const subtype = obj.value.entries.get('Subtype');
+          if (subtype?.kind !== 'name' || subtype.value !== 'Form') continue;
+          const bboxVal = file.resolve(obj.value.entries.get('BBox')) as { items: { value: number }[] } | undefined;
+          const bbox = (bboxVal?.items.map((i) => i.value) ?? [0, 0, 612, 792]) as Box4;
+          const matVal = file.resolve(obj.value.entries.get('Matrix')) as { items: { value: number }[] } | undefined;
+          const matrix = (matVal?.items.map((i) => i.value) ?? [1, 0, 0, 1, 0, 0]) as Matrix6;
+          xobjMap.set(name, {
+            bbox,
+            matrix,
+            rawStreamBytes: obj.stream,
+            decodedContent: latin1(file.decode(obj.value, obj.stream)),
+          });
+        }
+      }
+    }
+
+    const xobjects: DecodedPdfXObjectDraw[] = [];
+    const texts: DecodedPdfTextDraw[] = [];
+    let paintOrder = 0;
+
+    const walk = (content: string, initialCtm: Matrix6, source: 'page' | 'xobject', xobjectName?: string) => {
+      const tokens = tokenizePdfContent(content);
+      const stack: Matrix6[] = [];
+      let ctm: Matrix6 = [...initialCtm];
+      let tm: Matrix6 = [1, 0, 0, 1, 0, 0];
+      let tlm: Matrix6 = [1, 0, 0, 1, 0, 0];
+      let fontSize = 10;
+      let leading = 0;
+      let operands: StreamToken[] = [];
+
+      const recordText = (value: string) => {
+        if (!value.trim()) return;
+        const combined = multiplyMatrix(ctm, tm);
+        const [x, y] = transformPoint(combined, 0, 0);
+        const scaleY = Math.hypot(combined[2], combined[3]);
+        const scaleX = Math.hypot(combined[0], combined[1]);
+        const effSize = fontSize * scaleY;
+        const estWidth = Math.max(1, value.length * fontSize * 0.48 * scaleX);
+        paintOrder += 1;
+        texts.push({
+          text: value,
+          source,
+          ...(xobjectName ? { xobjectName } : {}),
+          paintOrder,
+          x,
+          y,
+          fontSizePt: effSize,
+          box: [x, y - effSize * 0.22, x + estWidth, y + effSize * 0.72],
+        });
+      };
+
+      for (const tok of tokens) {
+        if (tok.kind !== 'op') {
+          operands.push(tok);
+          continue;
+        }
+        const op = tok.value;
+        const nums = () => operands.filter((o): o is Extract<StreamToken, { kind: 'num' }> => o.kind === 'num').map((o) => o.value);
+        switch (op) {
+          case 'q':
+            stack.push([...ctm]);
+            break;
+          case 'Q':
+            ctm = stack.pop() ?? [...initialCtm];
+            break;
+          case 'cm': {
+            const n = nums();
+            if (n.length === 6) ctm = multiplyMatrix(ctm, n as Matrix6);
+            break;
+          }
+          case 'BT':
+            tm = [1, 0, 0, 1, 0, 0];
+            tlm = [1, 0, 0, 1, 0, 0];
+            break;
+          case 'Tf': {
+            const n = nums();
+            if (n.length >= 1) fontSize = n[n.length - 1]!;
+            break;
+          }
+          case 'TL': {
+            const n = nums();
+            if (n.length >= 1) leading = n[0]!;
+            break;
+          }
+          case 'Tm': {
+            const n = nums();
+            if (n.length === 6) {
+              tm = n as Matrix6;
+              tlm = [...tm];
+            }
+            break;
+          }
+          case 'Td':
+          case 'TD': {
+            const n = nums();
+            if (n.length >= 2) {
+              const [tx, ty] = [n[n.length - 2]!, n[n.length - 1]!];
+              if (op === 'TD') leading = -ty;
+              tlm = multiplyMatrix(tlm, [1, 0, 0, 1, tx, ty]);
+              tm = [...tlm];
+            }
+            break;
+          }
+          case 'T*':
+            tlm = multiplyMatrix(tlm, [1, 0, 0, 1, 0, -leading]);
+            tm = [...tlm];
+            break;
+          case 'Tj': {
+            const str = operands.find((o): o is Extract<StreamToken, { kind: 'str' }> => o.kind === 'str');
+            if (str) recordText(str.value);
+            break;
+          }
+          case 'TJ': {
+            const arr = operands.find((o): o is Extract<StreamToken, { kind: 'arr' }> => o.kind === 'arr');
+            if (arr) {
+              const joined = arr.items.filter((i): i is Extract<StreamToken, { kind: 'str' }> => i.kind === 'str').map((i) => i.value).join('');
+              recordText(joined);
+            }
+            break;
+          }
+          case 'Do': {
+            const nameTok = operands.find((o): o is Extract<StreamToken, { kind: 'name' }> => o.kind === 'name');
+            if (nameTok && xobjMap.has(nameTok.value)) {
+              const xobj = xobjMap.get(nameTok.value)!;
+              const childCtm = multiplyMatrix(ctm, xobj.matrix);
+              paintOrder += 1;
+              xobjects.push({
+                name: nameTok.value,
+                paintOrder,
+                ctm: childCtm,
+                sourceBox: xobj.bbox,
+                pageBox: transformBox(childCtm, xobj.bbox),
+                rawStreamBytes: xobj.rawStreamBytes,
+              });
+              walk(xobj.decodedContent, childCtm, 'xobject', nameTok.value);
+            }
+            break;
+          }
+        }
+        operands = [];
+      }
+    };
+
+    walk(pageContent, [1, 0, 0, 1, 0, 0], 'page');
+    return { mediaBox, xobjects, texts };
+  });
+}
+
 function span(text: string, x0: number, y0: number, x1: number, y1: number, overrides: Partial<PdfEvidenceSpan> = {}): PdfEvidenceSpan {
   return {
     text,
@@ -124,6 +476,7 @@ function synthesizeConverterPayload(
   pin: OriginalContractTemplatePin,
   report: TemplateReadinessReport,
   options?: {
+    edgeContent?: boolean;
     mutateEvidence?: (evidence: {
       schema: typeof renderedPdfTextEvidenceSchema;
       renderedPdfSha256: string;
@@ -192,6 +545,15 @@ function synthesizeConverterPayload(
     Array.from({ length: pageCount }, (_, idx) => ({
       heading: `CHECKED AGREEMENT PAGE ${idx + 1} OF ${pageCount}`,
       lines: [`Synthetic verified agreement body page ${idx + 1}`],
+      ...(options?.edgeContent
+        ? {
+            extraOps: [
+              'q 1 g 0 0 612 792 re f Q',
+              `BT /F1 8 Tf 10 781 Td (EDGE-TOP-AGREEMENT-PAGE-${idx + 1}) Tj ET`,
+              `BT /F1 8 Tf 10 6 Td (EDGE-BOTTOM-AGREEMENT-PAGE-${idx + 1}) Tj ET`,
+            ],
+          }
+        : {}),
     })),
   );
   const renderedPdfSha256 = sha(pdfBytes);
@@ -251,7 +613,7 @@ function synthesizeConverterPayload(
 
 function setupAcceptedJob(
   t: TestContext,
-  options?: { loadTerms?: boolean; loadDefectNotice?: boolean; sampleDefectNotice?: boolean; loadNoticeForm?: boolean },
+  options?: { loadTerms?: boolean; loadDefectNotice?: boolean; sampleDefectNotice?: boolean; loadNoticeForm?: boolean; noticeFormBytes?: Uint8Array },
 ) {
   const directory = mkdtempSync(join(tmpdir(), 'projects-converter-test-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -261,7 +623,7 @@ function setupAcceptedJob(
   const call = (name: string, input: Record<string, unknown> = {}) =>
     runOperation(store, name, input, actor, clockNow, clockToday);
 
-  const formPin = pinSyntheticNoticeForm(t);
+  const formPin = pinSyntheticNoticeForm(t, options?.noticeFormBytes);
   const settings = ok<{ revision: number }>(call('billing.get_settings'));
   ok(call('billing.update_settings', { baseRevision: settings.revision, requestId: 'biz', business: syntheticContractBusiness }));
 
@@ -783,7 +1145,9 @@ test('local HTTP API paper.contract runs end-to-end verified working preview, pr
   assert.ok(agreementPages >= 1);
   for (let i = 0; i < agreementPages; i += 1) {
     assert.match(pages[i]!.content, /\/OF\d+ Do/, `page ${i + 1} imports actual verified agreement page XObject`);
-    assert.doesNotMatch(pages[i]!.content, /WORKING PREVIEW - NOT FOR KEEP OR SIGNING/);
+    assert.match(pages[i]!.content, /DRAFT WORKING PREVIEW - NOT FOR KEEP OR SIGNING/, `page ${i + 1} carries working preview warning frame`);
+    assert.match(pages[i]!.content, /Draft working preview - not for signature/, `page ${i + 1} carries not-for-signature footer`);
+    assert.match(pages[i]!.content, new RegExp(`Working preview / ${i + 1} of ${pages.length}`));
   }
   const defectPage = pages[agreementPages]!;
   assert.match(defectPage.content, /Construction defect notice/);
@@ -791,6 +1155,9 @@ test('local HTTP API paper.contract runs end-to-end verified working preview, pr
   assert.match(defectPage.content, new RegExp(`Construction defect notice / ${agreementPages + 1} of ${pages.length}`));
   const lniPage = pages[agreementPages + 1]!;
   assert.match(lniPage.content, /\/OF\d+ Do/, 'original L&I agency form page is imported verbatim');
+  assert.match(lniPage.content, /DRAFT WORKING PREVIEW - NOT FOR KEEP OR SIGNING/, 'L&I page carries working preview warning frame');
+  assert.match(lniPage.content, /Draft working preview - not for signature/, 'L&I page carries not-for-signature footer');
+  assert.match(lniPage.content, new RegExp(`Notice to Customer / ${agreementPages + 2} of ${pages.length}`));
   assert.ok(lniPage.content.includes(syntheticContractBusiness.name), 'authorized business name filled on L&I page');
   assert.ok(lniPage.content.includes(syntheticContractBusiness.contractorRegistrationNumber!), 'authorized contractor registration filled on L&I page');
   assert.ok(lniPage.content.includes('30,000.00'), 'authorized bare bond amount filled on L&I page');
@@ -1049,10 +1416,370 @@ test('verified working preview keeps L&I notice page as a safe placeholder when 
 
   const pages = readPdfPages(Buffer.from(result.bytesBase64, 'base64'));
   const n = result.originalTemplate.renderedPageCount;
-  // Checked agreement pages still import cleanly...
+  // Checked agreement pages still import cleanly with SAMPLE working preview framing...
   assert.match(pages[0]!.content, /\/OF\d+ Do/);
+  assert.match(pages[0]!.content, /SAMPLE WORKING PREVIEW - NOT FOR KEEP OR SIGNING/);
+  assert.match(pages[0]!.content, /Sample working preview - not for signature/);
   // ...while the L&I page stays a safe placeholder because sample defect notice wording is loaded!
   const lniPage = pages[n + 1]!;
   assert.match(lniPage.content, /SAMPLE PLACEHOLDER - NOT THE AGENCY FORM/);
   assert.doesNotMatch(lniPage.content, /\/OF\d+ Do/);
+});
+
+test('verified working preview frames imported agreement pages and filled approved Notice to Customer outside edge-to-edge content without clipping or altering source bytes', async (t) => {
+  const edgeFormBytes = syntheticEdgeContentNoticeFormPdf();
+  const ctx = setupAcceptedJob(t, {
+    loadTerms: true,
+    loadDefectNotice: true,
+    loadNoticeForm: true,
+    noticeFormBytes: edgeFormBytes,
+  });
+
+  let syntheticAgreementPdfBytes: Uint8Array | null = null;
+  const contractConverter = createServerContractConverter({
+    codecs: nodeContractConverterCodecs,
+    transport: async (req) => {
+      const base = ok<{ originalTemplate: { report: TemplateReadinessReport } }>(ctx.call('paper.contract', {
+        jobId: ctx.jobId,
+        preview: true,
+        templateId: 'sample-remodel-contract-v1',
+        templateInputs: ctx.explicitInputs,
+        cancellationNoticeApplies: false,
+      }));
+      const synth = synthesizeConverterPayload(req.body, ctx.pin, base.originalTemplate.report, { edgeContent: true });
+      syntheticAgreementPdfBytes = synth.pdfBytes;
+      return { status: 200, contentType: 'application/json', bodyText: JSON.stringify(synth.envelope) };
+    },
+  });
+
+  const server = createServer((req, res) => {
+    void handleApi(ctx.store, req, res, { contractConverter });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const port = (server.address() as { port: number }).port;
+  const origin = `http://127.0.0.1:${port}`;
+
+  const diskBefore = snapshotDataDir(ctx.directory);
+  const res = await fetch(`${origin}/api/operations/paper.contract`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      actor,
+      input: {
+        jobId: ctx.jobId,
+        preview: true,
+        templateId: 'sample-remodel-contract-v1',
+        templateInputs: ctx.explicitInputs,
+        cancellationNoticeApplies: false,
+      },
+    }),
+  });
+  assert.equal(res.status, 200);
+  const answer = (await res.json()) as OperationAnswer;
+  const result = ok<PaperFile & {
+    kept: boolean;
+    source: { status: string };
+    readiness: { customerReady: boolean; issues: string[] };
+    originalTemplate: { pdfVerification: string; renderedPageCount: number; keepEligible: boolean };
+  }>(answer);
+  assert.equal(result.kept, false);
+  assert.equal(result.source.status, 'working');
+  assert.equal(result.readiness.customerReady, false);
+  assert.equal(result.originalTemplate.pdfVerification, 'verified_working_preview');
+  assert.equal(result.originalTemplate.keepEligible, false);
+  assert.deepEqual(snapshotDataDir(ctx.directory), diskBefore, 'verified working preview writes zero files');
+
+  const emittedPdfBytes = new Uint8Array(Buffer.from(result.bytesBase64, 'base64'));
+  const decodedPages = decodeEmittedPdfGeometry(emittedPdfBytes);
+  const agreementCount = result.originalTemplate.renderedPageCount;
+  assert.ok(agreementCount >= 1);
+
+  // Extract raw source stream bytes from both source PDFs to verify verbatim XObject stream preservation.
+  const sourceAgreementFile = new PdfFile(syntheticAgreementPdfBytes!, inflate);
+  const sourceAgreementKids = (sourceAgreementFile.resolve(
+    sourceAgreementFile.dict(
+      sourceAgreementFile.dict(sourceAgreementFile.trailer.entries.get('Root'), 'Root').entries.get('Pages'),
+      'Pages',
+    ).entries.get('Kids'),
+  ) as { items: PdfValue[] }).items;
+  const sourceFormFile = new PdfFile(edgeFormBytes, inflate);
+  const sourceFormKids = (sourceFormFile.resolve(
+    sourceFormFile.dict(
+      sourceFormFile.dict(sourceFormFile.trailer.entries.get('Root'), 'Root').entries.get('Pages'),
+      'Pages',
+    ).entries.get('Kids'),
+  ) as { items: PdfValue[] }).items;
+  const sourceFormStreamBytes = sourceFormFile.object(
+    (sourceFormFile.dict(sourceFormKids[0], 'Page').entries.get('Contents') as { num: number }).num,
+  ).stream!;
+
+  const assertBoxInside = (inner: Box4, outer: Box4, label: string) => {
+    assert.ok(
+      inner[0] >= outer[0] - 0.5 && inner[1] >= outer[1] - 0.5 && inner[2] <= outer[2] + 0.5 && inner[3] <= outer[3] + 0.5,
+      `${label} box [${inner.map((n) => n.toFixed(2)).join(', ')}] must stay inside [${outer.map((n) => n.toFixed(2)).join(', ')}]`,
+    );
+  };
+
+  // 1. Every imported agreement page carries readable working draft & not-for-signature framing AFTER /OFn Do,
+  //    strictly outside the proportionately contained source page content with zero clipping and verbatim source stream bytes.
+  for (let i = 0; i < agreementCount; i += 1) {
+    const page = decodedPages[i]!;
+    assert.deepEqual(page.mediaBox, [0, 0, 612, 792]);
+    assert.equal(page.xobjects.length, 1, `agreement page ${i + 1} imports one Form XObject`);
+    const xobj = page.xobjects[0]!;
+    const sourceAgreementStream = sourceAgreementFile.object(
+      (sourceAgreementFile.dict(sourceAgreementKids[i], 'Page').entries.get('Contents') as { num: number }).num,
+    ).stream!;
+    assert.deepEqual(xobj.rawStreamBytes, sourceAgreementStream, `agreement page ${i + 1} XObject stream is verbatim source bytes`);
+
+    // Proportionate uniform containment inside US Letter mediaBox.
+    assert.ok(xobj.ctm[0] > 0.85 && xobj.ctm[0] < 1, `agreement page ${i + 1} is proportionately contained (${xobj.ctm[0]})`);
+    assert.ok(Math.abs(xobj.ctm[0] - xobj.ctm[3]) < 1e-4, 'uniform X/Y scale preserves aspect ratio');
+    assertBoxInside(xobj.pageBox, page.mediaBox, `agreement page ${i + 1} XObject`);
+
+    const topWarning = page.texts.find((d) => d.source === 'page' && /DRAFT WORKING PREVIEW - NOT FOR KEEP OR SIGNING/.test(d.text));
+    const bottomWarning = page.texts.find((d) => d.source === 'page' && /not for signature/i.test(d.text));
+    assert.ok(topWarning, `agreement page ${i + 1} must render a readable DRAFT working/not-for-signing header in the PDF`);
+    assert.ok(bottomWarning, `agreement page ${i + 1} must render a readable not-for-signature footer in the PDF`);
+    assert.ok(topWarning.paintOrder > xobj.paintOrder, `agreement page ${i + 1} top warning paints AFTER imported Form XObject`);
+    assert.ok(bottomWarning.paintOrder > xobj.paintOrder, `agreement page ${i + 1} bottom warning paints AFTER imported Form XObject`);
+    assert.ok(topWarning.fontSizePt >= 7.5 && bottomWarning.fontSizePt >= 7.5, 'warning text is legible');
+    assertBoxInside(topWarning.box, page.mediaBox, `agreement page ${i + 1} top warning`);
+    assertBoxInside(bottomWarning.box, page.mediaBox, `agreement page ${i + 1} bottom warning`);
+    assert.equal(boxesOverlap(topWarning.box, xobj.pageBox), false, `agreement page ${i + 1} top warning stays outside source page box`);
+    assert.equal(boxesOverlap(bottomWarning.box, xobj.pageBox), false, `agreement page ${i + 1} bottom warning stays outside source page box`);
+
+    // Original agreement content AND edge-to-edge content remain present, legible, unclipped, and disjoint from warnings.
+    const heading = page.texts.find((d) => d.source === 'xobject' && d.text.includes(`CHECKED AGREEMENT PAGE ${i + 1} OF ${agreementCount}`));
+    const edgeTop = page.texts.find((d) => d.source === 'xobject' && d.text.includes(`EDGE-TOP-AGREEMENT-PAGE-${i + 1}`));
+    const edgeBottom = page.texts.find((d) => d.source === 'xobject' && d.text.includes(`EDGE-BOTTOM-AGREEMENT-PAGE-${i + 1}`));
+    assert.ok(heading && edgeTop && edgeBottom, `agreement page ${i + 1} retains heading and edge content`);
+    for (const contentDraw of [heading, edgeTop, edgeBottom]) {
+      assert.ok(contentDraw.fontSizePt >= 7, 'contained original text remains legible');
+      assertBoxInside(contentDraw.box, xobj.pageBox, `agreement page ${i + 1} ${contentDraw.text}`);
+      assertBoxInside(contentDraw.box, page.mediaBox, `agreement page ${i + 1} ${contentDraw.text} mediaBox`);
+      assert.equal(boxesOverlap(contentDraw.box, topWarning.box), false, `no overlap between ${contentDraw.text} and top warning`);
+      assert.equal(boxesOverlap(contentDraw.box, bottomWarning.box), false, `no overlap between ${contentDraw.text} and bottom warning`);
+    }
+  }
+
+  // 2. The filled approved Notice to Customer page carries the same working preview frame outside edge-to-edge form
+  //    content, keeps the source form stream verbatim, and aligns every authorized filled field inside its scaled widget.
+  const lniPage = decodedPages[agreementCount + 1]!;
+  assert.deepEqual(lniPage.mediaBox, [0, 0, 612, 792]);
+  assert.equal(lniPage.xobjects.length, 1, 'L&I Notice to Customer page imports one Form XObject');
+  const formXobj = lniPage.xobjects[0]!;
+  assert.deepEqual(formXobj.rawStreamBytes, sourceFormStreamBytes, 'L&I form XObject stream is verbatim source bytes');
+  assert.ok(formXobj.ctm[0] > 0.85 && formXobj.ctm[0] < 1, `L&I form page is proportionately contained (${formXobj.ctm[0]})`);
+  assert.ok(Math.abs(formXobj.ctm[0] - formXobj.ctm[3]) < 1e-4, 'L&I form uniform scale preserves aspect ratio');
+  assertBoxInside(formXobj.pageBox, lniPage.mediaBox, 'L&I form XObject');
+
+  const formTopWarning = lniPage.texts.find((d) => d.source === 'page' && /DRAFT WORKING PREVIEW - NOT FOR KEEP OR SIGNING/.test(d.text));
+  const formBottomWarning = lniPage.texts.find((d) => d.source === 'page' && /not for signature/i.test(d.text));
+  assert.ok(formTopWarning, 'L&I Notice to Customer page must render a readable DRAFT working/not-for-signing header');
+  assert.ok(formBottomWarning, 'L&I Notice to Customer page must render a readable not-for-signature footer');
+  assert.ok(formTopWarning.paintOrder > formXobj.paintOrder, 'L&I top warning paints AFTER imported form Form XObject');
+  assert.ok(formBottomWarning.paintOrder > formXobj.paintOrder, 'L&I bottom warning paints AFTER imported form Form XObject');
+  assert.equal(boxesOverlap(formTopWarning.box, formXobj.pageBox), false, 'L&I top warning stays outside source form box');
+  assert.equal(boxesOverlap(formBottomWarning.box, formXobj.pageBox), false, 'L&I bottom warning stays outside source form box');
+
+  const formFixtureHeading = lniPage.texts.find((d) => d.source === 'xobject' && d.text.includes('SYNTHETIC NOTICE FORM FIXTURE'));
+  const formEdgeTop = lniPage.texts.find((d) => d.source === 'xobject' && d.text.includes('EDGE-TOP-FORM-CONTENT'));
+  const formEdgeBottom = lniPage.texts.find((d) => d.source === 'xobject' && d.text.includes('EDGE-BOTTOM-FORM-CONTENT'));
+  assert.ok(formFixtureHeading && formEdgeTop && formEdgeBottom, 'L&I form retains original and edge content');
+  for (const contentDraw of [formFixtureHeading, formEdgeTop, formEdgeBottom]) {
+    assertBoxInside(contentDraw.box, formXobj.pageBox, `L&I ${contentDraw.text}`);
+    assertBoxInside(contentDraw.box, lniPage.mediaBox, `L&I ${contentDraw.text} mediaBox`);
+    assert.equal(boxesOverlap(contentDraw.box, formTopWarning.box), false);
+    assert.equal(boxesOverlap(contentDraw.box, formBottomWarning.box), false);
+  }
+
+  // Authorized filled fields are drawn at scaled coordinates matching the transformed original widget rects.
+  const expectedFields: Array<{ name: string; value: string }> = [
+    { name: 'Business Name', value: syntheticContractBusiness.name },
+    { name: 'Registration Number', value: syntheticContractBusiness.contractorRegistrationNumber! },
+    { name: 'State Bond or Deposit Amount', value: '30,000.00' },
+    { name: "Expiration of Contractor's Registration", value: 'December 31, 2027' },
+    { name: 'State Bond or Deposit to Pay Valid Claims Up To', value: '30,000.00' },
+  ];
+  for (const expected of expectedFields) {
+    const widgetRect = noticeToCustomerForm.fields.find((f) => f.name === expected.name)!.rect;
+    const scaledWidget = transformBox(formXobj.ctm, widgetRect);
+    const drawn = lniPage.texts.find(
+      (d) => d.source === 'page' && d.text === expected.value && d.x >= scaledWidget[0] - 1 && d.x <= scaledWidget[2] && d.y >= scaledWidget[1] - 1 && d.y <= scaledWidget[3],
+    );
+    assert.ok(drawn, `authorized field ${expected.name} ("${expected.value}") aligns inside its scaled widget [${scaledWidget.map((n) => n.toFixed(1)).join(', ')}]`);
+    assert.ok(drawn.fontSizePt >= 9, `authorized field ${expected.name} remains legible`);
+  }
+
+  // 3. Standard kept contract carries the exact full-size approved form (identity CTM, zero warning text).
+  const keepStd = ok<{ data: { paper: { sha256: string } } }>(ctx.call('contract.keep_paper', {
+    jobId: ctx.jobId,
+    baseRevision: ctx.drawRevision,
+    requestId: 'keep-std-edge-form',
+    estimateRevision: ctx.estimateRevision,
+    packetDigest: ctx.packetDigest,
+  }));
+  const keptFile = ok<PaperFile>(ctx.call('paper.contract', { jobId: ctx.jobId }));
+  assert.equal(keptFile.sha256, keepStd.data.paper.sha256);
+  const keptPages = decodeEmittedPdfGeometry(new Uint8Array(Buffer.from(keptFile.bytesBase64, 'base64')));
+  const keptFormPage = keptPages.find((p) => p.xobjects.length === 1)!;
+  assert.ok(keptFormPage, 'standard kept contract carries the approved form XObject');
+  assert.deepEqual(keptFormPage.xobjects[0]!.ctm, [1, 0, 0, 1, 0, 0], 'standard kept form stays unscaled 1:1 identity');
+  assert.equal(
+    keptFormPage.texts.some((d) => /WORKING PREVIEW|NOT FOR KEEP OR SIGNING|not for signature/i.test(d.text)),
+    false,
+    'standard kept form carries zero working preview warning labels',
+  );
+});
+
+test('server converter enforces caller-visible deadline when injected transport ignores AbortSignal, rejects late evidence without retry, and retains abort cleanup for cooperating fetch', async (t) => {
+  const ctx = setupAcceptedJob(t);
+  const basePreview = ok<{
+    originalTemplate: {
+      bindingDigest: string;
+      binding: NonNullable<ContractPacketDocument['originalTemplate']> & Record<string, unknown>;
+      filledDocx: { bytesBase64: string; sha256: string };
+      report: TemplateReadinessReport;
+    };
+  }>(ctx.call('paper.contract', {
+    jobId: ctx.jobId,
+    preview: true,
+    templateId: 'sample-remodel-contract-v1',
+    templateInputs: ctx.explicitInputs,
+    cancellationNoticeApplies: false,
+  }));
+  const filledDocxBytes = new Uint8Array(Buffer.from(basePreview.originalTemplate.filledDocx.bytesBase64, 'base64'));
+  const renderInput = {
+    filledDocxBytes,
+    pin: ctx.pin,
+    report: basePreview.originalTemplate.report,
+    binding: basePreview.originalTemplate.binding as unknown as Parameters<ReturnType<typeof createServerContractConverter>['renderAndVerify']>[0]['binding'],
+    bindingDigest: basePreview.originalTemplate.bindingDigest,
+  };
+  const validSynth = synthesizeConverterPayload(filledDocxBytes, ctx.pin, renderInput.report);
+
+  // 1. Non-cooperating transport that ignores AbortSignal and never resolves must still time out promptly without retry.
+  {
+    let calls = 0;
+    let seenSignal: AbortSignal | null = null;
+    const converter = createServerContractConverter({
+      timeoutMs: 100,
+      codecs: nodeContractConverterCodecs,
+      transport: (req) => {
+        calls += 1;
+        seenSignal = req.signal;
+        return new Promise<ContractConverterTransportResponse>(() => {});
+      },
+    });
+    const started = Date.now();
+    let watchdog: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await assert.rejects(
+        () => Promise.race([
+          converter.renderAndVerify(renderInput),
+          new Promise<never>((_resolve, reject) => {
+            watchdog = setTimeout(() => reject(new Error('deadline_overrun_watchdog')), 500);
+          }),
+        ]),
+        (err: unknown) => (err as { code?: string; details?: { reason?: string } })?.code === 'contract_converter_timeout'
+          && (err as { details?: { reason?: string } })?.details?.reason === 'timeout',
+      );
+    } finally {
+      if (watchdog !== undefined) clearTimeout(watchdog);
+    }
+    assert.ok(Date.now() - started < 500, 'timeout returned promptly past 100ms deadline');
+    assert.equal(calls, 1, 'no retry on non-cooperating timeout');
+    assert.equal(seenSignal!.aborted, true, 'AbortSignal was still fired at deadline');
+  }
+
+  // 2. Non-cooperating transport that ignores AbortSignal and resolves LATE with valid PDF + evidence must NOT be accepted.
+  {
+    let calls = 0;
+    let lateTimer: ReturnType<typeof setTimeout> | undefined;
+    let lateResolved = false;
+    const converter = createServerContractConverter({
+      timeoutMs: 100,
+      codecs: nodeContractConverterCodecs,
+      transport: () => {
+        calls += 1;
+        return new Promise<ContractConverterTransportResponse>((resolve) => {
+          lateTimer = setTimeout(() => {
+            lateResolved = true;
+            resolve({
+              status: 200,
+              contentType: 'application/json',
+              bodyText: JSON.stringify(validSynth.envelope),
+            });
+          }, 180);
+        });
+      },
+    });
+    t.after(() => { if (lateTimer !== undefined) clearTimeout(lateTimer); });
+    await assert.rejects(
+      () => converter.renderAndVerify(renderInput),
+      (err: unknown) => (err as { code?: string; details?: { reason?: string } })?.code === 'contract_converter_timeout'
+        && (err as { details?: { reason?: string } })?.details?.reason === 'timeout',
+    );
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    assert.equal(lateResolved, true, 'late transport did resolve after deadline');
+    assert.equal(calls, 1, 'late resolution triggered zero retries');
+  }
+
+  // 2b. Valid evidence handed back at the very moment of the abort is already too late.
+  {
+    const converter = createServerContractConverter({
+      timeoutMs: 100,
+      codecs: nodeContractConverterCodecs,
+      transport: (req) => new Promise<ContractConverterTransportResponse>((resolve) => {
+        req.signal.addEventListener('abort', () => {
+          resolve({ status: 200, contentType: 'application/json', bodyText: JSON.stringify(validSynth.envelope) });
+        });
+      }),
+    });
+    await assert.rejects(
+      () => converter.renderAndVerify(renderInput),
+      (err: unknown) => (err as { code?: string })?.code === 'contract_converter_timeout',
+    );
+  }
+
+  // 3. Cooperating fetch transport retains AbortSignal forwarding and cancels open response streams cleanly on timeout.
+  {
+    let calls = 0;
+    let fetchAborted = false;
+    let streamCanceled = false;
+    const fetchTransport = createFetchContractConverterTransport({
+      async fetch(_input, init) {
+        calls += 1;
+        init?.signal?.addEventListener('abort', () => { fetchAborted = true; });
+        const stalledStream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new Uint8Array([0x7b])); // partial '{' then stalls
+          },
+          cancel() {
+            streamCanceled = true;
+          },
+        });
+        return new Response(stalledStream, {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      },
+    });
+    const converter = createServerContractConverter({
+      timeoutMs: 100,
+      codecs: nodeContractConverterCodecs,
+      transport: fetchTransport,
+    });
+    await assert.rejects(
+      () => converter.renderAndVerify(renderInput),
+      (err: unknown) => (err as { code?: string; details?: { reason?: string } })?.code === 'contract_converter_timeout'
+        && (err as { details?: { reason?: string } })?.details?.reason === 'timeout',
+    );
+    assert.equal(calls, 1, 'cooperating fetch timeout performs zero retries');
+    assert.equal(fetchAborted, true, 'cooperating fetch receives AbortSignal abort');
+    assert.equal(streamCanceled, true, 'cooperating fetch cancels stalled response stream on abort');
+  }
 });

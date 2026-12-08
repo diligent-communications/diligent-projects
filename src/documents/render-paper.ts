@@ -46,12 +46,12 @@ export function renderPaperFrame(Engine: typeof jsPDF, { width, height, pages }:
         case 'logo': writer.image(logo!, 'PNG', x, y, command.width, command.height, 'letterhead', 'FAST'); break;
         case 'form': {
           if (!readApprovedForm) throw new Error(`The original ${command.form} page is needed to make this PDF.`);
-          writer.importedPage(readApprovedForm(command.sha256), command.fields);
+          writer.importedPage(readApprovedForm(command.sha256), command.fields, command);
           break;
         }
         case 'original-page': {
           if (!readOriginalContractPdf) throw new Error('The rendered original contract PDF is needed to make this packet.');
-          writer.importedDocumentPage(readOriginalContractPdf(command.renderedPdfSha256), command.pageIndex);
+          writer.importedDocumentPage(readOriginalContractPdf(command.renderedPdfSha256), command.pageIndex, command);
           break;
         }
       }

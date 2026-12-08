@@ -67,9 +67,9 @@ function xrefStream(entries: Map<number, [number, number, number]>, size: number
 }
 
 let cached: Uint8Array | undefined;
+let cachedEdge: Uint8Array | undefined;
 
-export function syntheticNoticeFormPdf(): Uint8Array {
-  if (cached) return cached;
+function buildSyntheticNoticeFormPdf(extraContentLines: readonly string[] = []): Uint8Array {
   const form = noticeToCustomerForm;
   const fieldObjects = form.fields.map((field, index) => ({ num: 10 + index, field }));
   const widget = ({ num, field }: (typeof fieldObjects)[number]) => {
@@ -88,6 +88,7 @@ export function syntheticNoticeFormPdf(): Uint8Array {
     return `BT /F1 10 Tf ${Math.round((x1 - 5.56) * 100) / 100} ${Math.round((y1 + 1) * 100) / 100} Td ($) Tj ET`;
   });
   const content = deflateSync(encoder.encode([
+    ...extraContentLines,
     'q /GS0 gs 0.5 w 0 G',
     lines,
     'Q',
@@ -146,8 +147,27 @@ export function syntheticNoticeFormPdf(): Uint8Array {
   update.set(xrefNumber + 1, [1, secondXref, 0]);
   out.push(...xrefStream(update, xrefNumber + 2, `/Root 1 0 R/Prev ${firstXref}`, xrefNumber + 1));
   out.push(`startxref\n${secondXref}\n%%EOF\n`);
-  cached = out.bytes();
+  return out.bytes();
+}
+
+export function syntheticNoticeFormPdf(): Uint8Array {
+  if (cached) return cached;
+  cached = buildSyntheticNoticeFormPdf();
   return cached;
+}
+
+/**
+ * Synthetic stand-in with an opaque full-page white background fill and text positioned close to top and bottom page
+ * edges (6-10 pt from page bounds), sharing the exact published field geometry of `noticeToCustomerForm`.
+ */
+export function syntheticEdgeContentNoticeFormPdf(): Uint8Array {
+  if (cachedEdge) return cachedEdge;
+  cachedEdge = buildSyntheticNoticeFormPdf([
+    'q 1 g 0 0 612 792 re f Q',
+    'BT /F1 8 Tf 10 781 Td (EDGE-TOP-FORM-CONTENT) Tj ET',
+    'BT /F1 8 Tf 10 6 Td (EDGE-BOTTOM-FORM-CONTENT) Tj ET',
+  ]);
+  return cachedEdge;
 }
 
 export const syntheticNoticeFormSha256 = () => createHash('sha256').update(syntheticNoticeFormPdf()).digest('hex');
@@ -156,13 +176,14 @@ export const syntheticNoticeFormSha256 = () => createHash('sha256').update(synth
  * Pin the synthetic stand-in as the approved original for one test, restoring the real pin afterwards. Production code
  * never changes the pin; only tests, which cannot ship the agency file, swap it.
  */
-export function pinSyntheticNoticeForm(t: { after(fn: () => void): void }) {
+export function pinSyntheticNoticeForm(t: { after(fn: () => void): void }, bytes: Uint8Array = syntheticNoticeFormPdf()) {
   const real = noticeToCustomerForm.sha256;
-  noticeToCustomerForm.sha256 = syntheticNoticeFormSha256();
+  const digest = createHash('sha256').update(bytes).digest('hex');
+  noticeToCustomerForm.sha256 = digest;
   t.after(() => {
     noticeToCustomerForm.sha256 = real;
   });
-  return { bytes: syntheticNoticeFormPdf(), base64: Buffer.from(syntheticNoticeFormPdf()).toString('base64'), sha256: noticeToCustomerForm.sha256 };
+  return { bytes, base64: Buffer.from(bytes).toString('base64'), sha256: digest };
 }
 
 /** Pin the synthetic stand-in for every test in the calling file. */

@@ -224,7 +224,11 @@ function validateInternalOrigin(rawOrigin: string): string {
   return parsed.origin;
 }
 
-async function readBoundedResponseBytes(response: Response, maxBytes: number): Promise<Uint8Array> {
+async function readBoundedResponseBytes(
+  response: Response,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<Uint8Array> {
   const rawLength = response.headers.get('content-length');
   if (rawLength !== null) {
     const declared = Number(rawLength.trim());
@@ -255,6 +259,12 @@ async function readBoundedResponseBytes(response: Response, maxBytes: number): P
   }
 
   const reader = response.body.getReader();
+  // A fetcher whose response body ignores the signal must still be released at the deadline.
+  const onAbort = () => {
+    void reader.cancel().catch(() => {});
+  };
+  signal?.addEventListener('abort', onAbort, { once: true });
+  if (signal?.aborted) onAbort();
   const chunks: Uint8Array[] = [];
   let total = 0;
   try {
@@ -274,8 +284,11 @@ async function readBoundedResponseBytes(response: Response, maxBytes: number): P
       chunks.push(value);
     }
   } finally {
+    signal?.removeEventListener('abort', onAbort);
     reader.releaseLock();
   }
+  // Cancelling ends the read early, so never hand on what arrived as if it were the whole body.
+  if (signal?.aborted) throw new Error('aborted');
 
   const out = new Uint8Array(total);
   let offset = 0;
@@ -318,7 +331,7 @@ export function createFetchContractConverterTransport(
       signal: request.signal,
       redirect: 'error',
     });
-    const bodyBytes = await readBoundedResponseBytes(response, maxResponseBytes);
+    const bodyBytes = await readBoundedResponseBytes(response, maxResponseBytes, request.signal);
     return {
       status: response.status,
       contentType: response.headers.get('content-type'),
@@ -467,26 +480,33 @@ export function createServerContractConverter(options: ServerContractConverterOp
         );
       }
 
-      // 2. Single bounded internal transport call with strict deadline and zero automatic retries.
+      // 2. Single bounded internal transport call with strict caller-visible deadline and zero automatic retries.
       const controller = new AbortController();
-      let timedOut = false;
-      const timer = setTimeout(() => {
-        timedOut = true;
-        controller.abort();
-      }, timeoutMs);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      // The caller's deadline does not depend on the transport honouring the signal. It rejects before aborting, so
+      // nothing the transport answers at or after the deadline can win the race.
+      const deadline = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error('deadline'));
+          controller.abort();
+        }, timeoutMs);
+      });
 
       let transportResponse: ContractConverterTransportResponse;
       try {
-        transportResponse = await options.transport({
-          method: 'POST',
-          path: contractConverterPath,
-          contentType: contractConverterDocxMediaType,
-          body: filledDocxBytes,
-          signal: controller.signal,
-          timeoutMs,
-        });
+        transportResponse = await Promise.race([
+          options.transport({
+            method: 'POST',
+            path: contractConverterPath,
+            contentType: contractConverterDocxMediaType,
+            body: filledDocxBytes,
+            signal: controller.signal,
+            timeoutMs,
+          }),
+          deadline,
+        ]);
       } catch (error) {
-        if (timedOut || controller.signal.aborted) {
+        if (controller.signal.aborted) {
           throw new OperationFailure(
             'contract_converter_timeout',
             `The internal contract converter timed out after ${timeoutMs} ms. No automatic retry was attempted.`,

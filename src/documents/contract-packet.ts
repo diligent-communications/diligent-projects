@@ -1153,12 +1153,9 @@ export function frameContractPacket(
     && paper.readiness.issues[0] === verifiedWorkingPreviewKeepBlockedIssue,
   );
   // A marked packet holds a placeholder for the agency page unless it is a verified working preview with all non-Keep
-  // setup complete, in which case the original L&I page prints unchanged with only its authorized fields filled.
+  // setup complete, in which case the original L&I page prints verbatim inside application-owned working preview framing.
   const hasFormPage = paper.noticeForm !== undefined;
   if (paper.noticeForm !== undefined) checkNoticeFormFill(paper.noticeForm);
-  const noticeFormPage = paper.noticeForm === undefined || (paper.mark && !showVerifiedNoticeForm)
-    ? undefined
-    : frameNoticeForm(paper.noticeForm);
   if (
     !isRecord(paper.proposal)
     || paper.proposal.layout?.name !== proposalPaperLayout.name
@@ -1241,7 +1238,7 @@ export function frameContractPacket(
   const originalPages: PaperCommand[][] = !hasOriginalTemplate
     ? []
     : showVerifiedOriginalPages || (!mark && paper.originalTemplate!.renderedPdfSha256)
-      ? frameOriginalTemplatePages(paper.originalTemplate!)
+      ? frameOriginalTemplatePages(paper.originalTemplate!, mark ? { mark, totalPages } : undefined)
       : [frameOriginalTemplatePlaceholder(paper.originalTemplate!, mark ?? 'DRAFT', markCommand, totalPages)];
 
   const proposalPages: PaperCommand[][] = proposalFramed.pages.map((page, index) => {
@@ -1269,13 +1266,18 @@ export function frameContractPacket(
     return commands;
   });
 
-  // The kept contract carries the approved original with nothing added to it, not even a mark. A marked (DRAFT or
-  // SAMPLE) packet holds a labelled placeholder in its place unless it is a verified working preview with complete
-  // non-Keep setup, which renders the original L&I page unchanged with only its authorized fields filled.
+  // The kept contract carries the approved original full-size with nothing added to it, not even a mark. A marked
+  // (DRAFT or SAMPLE) packet holds a labelled placeholder in its place unless it is a verified working preview with
+  // complete non-Keep setup, which renders the original L&I page verbatim with its authorized fields inside the narrow
+  // application-owned working preview frame.
+  const formPageNumber = originalCount + contractCount + 1;
   const formPage = !hasFormPage ? undefined
     : mark && markCommand && !showVerifiedNoticeForm
-      ? frameNoticeFormPlaceholder(mark, markCommand, originalCount + contractCount + 1, totalPages)
-      : noticeFormPage;
+      ? frameNoticeFormPlaceholder(mark, markCommand, formPageNumber, totalPages)
+      : frameNoticeForm(
+          paper.noticeForm!,
+          mark ? { mark, pageNumber: formPageNumber, totalPages } : undefined,
+        );
 
   return {
     width: 612,
@@ -1328,7 +1330,61 @@ function checkNoticeFormFill(fill: NoticeFormFill) {
   }
 }
 
-function frameNoticeForm(fill: NoticeFormFill): PaperCommand[] {
+// Application-owned narrow working-preview frame for imported pages on US Letter (612 x 792 pt):
+// 24 pt top & bottom warning strips with a 7.68 pt white gap leave a 92% proportionately contained original (563.04 x 728.64 pt).
+const workingPreviewFrameBox = { x: 24.48, y: 31.68, width: 563.04, height: 728.64 } as const;
+
+function workingPreviewPageFrame(
+  mark: 'DRAFT' | 'SAMPLE',
+  pageTag: string,
+  pageNumber: number,
+  totalPages: number,
+): PaperCommand[] {
+  const statusLabel = mark === 'SAMPLE' ? 'Sample' : 'Draft';
+  const { x, y, width, height } = workingPreviewFrameBox;
+  return [
+    // Half a point outside the contained original, so the 0.5 pt border stroke never paints over its edge.
+    { kind: 'box', x: x - 0.5, y: y - 0.5, width: width + 1, height: height + 1, ink: 'rule' },
+    { kind: 'fill', x: 0, y: 0, width: 612, height: 24, ink: 'light' },
+    { kind: 'rule', x: 0, y: 24, width: 612, ink: 'rule', weight: 0.5 },
+    {
+      kind: 'text',
+      value: `${mark} WORKING PREVIEW - NOT FOR KEEP OR SIGNING`,
+      x: 306,
+      y: 15.5,
+      size: 8.5,
+      face: 'bold',
+      ink: 'dark',
+      center: true,
+    },
+    { kind: 'fill', x: 0, y: 768, width: 612, height: 24, ink: 'light' },
+    { kind: 'rule', x: 0, y: 768, width: 612, ink: 'rule', weight: 0.5 },
+    {
+      kind: 'text',
+      value: `${statusLabel} working preview - not for signature`,
+      x: workingPreviewFrameBox.x,
+      y: 783,
+      size: 8,
+      face: 'plain',
+      ink: 'dark',
+    },
+    {
+      kind: 'text',
+      value: `${pageTag} / ${pageNumber} of ${totalPages}`,
+      x: workingPreviewFrameBox.x + workingPreviewFrameBox.width,
+      y: 783,
+      size: 8,
+      face: 'plain',
+      ink: 'muted',
+      right: true,
+    },
+  ];
+}
+
+function frameNoticeForm(
+  fill: NoticeFormFill,
+  workingFrame?: { mark: 'DRAFT' | 'SAMPLE'; pageNumber: number; totalPages: number },
+): PaperCommand[] {
   const form = noticeToCustomerForm;
   checkNoticeFormFill(fill);
   let fields;
@@ -1341,7 +1397,13 @@ function frameNoticeForm(fill: NoticeFormFill): PaperCommand[] {
     throw error;
   }
   const [, , width, height] = form.box;
-  return [{ kind: 'form', x: 0, y: 0, width, height, form: form.formNumber, revision: form.revision, sha256: fill.sha256, fields }];
+  if (!workingFrame) {
+    return [{ kind: 'form', x: 0, y: 0, width, height, form: form.formNumber, revision: form.revision, sha256: fill.sha256, fields }];
+  }
+  return [
+    { kind: 'form', ...workingPreviewFrameBox, form: form.formNumber, revision: form.revision, sha256: fill.sha256, fields },
+    ...workingPreviewPageFrame(workingFrame.mark, 'Notice to Customer', workingFrame.pageNumber, workingFrame.totalPages),
+  ];
 }
 
 function checkOriginalTemplateFill(fill: OriginalContractTemplateFill) {
@@ -1440,7 +1502,10 @@ function frameOriginalTemplatePlaceholder(
   ];
 }
 
-function frameOriginalTemplatePages(fill: OriginalContractTemplateFill): PaperCommand[][] {
+function frameOriginalTemplatePages(
+  fill: OriginalContractTemplateFill,
+  workingFrame?: { mark: 'DRAFT' | 'SAMPLE'; totalPages: number },
+): PaperCommand[][] {
   const rec = fill.reconciliation;
   const summary = [
     { label: 'Template', value: `${fill.templateId} (${fill.templateSha256.slice(0, 12)})` },
@@ -1459,24 +1524,27 @@ function frameOriginalTemplatePages(fill: OriginalContractTemplateFill): PaperCo
     ? ('verified_working_preview' as const)
     : ('unverified_working_preview' as const);
   const receiptDigest = fill.verificationReceipt?.receiptDigest;
-  return Array.from({ length: fill.pageCount }, (_, pageIndex): PaperCommand[] => [{
-    kind: 'original-page',
-    x: 0,
-    y: 0,
-    width: 612,
-    height: 792,
-    title: fill.title,
-    templateSha256: fill.templateSha256,
-    bindingDigest: fill.bindingDigest!,
-    renderedPdfSha256: fill.renderedPdfSha256!,
-    workingPreviewOnly: fill.pdfVerification !== 'none',
-    pdfVerification: verification,
-    ...(receiptDigest ? { receiptDigest } : {}),
-    pageIndex,
-    pageNumber: pageIndex + 1,
-    pageCount: fill.pageCount,
-    ...(pageIndex === 0 ? { summary, signingBlanks } : {}),
-  }]);
+  const placement = workingFrame ? workingPreviewFrameBox : { x: 0, y: 0, width: 612, height: 792 };
+  return Array.from({ length: fill.pageCount }, (_, pageIndex): PaperCommand[] => [
+    {
+      kind: 'original-page',
+      ...placement,
+      title: fill.title,
+      templateSha256: fill.templateSha256,
+      bindingDigest: fill.bindingDigest!,
+      renderedPdfSha256: fill.renderedPdfSha256!,
+      workingPreviewOnly: fill.pdfVerification !== 'none',
+      pdfVerification: verification,
+      ...(receiptDigest ? { receiptDigest } : {}),
+      pageIndex,
+      pageNumber: pageIndex + 1,
+      pageCount: fill.pageCount,
+      ...(pageIndex === 0 ? { summary, signingBlanks } : {}),
+    },
+    ...(workingFrame
+      ? workingPreviewPageFrame(workingFrame.mark, 'Working preview', pageIndex + 1, workingFrame.totalPages)
+      : []),
+  ]);
 }
 
 /** Render the composed contract packet PDF through the shared renderPaperFrame / pdfWriter kit. */

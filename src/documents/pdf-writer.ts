@@ -136,10 +136,33 @@ export function pdfWriter(
       for (const item of imported) internal.out(`/${item.name} ${item.objectNumber} 0 R`);
     });
   }
+  type ImportedPlacement = { x: number; y: number; width: number; height: number };
+  const formatPdfNumber = (value: number) => (Math.abs(value) < 1e-9 ? '0' : value.toFixed(6).replace(/\.?0+$/, ''));
+  function resolveImportedPlacement(
+    box: readonly [number, number, number, number],
+    placement?: ImportedPlacement,
+  ) {
+    // A full-page placement is the original drawn 1:1 in its own user space, with no scaling or offset.
+    if (!placement || (placement.x === 0 && placement.y === 0 && placement.width === width && placement.height === height)) {
+      return { identity: true, scale: 1, ox: 0, oy: 0, tx: 0, ty: 0 };
+    }
+    const srcW = box[2] - box[0];
+    const srcH = box[3] - box[1];
+    const scale = Math.min(placement.width / srcW, placement.height / srcH);
+    const drawW = srcW * scale;
+    const drawH = srcH * scale;
+    const ox = placement.x + (placement.width - drawW) / 2;
+    const oy = placement.y + (placement.height - drawH) / 2;
+    // Map Form XObject bottom-up coordinates into page bottom-up space (page height = `height`).
+    const tx = ox - box[0] * scale;
+    const ty = height - oy - drawH - box[1] * scale;
+    return { identity: false, scale, ox, oy, tx, ty };
+  }
   function placeImported(
     source: ImportedPdfPage | ImportedPdfDocument,
     page: Pick<ImportedPdfDocumentPage, 'box' | 'resources' | 'content' | 'group'>,
     objects: readonly CopiedObject[],
+    placement?: ImportedPlacement,
   ) {
     let entry = imported.find((candidate) => candidate.source === source && candidate.page === page);
     if (!entry) {
@@ -147,8 +170,12 @@ export function pdfWriter(
       imported.push(entry);
       ensureImportHooks();
     }
-    // The imported page draws in its own PDF user space, which matches this page's: no scaling or offset.
-    (pdf.internal as unknown as { write(...values: string[]): void }).write('q 1 0 0 1 0 0 cm', `/${entry.name} Do`, 'Q');
+    const resolved = resolveImportedPlacement(page.box, placement);
+    const matrix = resolved.identity
+      ? 'q 1 0 0 1 0 0 cm'
+      : `q ${formatPdfNumber(resolved.scale)} 0 0 ${formatPdfNumber(resolved.scale)} ${formatPdfNumber(resolved.tx)} ${formatPdfNumber(resolved.ty)} cm`;
+    (pdf.internal as unknown as { write(...values: string[]): void }).write(matrix, `/${entry.name} Do`, 'Q');
+    return resolved;
   }
   return {
     addPage() {
@@ -180,20 +207,27 @@ export function pdfWriter(
     image(bytes: Uint8Array, format: 'PNG' | 'JPEG', x: number, y: number, w: number, h: number, id: string, compression?: 'FAST') {
       pdf.addImage(bytes, format, x, y, w, h, id, compression);
     },
-    /** Draw an imported original page full size, then each designated field value in the form's Times-Roman. */
-    importedPage(source: ImportedPdfPage, fields: readonly { value: string; x: number; y: number; size: number }[]) {
-      placeImported(source, source, source.objects);
+    /** Draw an imported original page (full size when kept, or proportionately contained when framed), then each designated field value in the form's Times-Roman. */
+    importedPage(
+      source: ImportedPdfPage,
+      fields: readonly { value: string; x: number; y: number; size: number }[],
+      placement?: ImportedPlacement,
+    ) {
+      const placed = placeImported(source, source, source.objects, placement);
       for (const field of fields) {
         if (!field.value) continue;
-        pdf.setFont('times', 'normal').setFontSize(field.size).setTextColor(0);
-        pdf.text(field.value, field.x, field.y, { align: 'left', ...{ doKerning: false } });
+        const size = placed.identity ? field.size : field.size * placed.scale;
+        const x = placed.identity ? field.x : placed.ox + field.x * placed.scale;
+        const y = placed.identity ? field.y : placed.oy + field.y * placed.scale;
+        pdf.setFont('times', 'normal').setFontSize(size).setTextColor(0);
+        pdf.text(field.value, x, y, { align: 'left', ...{ doKerning: false } });
       }
     },
-    /** Draw one page of an imported multi-page original PDF verbatim, sharing embedded resources across its pages. */
-    importedDocumentPage(document: ImportedPdfDocument, pageIndex: number) {
+    /** Draw one page of an imported multi-page original PDF verbatim (optionally proportionately contained), sharing embedded resources across its pages. */
+    importedDocumentPage(document: ImportedPdfDocument, pageIndex: number, placement?: ImportedPlacement) {
       const target = document.pages[pageIndex];
       if (!target) throw new Error(`Imported PDF has no page ${pageIndex + 1}.`);
-      placeImported(document, target, document.objects);
+      placeImported(document, target, document.objects, placement);
     },
     bytes() {
       return new Uint8Array(pdf.output('arraybuffer'));

@@ -614,7 +614,7 @@ function pdfEscape(text: string): string {
 }
 
 function buildSyntheticPdf(
-  pages: readonly { heading: string; lines: readonly string[] }[],
+  pages: readonly { heading: string; lines: readonly string[]; extraOps?: readonly string[] }[],
   footerLabel: string,
 ): Uint8Array {
   const encoder = new TextEncoder();
@@ -632,6 +632,7 @@ function buildSyntheticPdf(
     const boxTop = 732;
     const boxBottom = 692 - Math.max(0, page.lines.length - 1) * 18 - 14;
     const drawLines: string[] = [
+      ...(page.extraOps ?? []),
       'q /GS0 gs 0.5 w 0 G',
       `54 ${boxBottom} 504 ${boxTop - boxBottom} re S`,
       '54 708 m 558 708 l S',
@@ -693,7 +694,9 @@ function buildSyntheticPdf(
  * Build a 4-page synthetic US Letter PDF with Word-like `/Group` transparency dictionaries
  * and shared Font + ExtGState objects across all pages.
  */
-export function syntheticRenderedAgreementPdf(pageSummaries?: readonly { heading: string; lines: readonly string[] }[]): Uint8Array {
+export function syntheticRenderedAgreementPdf(
+  pageSummaries?: readonly { heading: string; lines: readonly string[]; extraOps?: readonly string[] }[],
+): Uint8Array {
   const defaultPages: { heading: string; lines: string[] }[] = [
     { heading: 'SAMPLE REMODEL CONTRACT - PAGE 1 OF 4 (PARTIES & SITE)', lines: ['Client: Alder Creek Sample Household', 'Site: 118 Maple Court, Sampleburg, WA'] },
     { heading: 'SAMPLE REMODEL CONTRACT - PAGE 2 OF 4 (SCOPE & PRICING)', lines: ['General clauses and fixed contract totals summary.'] },
