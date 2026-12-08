@@ -1,4 +1,4 @@
-import { isHostedSyncPaused, subscribeHostedRuntime } from '../ui/hosted-session.ts';
+import { isHostedOffline, isHostedSyncPaused, subscribeHostedRuntime } from '../ui/hosted-session.ts';
 
 export type Timers = {
   setTimeout: (run: () => void, ms: number) => unknown;
@@ -63,7 +63,7 @@ export function createSyncController<T extends object>(
   const leaseMs = options.leaseMs ?? defaultLeaseMs;
   const maxSteps = options.maxSteps ?? 6;
   const isPaused = options.isPaused ?? isHostedSyncPaused;
-  const isOffline = options.isOffline ?? (() => typeof navigator !== 'undefined' && navigator.onLine === false);
+  const isOffline = options.isOffline ?? isHostedOffline;
   let failures = 0;
   let timer: unknown = null;
   let leaseTimer: unknown = null;

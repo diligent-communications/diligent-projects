@@ -1,9 +1,10 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { appAppearance } from '../theme/appearance.ts';
 import {
-  applyHostedSessionProbe,
+  applyHostedSessionProbeAsync,
   consumeHostedReturnHash,
   getHostedRuntimeStatus,
+  isHostedOffline,
   isHostedSyncPaused,
   probeHostedSession,
   recheckHostedSession,
@@ -23,7 +24,7 @@ export type HostedSessionActions = {
 };
 
 const defaultActions: HostedSessionActions = {
-  reenter: () => reenterHostedAccess(),
+  reenter: async () => { await reenterHostedAccess(); },
   recheck: () => recheckHostedSession(),
 };
 
@@ -59,8 +60,8 @@ export function HostedAuthGate({
 }) {
   const [state, setState] = useState<HostedSessionState>({ status: 'checking' });
 
-  const applyProbeResult = useCallback((next: HostedSessionState) => {
-    const runtime = applyHostedSessionProbe(next);
+  const applyProbeResult = useCallback(async (next: HostedSessionState) => {
+    const runtime = await applyHostedSessionProbeAsync(next);
     if (next.status === 'open' && next.mode === 'cloudflare_access' && runtime.kind === 'active') {
       restoreSavedReturnHash();
       try {
@@ -75,7 +76,7 @@ export function HostedAuthGate({
   const refresh = useCallback(async () => {
     setState({ status: 'checking' });
     const next = await probeHostedSession(fetcher);
-    applyProbeResult(next);
+    await applyProbeResult(next);
   }, [fetcher, applyProbeResult]);
 
   const recheck = useCallback(async () => {
@@ -103,9 +104,10 @@ export function HostedAuthGate({
 
   useEffect(() => {
     let live = true;
-    void probeHostedSession(fetcher).then((next) => {
+    void probeHostedSession(fetcher).then(async (next) => {
       if (!live) return;
-      const runtime = applyHostedSessionProbe(next);
+      const runtime = await applyHostedSessionProbeAsync(next);
+      if (!live) return;
       if (next.status === 'open' && next.mode === 'cloudflare_access' && runtime.kind === 'active') {
         restoreSavedReturnHash();
       }
@@ -121,7 +123,7 @@ export function HostedAuthGate({
     if (openMode === null || openMode === 'local') return undefined;
     const maybeVerify = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      if (isHostedOffline()) return;
       if (!isHostedSyncPaused()) return;
       void recheck();
     };

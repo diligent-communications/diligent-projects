@@ -1,5 +1,6 @@
 import { formatCents, formatMarkup, formatMarkupMicroPercent, formatQuantity, readEstimateDraft, type EstimateDraft, type LineLink, type StructuredEstimate } from '../estimate/model.ts';
 import type { EstimateProposal, ProposalCostRow, ProposalRow } from '../estimate/proposal.ts';
+import type { HostedWorkspaceIdentity } from '../ui/hosted-session.ts';
 import type { Packet } from './packet.ts';
 
 export type JobDocument = {
@@ -158,6 +159,8 @@ export type LocalRecord = {
   browserSaveError: boolean;
   /** Tab that last wrote, or the tab currently editing this in-memory copy. */
   writerId?: string;
+  /** Hosted owner/workspace identity that created or last synced this record on a hosted origin. Absent on local/legacy records. */
+  hostedWorkspace?: HostedWorkspaceIdentity;
   /** Stored localRevision this copy was based on. Absent on older records. */
   expectedStoredRevision?: number;
   /**

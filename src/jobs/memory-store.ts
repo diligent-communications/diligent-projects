@@ -4,6 +4,7 @@ import type { LocalRecord } from './revision.ts';
 export type JobStorage = {
   loadRecord(jobId: string): Promise<LocalRecord | null>;
   saveRecord(record: LocalRecord, purpose?: SavePurpose): Promise<SaveOutcome>;
+  listRecords?(): Promise<LocalRecord[]>;
   loadFile(jobId: string, documentId: string): Promise<ArrayBuffer | null>;
   saveFile(jobId: string, documentId: string, bytes: ArrayBuffer): Promise<void>;
   deleteFile(jobId: string, documentId: string): Promise<void>;
@@ -23,6 +24,9 @@ export function createMemoryStore() {
       const outcome = resolveRecordSave(records.get(record.snapshot.jobId) ?? null, record, purpose);
       if (outcome.status === 'stored') records.set(record.snapshot.jobId, outcome.record);
       return structuredClone(outcome);
+    },
+    async listRecords() {
+      return [...records.values()].map((entry) => structuredClone(entry));
     },
     async loadFile(jobId, documentId) {
       return files.get(`${jobId}/${documentId}`) ?? null;

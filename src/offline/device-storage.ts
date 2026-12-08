@@ -1,3 +1,5 @@
+import { getHostedWorkspaceIdentityForDraft, type HostedWorkspaceIdentity } from '../ui/hosted-session.ts';
+
 /** The part of the Web Storage API this module uses. Tests pass a Map-backed stand-in. */
 export type KeyValueStorage = {
   getItem(key: string): string | null;
@@ -23,6 +25,8 @@ export type DeviceDraftStorage<T> = {
   remove: (jobId: string) => void;
   /** Called when another tab changes this job's draft. Returns an unsubscribe function. */
   subscribe: (jobId: string, listener: (loaded: LoadedDeviceDraft<T>) => void) => () => void;
+  /** Returns the hosted workspace identity stamped on this job's stored draft envelope, if any. */
+  workspaceOf?: (jobId: string) => HostedWorkspaceIdentity | null;
 };
 
 type DeviceDraft<T> = {
@@ -76,6 +80,36 @@ export function createDeviceStorage<T extends { jobId: string }>(
   const now = options.now ?? (() => new Date().toISOString());
   /** Keys holding an unreadable entry that could not be copied aside. Writing there would destroy it. */
   const held = new Set<string>();
+  /** Hosted workspace identity stamped on each stored draft key so subsequent saves never overwrite it. */
+  const workspaces = new Map<string, HostedWorkspaceIdentity>();
+
+  function parseEnvelopeWorkspace(value: unknown): HostedWorkspaceIdentity | null {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    const ws = (value as { workspace?: unknown }).workspace;
+    if (!ws || typeof ws !== 'object' || Array.isArray(ws)) return null;
+    const candidate = ws as Partial<HostedWorkspaceIdentity>;
+    if (typeof candidate.origin !== 'string' || !candidate.origin || typeof candidate.email !== 'string' || !candidate.email.trim()) return null;
+    const workspaceId = typeof candidate.workspaceId === 'string' && candidate.workspaceId.trim() ? candidate.workspaceId.trim() : undefined;
+    return {
+      origin: candidate.origin,
+      email: candidate.email.trim().toLowerCase(),
+      ...(workspaceId ? { workspaceId } : {}),
+    };
+  }
+
+  function readStoredWorkspace(key: string): HostedWorkspaceIdentity | null {
+    const cached = workspaces.get(key);
+    if (cached) return cached;
+    try {
+      const text = store.getItem(key);
+      if (!text) return null;
+      const parsed = parseEnvelopeWorkspace(JSON.parse(text));
+      if (parsed) workspaces.set(key, parsed);
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
 
   /** Copy an unreadable entry beside its key and remove it. Returns where it went, or null when that failed. */
   function moveAside(key: string, text: string): string | null {
@@ -104,6 +138,8 @@ export function createDeviceStorage<T extends { jobId: string }>(
     }
     const record = draft.parse(jobId, parsed);
     if (!record) return 'damaged';
+    const workspace = parseEnvelopeWorkspace(parsed);
+    if (workspace) workspaces.set(keyFor(jobId), workspace);
     return { status: 'loaded', ...draft.afterReload(record, source) };
   }
 
@@ -138,7 +174,9 @@ export function createDeviceStorage<T extends { jobId: string }>(
         held.delete(key);
       }
       try {
-        store.setItem(key, JSON.stringify({ version: 1, record }));
+        const workspace = readStoredWorkspace(key) ?? getHostedWorkspaceIdentityForDraft();
+        if (workspace) workspaces.set(key, workspace);
+        store.setItem(key, JSON.stringify(workspace ? { version: 1, record, workspace } : { version: 1, record }));
         return true;
       } catch {
         return false;
@@ -147,11 +185,15 @@ export function createDeviceStorage<T extends { jobId: string }>(
     remove(jobId) {
       // An unreadable entry that could not be set aside is kept, not deleted.
       if (held.has(keyFor(jobId))) return;
+      workspaces.delete(keyFor(jobId));
       try {
         store.removeItem(keyFor(jobId));
       } catch {
         // Nothing else to do: the entry stays and is read again next time.
       }
+    },
+    workspaceOf(jobId) {
+      return readStoredWorkspace(keyFor(jobId));
     },
     subscribe(jobId, listener) {
       const events = options.events;

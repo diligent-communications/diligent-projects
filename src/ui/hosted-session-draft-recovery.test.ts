@@ -413,7 +413,9 @@ test('Jobs/Estimate draft recovery: 401, Access redirect, outage, 403 refusal, a
   assert.equal(estimateStatus(afterRedirect!, false, true).short, 'Sign in needed');
   assert.equal(hostedSessionStatus(getHostedRuntimeStatus(), { reenter: () => {}, recheck: () => {} })?.short, 'Sign in needed');
 
-  // 2. Arbitrary non-Access 302 is refused as rejected (never followed, never treated as auth or offline).
+  // 2. Non-browser / synthetic raw 302 with non-Access Location is refused as rejected (never followed).
+  // (In a real browser under redirect: 'manual', every 3xx becomes opaqueredirect without exposing Location;
+  // it is still never followed and only offers same-origin re-entry.)
   await fx.verifyAndResume();
   await persistRecord(recordAfterOnline(afterRedirect!));
   fx.setFault('arbitrary_redirect_302');

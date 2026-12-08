@@ -187,7 +187,11 @@ export function ScheduleWorkspace({
   const checkMissing = useRef<((explicit?: boolean) => Promise<void>) | null>(null);
   useEffect(() => {
     if (!transport) return;
-    const sync = createScheduleSyncController({ get: () => recordRef.current, set: setRecord }, transport);
+    const sync = createScheduleSyncController(
+      { get: () => recordRef.current, set: setRecord },
+      transport,
+      { draftWorkspace: () => storage.workspaceOf?.(jobId) ?? null },
+    );
     controller.current = sync;
     let live = true;
     let reading = false;
@@ -246,7 +250,7 @@ export function ScheduleWorkspace({
       window.removeEventListener('focus', check);
       document.removeEventListener('visibilitychange', visible);
     };
-  }, [transport, setRecord, jobId, hostedActions]);
+  }, [transport, setRecord, jobId, hostedActions, storage]);
 
   // A new record may have something to send. The controller ignores this while it is running or waiting to retry.
   useEffect(() => {

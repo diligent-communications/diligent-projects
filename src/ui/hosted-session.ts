@@ -1,6 +1,10 @@
 const hostedSessionSeenKey = 'projects.hostedSessionSeen';
 const hostedWorkspaceIdentityKey = 'projects.hostedWorkspaceIdentity.v1';
 const hostedReturnRouteKey = 'projects.hostedReturnRoute.v1';
+const hostedIdentityDbName = 'projects-hosted-session';
+const hostedIdentityStoreName = 'meta';
+const hostedIdentityRecordKey = 'workspaceIdentity';
+const hostedDraftStoragePrefixes = ['diligent.schedule.draft.v1:', 'diligent.draws.draft.v1:'] as const;
 
 export type HostedSessionMode = 'local' | 'cloudflare_access' | 'offline';
 
@@ -33,6 +37,8 @@ export const hostedAccessRedirectMessage = 'Your Cloudflare Access session ended
 export const hostedForbiddenMessage = 'This account does not have owner access to Projects.';
 export const hostedOriginRefusalMessage = 'This request was refused by the origin check. Nothing was saved.';
 export const hostedUnexpectedRedirectMessage = 'The server returned an unexpected redirect. Nothing was followed or saved.';
+export const hostedWorkspaceMismatchMessage = 'Signed in to a different owner workspace than the drafts stored on this device. Pending device drafts are paused and were not sent.';
+export const hostedReentryPersistPendingMessage = 'Your latest edits are still saving to this device. Stay on this page and try Sign in with Cloudflare Access again once saving finishes.';
 
 export class HostedAuthRequiredError extends Error {
   readonly source: 'unauthorized' | 'access_redirect';
@@ -103,8 +109,13 @@ export function isHostedSessionSeen(storage: StorageRead | null = defaultLocalSt
 }
 
 /**
- * Recognizes a Cloudflare Access redirect target for classification ONLY.
- * The client never follows this URL and never reads a login URL from any response body.
+ * Recognizes a Cloudflare Access redirect target for classification ONLY when a runtime exposes
+ * raw 3xx `Location` headers (non-browser runtimes or synthetic server responses).
+ * In a real browser, `fetch(..., { redirect: 'manual' })` exposes every 3xx redirect as
+ * `type: 'opaqueredirect'` with `status: 0` and no `Location` header, so a browser cannot
+ * discriminate Access vs non-Access redirects; it never follows the redirect and only pauses
+ * sync for safe same-origin re-entry.
+ * The client never follows any redirect URL and never reads a login URL from any response body.
  */
 export function isCloudflareAccessRedirectUrl(locationHeader: string | null, currentOrigin: string | null = defaultOrigin()): boolean {
   if (!locationHeader) return false;
@@ -151,9 +162,15 @@ function safeBodyCode(body: Record<string, unknown> | null | undefined): string 
 }
 
 /**
- * Classifies status/redirect-level hosted auth, Access redirect, unexpected redirect, and 403 refusals
+ * Classifies status/redirect-level hosted auth, manual-fetch redirects, and 403 refusals
  * BEFORE parsing a response body. Requires `redirect: 'manual'` on API fetches so browsers resolve
- * Access redirects as `opaqueredirect` instead of throwing a CORS `TypeError` that looks like offline.
+ * redirects as `opaqueredirect` instead of following them or throwing a CORS `TypeError` that looks like offline.
+ *
+ * Note: per the Fetch Standard (verified in BrowserOS Neo), browsers expose EVERY manual redirect as
+ * `type: 'opaqueredirect'` with `status: 0` and empty headers (no `Location`), so a browser cannot distinguish
+ * Access redirects from non-Access redirects; it never follows any redirect URL and re-entry reloads strictly
+ * on the current origin. The `3xx` + `Location` branch below applies only to non-browser runtimes or synthetic
+ * `Response` shapes that expose raw 3xx headers.
  */
 export function classifyHostedResponse(
   response: Pick<Response, 'status' | 'type' | 'redirected' | 'url' | 'headers'>,
@@ -288,6 +305,18 @@ export function safeCurrentOriginReentryUrl(loc: Pick<Location, 'origin' | 'path
   return `${loc.origin}${path}${search}${hash}`;
 }
 
+function parseHostedWorkspaceIdentity(value: unknown, origin: string): HostedWorkspaceIdentity | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const parsed = value as Partial<HostedWorkspaceIdentity>;
+  if (parsed.origin !== origin || typeof parsed.email !== 'string' || !parsed.email.trim()) return null;
+  const workspaceId = typeof parsed.workspaceId === 'string' && parsed.workspaceId.trim() ? parsed.workspaceId.trim() : undefined;
+  return {
+    origin,
+    email: normalizeEmail(parsed.email),
+    ...(workspaceId ? { workspaceId } : {}),
+  };
+}
+
 export function readHostedWorkspaceIdentity(
   origin: string | null = defaultOrigin(),
   storage: StorageRead | null = defaultLocalStorage(),
@@ -296,14 +325,7 @@ export function readHostedWorkspaceIdentity(
   try {
     const raw = storage.getItem(hostedWorkspaceIdentityKey);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<HostedWorkspaceIdentity>;
-    if (parsed.origin !== origin || typeof parsed.email !== 'string' || !parsed.email.trim()) return null;
-    const workspaceId = typeof parsed.workspaceId === 'string' && parsed.workspaceId.trim() ? parsed.workspaceId.trim() : undefined;
-    return {
-      origin,
-      email: normalizeEmail(parsed.email),
-      ...(workspaceId ? { workspaceId } : {}),
-    };
+    return parseHostedWorkspaceIdentity(JSON.parse(raw), origin);
   } catch {
     return null;
   }
@@ -313,16 +335,108 @@ export function writeHostedWorkspaceIdentity(
   identity: HostedWorkspaceIdentity,
   storage: StorageReadWrite | null = defaultLocalStorage(),
 ): void {
-  if (!storage) return;
-  try {
-    storage.setItem(hostedWorkspaceIdentityKey, JSON.stringify({
-      origin: identity.origin,
-      email: normalizeEmail(identity.email),
-      ...(identity.workspaceId ? { workspaceId: identity.workspaceId } : {}),
-    }));
-  } catch {
-    // Ignore storage quota errors.
+  const normalized: HostedWorkspaceIdentity = {
+    origin: identity.origin,
+    email: normalizeEmail(identity.email),
+    ...(identity.workspaceId?.trim() ? { workspaceId: identity.workspaceId.trim() } : {}),
+  };
+  if (storage) {
+    try {
+      storage.setItem(hostedWorkspaceIdentityKey, JSON.stringify(normalized));
+    } catch {
+      // Ignore storage quota errors.
+    }
   }
+  void writeHostedWorkspaceIdentityIdb(normalized);
+}
+
+function openHostedIdentityDb(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const request = indexedDB.open(hostedIdentityDbName, 1);
+      request.onupgradeneeded = () => {
+        const db = request.result;
+        if (!db.objectStoreNames.contains(hostedIdentityStoreName)) db.createObjectStore(hostedIdentityStoreName);
+      };
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+export async function readHostedWorkspaceIdentityIdb(
+  origin: string | null = defaultOrigin(),
+): Promise<HostedWorkspaceIdentity | null> {
+  if (!origin) return null;
+  const db = await openHostedIdentityDb();
+  if (!db) return null;
+  try {
+    return await new Promise<HostedWorkspaceIdentity | null>((resolve) => {
+      try {
+        const tx = db.transaction(hostedIdentityStoreName, 'readonly');
+        const req = tx.objectStore(hostedIdentityStoreName).get(hostedIdentityRecordKey);
+        req.onsuccess = () => resolve(parseHostedWorkspaceIdentity(req.result, origin));
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+  } finally {
+    try { db.close(); } catch { /* ignore */ }
+  }
+}
+
+export async function writeHostedWorkspaceIdentityIdb(identity: HostedWorkspaceIdentity): Promise<void> {
+  const db = await openHostedIdentityDb();
+  if (!db) return;
+  try {
+    await new Promise<void>((resolve) => {
+      try {
+        const tx = db.transaction(hostedIdentityStoreName, 'readwrite');
+        tx.objectStore(hostedIdentityStoreName).put(identity, hostedIdentityRecordKey);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
+  } finally {
+    try { db.close(); } catch { /* ignore */ }
+  }
+}
+
+/** Scans localStorage Schedule/Draws draft envelopes for any stamped hosted workspace identity on this origin. */
+export function readLocalStorageDraftWorkspaces(
+  origin: string | null = defaultOrigin(),
+  storage: StorageRead | null = defaultLocalStorage(),
+): HostedWorkspaceIdentity[] {
+  if (!origin || !storage) return [];
+  const iterable = storage as StorageRead & { length?: number; key?: (index: number) => string | null };
+  if (typeof iterable.length !== 'number' || typeof iterable.key !== 'function') return [];
+  const found: HostedWorkspaceIdentity[] = [];
+  for (let i = 0; i < iterable.length; i += 1) {
+    let key: string | null = null;
+    try {
+      key = iterable.key(i);
+    } catch {
+      continue;
+    }
+    if (!key || !hostedDraftStoragePrefixes.some((prefix) => key!.startsWith(prefix))) continue;
+    try {
+      const raw = storage.getItem(key);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw) as { workspace?: unknown };
+      const identity = parseHostedWorkspaceIdentity(parsed.workspace, origin);
+      if (identity) found.push(identity);
+    } catch {
+      // Ignore damaged/unreadable draft envelopes.
+    }
+  }
+  return found;
 }
 
 export function sameHostedWorkspace(expected: HostedWorkspaceIdentity, actual: HostedWorkspaceIdentity): boolean {
@@ -332,11 +446,33 @@ export function sameHostedWorkspace(expected: HostedWorkspaceIdentity, actual: H
   return true;
 }
 
+function reconcileAgainstIdentities(
+  origin: string,
+  actual: HostedWorkspaceIdentity,
+  recorded: readonly HostedWorkspaceIdentity[],
+  storage: StorageReadWrite | null,
+): { ok: true; identity: HostedWorkspaceIdentity } | { ok: false; expected: HostedWorkspaceIdentity; actual: HostedWorkspaceIdentity } {
+  for (const existing of recorded) {
+    if (!sameHostedWorkspace(existing, actual)) {
+      return { ok: false, expected: existing, actual };
+    }
+  }
+  const existingWorkspaceId = recorded.find((item) => item.workspaceId)?.workspaceId;
+  const merged: HostedWorkspaceIdentity = {
+    origin,
+    email: actual.email,
+    ...(actual.workspaceId ?? existingWorkspaceId ? { workspaceId: actual.workspaceId ?? existingWorkspaceId } : {}),
+  };
+  writeHostedWorkspaceIdentity(merged, storage);
+  return { ok: true, identity: merged };
+}
+
 export function reconcileHostedWorkspaceIdentity(
   origin: string | null,
   email: string | undefined,
   workspaceId: string | undefined,
   storage: StorageReadWrite | null = defaultLocalStorage(),
+  extraIdentities: readonly HostedWorkspaceIdentity[] = [],
 ): { ok: true; identity: HostedWorkspaceIdentity | null } | { ok: false; expected: HostedWorkspaceIdentity; actual: HostedWorkspaceIdentity } {
   if (!origin || !email?.trim()) return { ok: true, identity: readHostedWorkspaceIdentity(origin, storage) };
   const actual: HostedWorkspaceIdentity = {
@@ -344,21 +480,15 @@ export function reconcileHostedWorkspaceIdentity(
     email: normalizeEmail(email),
     ...(workspaceId?.trim() ? { workspaceId: workspaceId.trim() } : {}),
   };
-  const existing = readHostedWorkspaceIdentity(origin, storage);
-  if (!existing) {
-    writeHostedWorkspaceIdentity(actual, storage);
-    return { ok: true, identity: actual };
+  const recorded: HostedWorkspaceIdentity[] = [];
+  const fromLocal = readHostedWorkspaceIdentity(origin, storage);
+  if (fromLocal) recorded.push(fromLocal);
+  recorded.push(...readLocalStorageDraftWorkspaces(origin, storage));
+  for (const item of extraIdentities) {
+    const parsed = parseHostedWorkspaceIdentity(item, origin);
+    if (parsed) recorded.push(parsed);
   }
-  if (!sameHostedWorkspace(existing, actual)) {
-    return { ok: false, expected: existing, actual };
-  }
-  const merged: HostedWorkspaceIdentity = {
-    origin,
-    email: actual.email,
-    ...(actual.workspaceId ?? existing.workspaceId ? { workspaceId: actual.workspaceId ?? existing.workspaceId } : {}),
-  };
-  if (merged.workspaceId !== existing.workspaceId) writeHostedWorkspaceIdentity(merged, storage);
-  return { ok: true, identity: merged };
+  return reconcileAgainstIdentities(origin, actual, recorded, storage);
 }
 
 export async function probeHostedSession(
@@ -443,10 +573,16 @@ export async function probeHostedSession(
 
 // ------------------------------------------------------------------ shared runtime pause/resume store
 
+type BeforeReentryHook = () => Promise<unknown>;
+type OutboxIdentityReader = (origin: string) => Promise<HostedWorkspaceIdentity[]> | HostedWorkspaceIdentity[];
+
 let runtimeStatus: HostedRuntimeStatus = { kind: 'active', mode: 'local', identity: null };
 const runtimeListeners = new Set<() => void>();
 const resumeListeners = new Set<() => void>();
-const beforeReentryHooks = new Set<() => Promise<unknown>>();
+const permanentBeforeReentryHooks = new Set<BeforeReentryHook>();
+const beforeReentryHooks = new Set<BeforeReentryHook>();
+const permanentOutboxIdentityReaders = new Set<OutboxIdentityReader>();
+const outboxIdentityReaders = new Set<OutboxIdentityReader>();
 let inFlightCheck: Promise<HostedSessionState> | null = null;
 let lastResumeNoticeAt = 0;
 
@@ -480,15 +616,74 @@ export function subscribeHostedResume(listener: () => void): () => void {
 }
 
 /** Registers a bounded persist hook (such as awaiting pending IndexedDB writes) before Access re-entry navigates. */
-export function registerBeforeHostedReentry(hook: () => Promise<unknown>): () => void {
-  beforeReentryHooks.add(hook);
-  return () => beforeReentryHooks.delete(hook);
+export function registerBeforeHostedReentry(
+  hook: BeforeReentryHook,
+  options: { permanent?: boolean } = {},
+): () => void {
+  const set = options.permanent ? permanentBeforeReentryHooks : beforeReentryHooks;
+  set.add(hook);
+  return () => set.delete(hook);
+}
+
+/** Registers a reader for workspace identities stored alongside device draft outboxes (e.g. IndexedDB job drafts). */
+export function registerHostedOutboxIdentityReader(
+  reader: OutboxIdentityReader,
+  options: { permanent?: boolean } = {},
+): () => void {
+  const set = options.permanent ? permanentOutboxIdentityReaders : outboxIdentityReaders;
+  set.add(reader);
+  return () => set.delete(reader);
+}
+
+/**
+ * Returns the current hosted workspace identity to stamp onto newly saved hosted drafts,
+ * or null in local loopback mode or when no hosted identity is known yet.
+ */
+export function getHostedWorkspaceIdentityForDraft(status: HostedRuntimeStatus = runtimeStatus): HostedWorkspaceIdentity | null {
+  if (status.kind === 'active' && status.mode === 'local') return null;
+  return 'identity' in status ? status.identity : status.expected;
+}
+
+/**
+ * Verifies a draft's stamped hosted workspace against the currently active hosted session before syncing.
+ * Unstamped drafts (pre-existing device data or local-mode drafts) pass without rewrite.
+ * A mismatched draft triggers `workspace_mismatch` without purging storage and returns false so nothing sends.
+ */
+export function verifyHostedDraftWorkspace(
+  draftWorkspace: HostedWorkspaceIdentity | null | undefined,
+  status: HostedRuntimeStatus = runtimeStatus,
+): boolean {
+  if (!draftWorkspace) return true;
+  if (status.kind === 'active' && status.mode === 'local') return true;
+  if (status.kind === 'workspace_mismatch') return false;
+  if (status.kind === 'active' && status.mode === 'cloudflare_access' && status.identity) {
+    if (!sameHostedWorkspace(draftWorkspace, status.identity)) {
+      publishRuntime({
+        kind: 'workspace_mismatch',
+        message: hostedWorkspaceMismatchMessage,
+        expected: draftWorkspace,
+        actual: status.identity,
+      });
+      return false;
+    }
+  }
+  return true;
 }
 
 /** True when draft sync must pause (expired Access session, forbidden/refused, workspace mismatch, or unverified offline hosted start). */
 export function isHostedSyncPaused(status: HostedRuntimeStatus = runtimeStatus): boolean {
   if (status.kind !== 'active') return true;
   return status.mode === 'offline';
+}
+
+/**
+ * True when browser offline status should pause automatic hosted sync and polling.
+ * In local loopback mode (`active` + `local`), the local Node API runs on the same machine
+ * and remains reachable even when `navigator.onLine === false`.
+ */
+export function isHostedOffline(status: HostedRuntimeStatus = runtimeStatus): boolean {
+  if (status.kind === 'active' && status.mode === 'local') return false;
+  return typeof navigator !== 'undefined' && navigator.onLine === false;
 }
 
 export function isHostedAuthRequired(status: HostedRuntimeStatus = runtimeStatus): boolean {
@@ -531,6 +726,7 @@ export function applyHostedSessionProbe(
   result: HostedSessionState,
   origin: string | null = defaultOrigin(),
   storage: StorageReadWrite | null = defaultLocalStorage(),
+  extraIdentities: readonly HostedWorkspaceIdentity[] = [],
 ): HostedRuntimeStatus {
   const wasPaused = isHostedSyncPaused(runtimeStatus);
   if (result.status === 'checking') return runtimeStatus;
@@ -541,17 +737,17 @@ export function applyHostedSessionProbe(
   }
 
   if (result.status === 'open' && result.mode === 'offline') {
-    const identity = readHostedWorkspaceIdentity(origin, storage);
+    const identity = readHostedWorkspaceIdentity(origin, storage) ?? extraIdentities[0] ?? null;
     publishRuntime({ kind: 'active', mode: 'offline', identity });
     return runtimeStatus;
   }
 
   if (result.status === 'open' && result.mode === 'cloudflare_access') {
-    const check = reconcileHostedWorkspaceIdentity(origin, result.email, result.workspaceId, storage);
+    const check = reconcileHostedWorkspaceIdentity(origin, result.email, result.workspaceId, storage, extraIdentities);
     if (!check.ok) {
       publishRuntime({
         kind: 'workspace_mismatch',
-        message: 'Signed in to a different owner workspace than the drafts stored on this device. Pending device drafts are paused and were not sent.',
+        message: hostedWorkspaceMismatchMessage,
         expected: check.expected,
         actual: check.actual,
       });
@@ -562,7 +758,7 @@ export function applyHostedSessionProbe(
   }
 
   if (result.status === 'signin') {
-    const identity = readHostedWorkspaceIdentity(origin, storage);
+    const identity = readHostedWorkspaceIdentity(origin, storage) ?? extraIdentities[0] ?? null;
     publishRuntime({
       kind: 'auth_required',
       source: result.source ?? 'unauthorized',
@@ -573,7 +769,7 @@ export function applyHostedSessionProbe(
   }
 
   if (result.status === 'blocked') {
-    const identity = readHostedWorkspaceIdentity(origin, storage);
+    const identity = readHostedWorkspaceIdentity(origin, storage) ?? extraIdentities[0] ?? null;
     publishRuntime({
       kind: 'forbidden',
       code: 'forbidden',
@@ -584,6 +780,42 @@ export function applyHostedSessionProbe(
   return runtimeStatus;
 }
 
+/** Collects all persisted workspace identities across the IDB mirror and registered draft outbox readers. */
+export async function readAsyncHostedWorkspaceIdentities(
+  origin: string | null = defaultOrigin(),
+): Promise<HostedWorkspaceIdentity[]> {
+  if (!origin) return [];
+  const found: HostedWorkspaceIdentity[] = [];
+  const fromIdb = await readHostedWorkspaceIdentityIdb(origin).catch(() => null);
+  if (fromIdb) found.push(fromIdb);
+  const readers = [...permanentOutboxIdentityReaders, ...outboxIdentityReaders];
+  const results = await Promise.allSettled(readers.map((reader) => reader(origin)));
+  for (const res of results) {
+    if (res.status !== 'fulfilled' || !Array.isArray(res.value)) continue;
+    for (const item of res.value) {
+      const parsed = parseHostedWorkspaceIdentity(item, origin);
+      if (parsed) found.push(parsed);
+    }
+  }
+  return found;
+}
+
+/**
+ * Reconciles a session probe asynchronously against localStorage, the IndexedDB identity mirror,
+ * and any hosted draft outboxes before opening or resuming sync.
+ */
+export async function applyHostedSessionProbeAsync(
+  result: HostedSessionState,
+  origin: string | null = defaultOrigin(),
+  storage: StorageReadWrite | null = defaultLocalStorage(),
+): Promise<HostedRuntimeStatus> {
+  if (result.status === 'checking' || (result.status === 'open' && result.mode === 'local')) {
+    return applyHostedSessionProbe(result, origin, storage);
+  }
+  const extra = await readAsyncHostedWorkspaceIdentities(origin);
+  return applyHostedSessionProbe(result, origin, storage, extra);
+}
+
 /** Single-flight session verification against `/api/auth/session`; resumes pending draft sync if verified on the same workspace. */
 export async function recheckHostedSession(
   fetcher: typeof fetch = fetch,
@@ -591,8 +823,8 @@ export async function recheckHostedSession(
   origin: string | null = defaultOrigin(),
 ): Promise<HostedSessionState> {
   if (inFlightCheck) return inFlightCheck;
-  const run = probeHostedSession(fetcher, storage, origin).then((result) => {
-    applyHostedSessionProbe(result, origin, storage);
+  const run = probeHostedSession(fetcher, storage, origin).then(async (result) => {
+    await applyHostedSessionProbeAsync(result, origin, storage);
     return result;
   }).finally(() => {
     if (inFlightCheck === run) inFlightCheck = null;
@@ -604,37 +836,58 @@ export async function recheckHostedSession(
 /**
  * Persists pending local device writes, stores the current same-origin job hash in sessionStorage,
  * and reloads strictly on the current origin so Cloudflare Access handles sign-in safely.
+ *
+ * If a pending local device write (such as an IndexedDB save) does not finish within `persistTimeoutMs`
+ * or fails, navigation is HELD (returns `false`) so leaving the page cannot cut off and lose the edit.
  */
 export async function reenterHostedAccess(options: {
   location?: LocationLike | null;
   sessionStorage?: SessionStorageLike | null;
   navigate?: (url: string) => void;
   persistTimeoutMs?: number;
-} = {}): Promise<void> {
+} = {}): Promise<boolean> {
   const loc = options.location === undefined ? (typeof location === 'undefined' ? null : location) : options.location;
   const store = options.sessionStorage === undefined ? defaultSessionStorage() : options.sessionStorage;
   const timeoutMs = options.persistTimeoutMs ?? 2_000;
 
   // Flush any pending device persistence (such as IndexedDB writes) before navigating away.
-  if (beforeReentryHooks.size > 0) {
+  const hooks = [...permanentBeforeReentryHooks, ...beforeReentryHooks];
+  if (hooks.length > 0) {
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let persisted = false;
     try {
-      await Promise.race([
-        Promise.allSettled([...beforeReentryHooks].map((hook) => hook())),
-        new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutMs); }),
+      const outcome = await Promise.race([
+        Promise.allSettled(hooks.map((hook) => hook())).then((results) => ({
+          done: true as const,
+          ok: results.every((entry) => entry.status === 'fulfilled' && entry.value !== false),
+        })),
+        new Promise<{ done: false }>((resolve) => {
+          timer = setTimeout(() => resolve({ done: false }), timeoutMs);
+        }),
       ]);
+      persisted = outcome.done && outcome.ok;
     } finally {
       if (timer !== undefined) clearTimeout(timer);
+    }
+    if (!persisted) {
+      if (runtimeStatus.kind === 'auth_required') {
+        publishRuntime({
+          ...runtimeStatus,
+          message: hostedReentryPersistPendingMessage,
+        });
+      }
+      return false;
     }
   }
 
   saveHostedReturnHash(loc, store);
-  if (!loc) return;
+  if (!loc) return true;
   if (options.navigate) {
     options.navigate(safeCurrentOriginReentryUrl(loc));
-    return;
+    return true;
   }
   loc.reload();
+  return true;
 }
 
 export function resetHostedSessionForTests(): void {
@@ -642,6 +895,7 @@ export function resetHostedSessionForTests(): void {
   runtimeListeners.clear();
   resumeListeners.clear();
   beforeReentryHooks.clear();
+  outboxIdentityReaders.clear();
   inFlightCheck = null;
   lastResumeNoticeAt = 0;
 }

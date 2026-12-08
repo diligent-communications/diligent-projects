@@ -58,38 +58,41 @@ test('probeHostedSession opens authenticated Cloudflare Access sessions and prom
   assert.deepEqual(offline, { status: 'open', mode: 'offline' });
 });
 
-test('probeHostedSession distinguishes Access redirects and arbitrary redirects from offline outages', async () => {
+test('probeHostedSession handles browser opaqueredirect safely without following and classifies raw non-browser 3xx responses when Location is exposed', async () => {
   const storage = memoryStorage();
   storage.setItem('projects.hostedSessionSeen', '1');
   const origin = 'https://projects.synthetic.test';
 
-  // Cloudflare Access 302 redirect on /api/auth/session must request sign-in, never pretend offline.
+  // In a real browser (verified in BrowserOS Neo), fetch(..., { redirect: 'manual' }) exposes EVERY 3xx redirect
+  // (Access or non-Access) identically as opaqueredirect with status 0 and empty headers (no Location).
+  // The browser never follows the redirect, and opaqueredirect pauses sync for strictly same-origin re-entry.
   let seenRedirect: RequestRedirect | undefined;
-  const accessRedirect = await probeHostedSession(async (_url, init) => {
+  const opaque = await probeHostedSession(async (_url, init) => {
     seenRedirect = init?.redirect;
-    return new Response(null, {
-      status: 302,
-      headers: { location: 'https://synthetic-team.cloudflareaccess.com/cdn-cgi/access/login/projects.synthetic.test' },
-    });
+    return {
+      status: 0,
+      ok: false,
+      type: 'opaqueredirect',
+      redirected: false,
+      url: `${origin}/api/auth/session`,
+      headers: new Headers(),
+    } as unknown as Response;
   }, storage, origin);
   assert.equal(seenRedirect, 'manual');
+  assert.equal(opaque.status, 'signin');
+  assert.equal(opaque.mode, 'cloudflare_access');
+  assert.equal(opaque.source, 'access_redirect');
+
+  // Non-browser runtimes / synthetic Responses that expose raw 3xx status and Location headers:
+  // Access Location requests sign-in, while a non-Access Location is refused as unexpected_redirect without following.
+  const accessRedirect = await probeHostedSession(async () => new Response(null, {
+    status: 302,
+    headers: { location: 'https://synthetic-team.cloudflareaccess.com/cdn-cgi/access/login/projects.synthetic.test' },
+  }), storage, origin);
   assert.equal(accessRedirect.status, 'signin');
   assert.equal(accessRedirect.mode, 'cloudflare_access');
   assert.equal(accessRedirect.source, 'access_redirect');
 
-  // Browser opaqueredirect (status 0, empty headers) also requests sign-in rather than offline.
-  const opaque = await probeHostedSession(async () => ({
-    status: 0,
-    ok: false,
-    type: 'opaqueredirect',
-    redirected: false,
-    url: '',
-    headers: new Headers(),
-  } as unknown as Response), storage, origin);
-  assert.equal(opaque.status, 'signin');
-  assert.equal(opaque.source, 'access_redirect');
-
-  // Arbitrary non-Access 302 redirect is refused as blocked and never followed or treated as a login URL.
   const evilRedirect = await probeHostedSession(async () => new Response(null, {
     status: 302,
     headers: { location: 'https://evil.example/phish-login' },
@@ -198,6 +201,63 @@ test('reenterHostedAccess awaits pending persists, saves current-origin return h
       consumeHostedReturnHash({ origin: 'https://other.synthetic.test', hash: '' }, sessionStore),
       null,
     );
+  } finally {
+    resetHostedSessionForTests();
+  }
+});
+
+test('reenterHostedAccess holds navigation when a pending persist exceeds the grace period so edits are never lost', async () => {
+  resetHostedSessionForTests();
+  try {
+    const sessionStore = memoryStorage();
+    reportHostedSessionExpired({ source: 'unauthorized' });
+
+    let releaseWrite!: () => void;
+    let writeFinished = false;
+    const writeGate = new Promise<void>((resolve) => { releaseWrite = resolve; }).then(() => {
+      writeFinished = true;
+    });
+    const unregister = registerBeforeHostedReentry(() => writeGate);
+
+    const loc = {
+      origin: 'https://projects.synthetic.test',
+      pathname: '/',
+      search: '',
+      hash: '#/job/SYN-SLOW-IDB/estimate',
+      reload: () => { throw new Error('must not reload while persist is still pending'); },
+    };
+    let navigatedTo: string | null = null;
+
+    // Hold the pending write past the re-entry grace timeout -> navigation MUST be held (false).
+    const firstAttempt = await reenterHostedAccess({
+      location: loc,
+      sessionStorage: sessionStore,
+      persistTimeoutMs: 40,
+      navigate: (url) => { navigatedTo = url; },
+    });
+    assert.equal(firstAttempt, false, 'reenterHostedAccess must refuse to navigate when pending write exceeds grace period');
+    assert.equal(navigatedTo, null, 'must not navigate away before pending IndexedDB write finishes');
+    assert.equal(writeFinished, false);
+    const heldStatus = getHostedRuntimeStatus();
+    assert.equal(heldStatus.kind, 'auth_required');
+    if (heldStatus.kind === 'auth_required') {
+      assert.match(heldStatus.message, /still saving/i);
+    }
+
+    // Release the slow write; once finished, re-entry navigates safely on the same origin without losing the edit.
+    releaseWrite();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(writeFinished, true);
+
+    const secondAttempt = await reenterHostedAccess({
+      location: loc,
+      sessionStorage: sessionStore,
+      persistTimeoutMs: 40,
+      navigate: (url) => { navigatedTo = url; },
+    });
+    unregister();
+    assert.equal(secondAttempt, true);
+    assert.equal(navigatedTo, 'https://projects.synthetic.test/#/job/SYN-SLOW-IDB/estimate');
   } finally {
     resetHostedSessionForTests();
   }

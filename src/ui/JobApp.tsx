@@ -38,7 +38,7 @@ import { AppShell } from '../shell/AppShell';
 import { areaTitle } from '../shell/nav';
 import { jobHref, routeFromHash, type JobRoute, type Route } from '../shell/routes';
 import { estimateStatus, removeStatusItem, setStatusItem } from '../shell/status';
-import { isHostedSyncPaused, subscribeHostedResume } from './hosted-session';
+import { isHostedOffline, isHostedSyncPaused, subscribeHostedResume } from './hosted-session';
 import { useHostedRuntimeStatus, useHostedSessionActions } from './HostedAuthGate';
 
 
@@ -153,7 +153,7 @@ export function JobApp() {
     const refresh = () => {
       if (reading || document.visibilityState === 'hidden') return;
       reading = true;
-      const jobsRead = isHostedSyncPaused() || (typeof navigator !== 'undefined' && navigator.onLine === false)
+      const jobsRead = isHostedSyncPaused() || isHostedOffline()
         ? Promise.resolve()
         : readJobs().then((jobs) => {
           if (!live) return;
@@ -351,6 +351,7 @@ function JobWorkspace({ jobId, route, jobCount, jobStage, jobContractStage, init
   // The page reads the local API once when it loads; Preview pins only after that read has settled.
   const [loadRefreshSettled, setLoadRefreshSettled] = useState(Boolean(initialRecord));
   const [checkingApi, setCheckingApi] = useState(false);
+  const [onlineResumeTick, setOnlineResumeTick] = useState(0);
   const checkingApiRef = useRef(false);
   const recordRef = useRef<LocalRecord | null>(null);
   const unsavedEdit = record?.snapshot.draft ? pendingEditsBlockPreview(pendingEdits, template, record.snapshot.draft) : false;
@@ -478,8 +479,8 @@ function JobWorkspace({ jobId, route, jobCount, jobStage, jobContractStage, init
   useEffect(() => {
     const onUnload = (event: BeforeUnloadEvent) => {
       const current = recordRef.current;
-      // A typed quantity or manual cost not yet in the draft also warns. A valid quantity is saved on pagehide, but the browser may not finish that save.
-      if (!unsavedEditRef.current && (!current || (!current.tabNotice && !current.browserSaveError))) return;
+      // A typed quantity or manual cost not yet in the draft also warns. An edit still saving to IndexedDB (!stored) also warns.
+      if (!unsavedEditRef.current && (!current || (current.stored && !current.tabNotice && !current.browserSaveError))) return;
       event.preventDefault();
       event.returnValue = 'Reloading or closing this tab loses the unsaved edit on this tab.';
     };
@@ -530,8 +531,7 @@ function JobWorkspace({ jobId, route, jobCount, jobStage, jobContractStage, init
   }, [unsavedEdit]);
 
   useEffect(() => {
-    if (!record || !recordNeedsSync(record) || hostedPaused) return undefined;
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) return undefined;
+    if (!record || !recordNeedsSync(record) || hostedPaused || isHostedOffline(hostedRuntime)) return undefined;
     const applyFlush = (next: LocalRecord) => {
       setRecord((current) => {
         if (!current) return next;
@@ -541,24 +541,27 @@ function JobWorkspace({ jobId, route, jobCount, jobStage, jobContractStage, init
       });
     };
     const timer = window.setTimeout(() => {
-      if (isHostedSyncPaused()) return;
+      if (isHostedSyncPaused() || isHostedOffline()) return;
       void flushJob(jobId, applyFlush).then((next) => {
         if (!next) return;
         applyFlush(next);
       });
     }, 250);
     return () => window.clearTimeout(timer);
-  }, [jobId, record, hostedPaused]);
+  }, [jobId, record, hostedPaused, hostedRuntime, onlineResumeTick]);
 
   useEffect(() => {
     const resumePending = () => {
-      if (isHostedSyncPaused()) return;
+      if (isHostedSyncPaused() || isHostedOffline()) return;
       const current = recordRef.current;
       if (!current) return;
       const next = recordAfterOnline(current);
-      if (next === current) return;
-      recordRef.current = next;
-      setRecord(next);
+      if (next !== current) {
+        recordRef.current = next;
+        setRecord(next);
+      } else if (recordNeedsSync(current)) {
+        setOnlineResumeTick((count) => count + 1);
+      }
     };
     const unsubResume = subscribeHostedResume(resumePending);
     window.addEventListener('online', resumePending);

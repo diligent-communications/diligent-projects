@@ -2,14 +2,17 @@ import { removeProposalPlan } from '../estimate/proposal.ts';
 import {
   classifyHostedResponse,
   classifyHostedResponseWithBody,
+  getHostedWorkspaceIdentityForDraft,
   HostedAuthRequiredError,
   HostedForbiddenError,
   readOptionalJsonBody,
   registerBeforeHostedReentry,
+  registerHostedOutboxIdentityReader,
   reportHostedSessionExpired,
   reportHostedSessionForbidden,
+  verifyHostedDraftWorkspace,
 } from '../ui/hosted-session.ts';
-import { deleteFile as deleteStoredFile, loadFile as loadStoredFile, loadRecord as loadStoredRecord, saveFile as saveStoredFile, saveRecord as saveStoredRecord } from './browser-store.ts';
+import { deleteFile as deleteStoredFile, listJobRecords, loadFile as loadStoredFile, loadRecord as loadStoredRecord, saveFile as saveStoredFile, saveRecord as saveStoredRecord } from './browser-store.ts';
 import { nonFiniteNumberPath } from './limits.ts';
 import { type SavePurpose } from './record-save.ts';
 import { restoresOmittedSavedText, type SavedCustomerFurnished } from './reconcile.ts';
@@ -43,12 +46,27 @@ const flushListeners = new Map<string, (record: LocalRecord) => void>();
 const requestTimeoutMs = 8000;
 
 /** Await all queued IndexedDB record writes before navigating away for Access re-entry. */
-export async function waitForPendingJobPersists(): Promise<void> {
-  if (editChains.size === 0) return;
-  await Promise.allSettled([...editChains.values()]);
+export async function waitForPendingJobPersists(): Promise<boolean> {
+  while (editChains.size > 0) {
+    await Promise.allSettled([...editChains.values()]);
+  }
+  return true;
 }
 
-registerBeforeHostedReentry(waitForPendingJobPersists);
+registerBeforeHostedReentry(waitForPendingJobPersists, { permanent: true });
+
+registerHostedOutboxIdentityReader(async (origin) => {
+  if (!storage.listRecords) return [];
+  if (storage === browserStorage && typeof indexedDB === 'undefined') return [];
+  try {
+    const records = await storage.listRecords();
+    return records
+      .map((record) => record.hostedWorkspace)
+      .filter((ws): ws is NonNullable<LocalRecord['hostedWorkspace']> => Boolean(ws && ws.origin === origin));
+  } catch {
+    return [];
+  }
+}, { permanent: true });
 
 class ApiRejected extends Error {
   /** The API's own code and wording when it refused the content of a sync write. */
@@ -86,6 +104,7 @@ export function isContentRefusal(status: number, body: Record<string, unknown>):
 const browserStorage: JobStorage = {
   loadRecord: loadStoredRecord,
   saveRecord: saveStoredRecord,
+  listRecords: listJobRecords,
   loadFile: loadStoredFile,
   saveFile: saveStoredFile,
   deleteFile: deleteStoredFile,
@@ -131,8 +150,15 @@ function loadRecord(jobId: string) {
   return storage.loadRecord(jobId);
 }
 
+function withHostedWorkspace(record: LocalRecord): LocalRecord {
+  if (record.hostedWorkspace) return record;
+  const hostedWorkspace = getHostedWorkspaceIdentityForDraft();
+  return hostedWorkspace ? { ...record, hostedWorkspace } : record;
+}
+
 async function remember(record: LocalRecord, purpose: SavePurpose): Promise<LocalRecord> {
-  const outcome = await storage.saveRecord(record, purpose);
+  const stamped = withHostedWorkspace(record);
+  const outcome = await storage.saveRecord(stamped, purpose);
   if (outcome.status === 'stored') {
     if (purpose === 'sync') {
       broadcastStored(outcome.record);
@@ -179,7 +205,11 @@ export async function persistRecord(record: LocalRecord, purpose: 'edit' | 'reso
   const jobId = record.snapshot.jobId;
   const previous = editChains.get(jobId) ?? Promise.resolve();
   const run = previous.then(() => remember(record, purpose), () => remember(record, purpose));
-  editChains.set(jobId, run.then(() => undefined, () => undefined));
+  const tail = run.then(() => undefined, () => undefined);
+  editChains.set(jobId, tail);
+  void tail.finally(() => {
+    if (editChains.get(jobId) === tail) editChains.delete(jobId);
+  });
   try {
     return await run;
   } catch {
@@ -526,7 +556,7 @@ export async function loadApiJob(jobId: string, writerId: string): Promise<Local
     writerId,
   };
   try {
-    const outcome = await storage.saveRecord(record, 'refresh');
+    const outcome = await storage.saveRecord(withHostedWorkspace(record), 'refresh');
     return outcome.status === 'stored' ? outcome.record : outcome.stored;
   } catch {
     return { ...record, browserSaveError: true };
@@ -605,6 +635,7 @@ export function flushJob(jobId: string, onRecord?: (record: LocalRecord) => void
 async function flushBody(jobId: string): Promise<LocalRecord | null> {
   let current = await loadRecord(jobId);
   if (!current || current.conflict || current.tabNotice) return current;
+  if (!verifyHostedDraftWorkspace(current.hostedWorkspace)) return current;
   if (current.saveState === 'damaged') current = { ...current, saveState: 'local', syncError: undefined };
   try {
     if (current.baseRevision == null) {

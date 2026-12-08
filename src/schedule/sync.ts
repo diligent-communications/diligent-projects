@@ -17,6 +17,8 @@ import {
   readOptionalJsonBody,
   reportHostedSessionExpired,
   reportHostedSessionForbidden,
+  verifyHostedDraftWorkspace,
+  type HostedWorkspaceIdentity,
 } from '../ui/hosted-session.ts';
 
 import { documentProblem, type IsoDate, type ScheduleDocument } from './model.ts';
@@ -193,8 +195,9 @@ async function syncQueuedStart(
 export async function syncScheduleOnce(
   access: Access,
   transport: ScheduleTransport,
-  options: { retryScheduled: boolean; newId?: () => string; now?: () => number; start?: typeof sendScheduleStart },
+  options: { retryScheduled: boolean; newId?: () => string; now?: () => number; start?: typeof sendScheduleStart; draftWorkspace?: () => HostedWorkspaceIdentity | null },
 ): Promise<SyncStep> {
+  if (!verifyHostedDraftWorkspace(options.draftWorkspace?.())) return 'paused';
   const current: ScheduleDraft = access.get();
   if (current.startRequestId && current.pending?.requestId === current.startRequestId
     && (current.saveState === 'local' || current.saveState === 'uncertain')) {
@@ -340,11 +343,15 @@ export type ScheduleSyncController = SyncController;
 export function createScheduleSyncController(
   access: { get: () => LocalSchedule | null; set: (next: LocalSchedule) => void },
   transport: ScheduleTransport,
-  options: SyncControllerOptions & { newId?: () => string } = {},
+  options: SyncControllerOptions & { newId?: () => string; draftWorkspace?: () => HostedWorkspaceIdentity | null } = {},
 ): ScheduleSyncController {
   return createSyncController(access, {
     needsWork: (record) => record.saveState === 'local' || record.saveState === 'uncertain',
-    step: (recordAccess, stepOptions) => syncScheduleOnce(recordAccess, transport, { ...stepOptions, newId: options.newId }),
+    step: (recordAccess, stepOptions) => syncScheduleOnce(recordAccess, transport, {
+      ...stepOptions,
+      newId: options.newId,
+      draftWorkspace: options.draftWorkspace,
+    }),
     isSending: (record) => record.saveState === 'sending',
     sendingAt: (record) => record.sendingAt,
     recoverStaleSending,

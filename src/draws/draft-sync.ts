@@ -6,7 +6,7 @@ import {
   recoverStaleSending, type DrawsBase, type DrawsSend, type LocalDraws,
 } from './offline-draft.ts';
 import { createSyncController, type SyncController, type SyncControllerOptions, type SyncStep } from '../offline/sync-controller.ts';
-import { HostedAuthRequiredError, HostedForbiddenError } from '../ui/hosted-session.ts';
+import { HostedAuthRequiredError, HostedForbiddenError, verifyHostedDraftWorkspace, type HostedWorkspaceIdentity } from '../ui/hosted-session.ts';
 
 export type DrawsTransport = {
   send: (request: DrawsSend) => Promise<CommandResult>;
@@ -29,8 +29,9 @@ type Access = { get: () => LocalDraws; set: (record: LocalDraws) => void };
 export async function syncDrawsOnce(
   access: Access,
   transport: DrawsTransport,
-  options: { retryScheduled: boolean; now?: () => number },
+  options: { retryScheduled: boolean; now?: () => number; draftWorkspace?: () => HostedWorkspaceIdentity | null },
 ): Promise<SyncStep> {
+  if (!verifyHostedDraftWorkspace(options.draftWorkspace?.())) return 'paused';
   const current = access.get();
   if (current.saveState === 'conflict' && !current.conflict) {
     return readCompetingSave(access, transport, current, options.retryScheduled);
@@ -146,7 +147,7 @@ export function createDrawsSyncController(
   jobId: string,
   access: { get: () => LocalDraws; set: (record: LocalDraws) => void },
   transport: DrawsTransport,
-  options?: SyncControllerOptions,
+  options?: SyncControllerOptions & { draftWorkspace?: () => HostedWorkspaceIdentity | null },
 ): SyncController {
   let checkedRevision: number | null = null;
   let live = true;
@@ -154,6 +155,7 @@ export function createDrawsSyncController(
     needsWork: (current) => current.saveState === 'local' || current.saveState === 'uncertain'
       || (current.saveState === 'conflict' && !current.conflict),
     async step(steps, stepOptions) {
+      if (!verifyHostedDraftWorkspace(options?.draftWorkspace?.())) return 'paused';
       const before = steps.get();
       if (before.saveState === 'local' && checkedRevision !== before.base.revision) {
         let saved;
@@ -171,7 +173,7 @@ export function createDrawsSyncController(
           if (next.saveState !== 'local') return 'checked';
         }
       }
-      const outcome = await syncDrawsOnce(steps, transport, stepOptions);
+      const outcome = await syncDrawsOnce(steps, transport, { ...stepOptions, draftWorkspace: options?.draftWorkspace });
       const latest = steps.get();
       checkedRevision = outcome === 'sent' && latest.saveState === 'local' ? latest.base.revision : null;
       return outcome;

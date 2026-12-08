@@ -203,7 +203,12 @@ function OwnedDrawsWorkspace({ jobId, base, source, initialDrawId }: WorkspacePr
   }), [jobId, storage]);
 
   useEffect(() => {
-    const sync = createDrawsSyncController(jobId, { get: () => recordRef.current, set: setRecord }, transport);
+    const sync = createDrawsSyncController(
+      jobId,
+      { get: () => recordRef.current, set: setRecord },
+      transport,
+      { draftWorkspace: () => storage.workspaceOf?.(jobId) ?? null },
+    );
     controller.current = sync;
     const check = () => {
       if (isHostedSyncPaused()) return;
@@ -222,7 +227,7 @@ function OwnedDrawsWorkspace({ jobId, base, source, initialDrawId }: WorkspacePr
       window.removeEventListener('focus', check);
       document.removeEventListener('visibilitychange', visible);
     };
-  }, [jobId, setRecord, transport]);
+  }, [jobId, setRecord, transport, storage]);
 
   useEffect(() => controller.current?.kick(), [record]);
   useEffect(() => () => removeStatusItem('draws'), []);
