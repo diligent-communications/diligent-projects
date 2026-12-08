@@ -270,6 +270,43 @@ test('all retained colours resolve to the before values, even with the opposite 
   // The phone category band's Add item keeps the light button face, so it takes the button text colour.
   before['ui/job.css | @media (max-width: 600px) | .estimate-screen .estimate-category-title > button:nth-child(2) | color'] = [['#1f2328', '#f0f6fc']];
 
+  // Print-only Draws sheet rules always resolve to the fixed light print palette under either device scheme.
+  const drawsPrint = 'draws/draws.css | @media print | .draws-screen ';
+  for (const [rule, value] of [
+    ['.draws-sheet-print | color', '#1f2328'],
+    ['.draws-sheet-print | background', '#ffffff'],
+    ['.draws-sheet-print-notice | border', '1px solid #9a6700'],
+    ['.draws-sheet-print-notice | background', '#fff8c5'],
+    ['.draws-sheet-print-notice | color', '#9a6700'],
+    ['.draws-sheet-print-job-summary | border-top', '1px solid #d1d9e0'],
+    ['.draws-sheet-print-job-summary | border-bottom', '1px solid #d1d9e0'],
+    ['.draws-sheet-print-job-summary | color', '#59636e'],
+    ['.draws-sheet-print-job-summary strong | color', '#1f2328'],
+    ['.draws-sheet-print-held | border', '1px solid #d1d9e0'],
+    ['.draws-sheet-print-held | background', '#f6f8fa'],
+    ['.draws-sheet-print-held dt | color', '#59636e'],
+    ['.draws-sheet-print-section-head | border-bottom', '1px solid #d1d9e0'],
+    ['.draws-sheet-print-section-range | color', '#1f2328'],
+    ['.draws-sheet-print-section-count | color', '#59636e'],
+    ['.draws-sheet-print-table thead th | border-bottom', '1.5px solid #1f2328'],
+    ['.draws-sheet-print-table thead th.is-selected-draw | background', '#ddf4ff'],
+    ['.draws-sheet-print-table thead th.is-selected-draw | color', '#0969da'],
+    ['.draws-sheet-print-table td.is-selected-draw | background', '#ddf4ff'],
+    ['.draws-sheet-print-sub | color', '#59636e'],
+    ['.draws-sheet-print-table thead th.is-selected-draw .draws-sheet-print-sub | color', '#0969da'],
+    ['.draws-sheet-print-tag | color', '#59636e'],
+    ['.draws-sheet-print-table tr.row-band-category th | background', '#25292e'],
+    ['.draws-sheet-print-table tr.row-band-category th | color', '#ffffff'],
+    ['.draws-sheet-print-table tr.row-band-sub th | background', '#f6f8fa'],
+    ['.draws-sheet-print-table tr.row-band-sub th | color', '#1f2328'],
+    ['.draws-sheet-print-table tr.is-total th, .draws-screen .draws-sheet-print-table tr.is-total td | background', '#f6f8fa'],
+    ['.draws-sheet-print-table tr.is-total th, .draws-screen .draws-sheet-print-table tr.is-total td | border-top', '1.5px solid #1f2328'],
+    ['.draws-sheet-print-table tr.is-total th, .draws-screen .draws-sheet-print-table tr.is-total td | border-bottom', '1.5px solid #1f2328'],
+    ['.draws-sheet-print-table tr.is-closed th | color', '#59636e'],
+  ] as const) {
+    before[drawsPrint + rule] = [[value, value]];
+  }
+
 
   const retired = Object.keys(before).filter((key) => !(key in after));
   assert.equal(retired.length, 85);
