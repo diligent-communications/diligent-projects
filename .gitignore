@@ -7,3 +7,6 @@ checks/*.pdf
 checks/dilli-grid-pin.mjs
 *.tsbuildinfo
 stores/
+.dev.vars
+.dev.vars.*
+.wrangler/

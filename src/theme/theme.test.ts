@@ -270,6 +270,15 @@ test('all retained colours resolve to the before values, even with the opposite 
   // The phone category band's Add item keeps the light button face, so it takes the button text colour.
   before['ui/job.css | @media (max-width: 600px) | .estimate-screen .estimate-category-title > button:nth-child(2) | color'] = [['#1f2328', '#f0f6fc']];
 
+  const authGate = 'ui/hosted-auth-gate.css | ';
+  before[authGate + '.hosted-auth-shell | background'] = [['#ffffff', '#0d1117']];
+  before[authGate + '.hosted-auth-shell | color'] = [['#1f2328', '#f0f6fc']];
+  before[authGate + '.hosted-auth-panel | background'] = [['#ffffff', '#0d1117']];
+  before[authGate + '.hosted-auth-panel | border'] = [['0.0625rem solid #d1d9e0', '0.0625rem solid #3d444d']];
+  before[authGate + '.hosted-auth-heading | color'] = [['#1f2328', '#f0f6fc']];
+  before[authGate + '.hosted-auth-copy | color'] = [['#59636e', '#9198a1']];
+  before[authGate + '.hosted-auth-field label | color'] = [['#1f2328', '#f0f6fc']];
+
 
   const retired = Object.keys(before).filter((key) => !(key in after));
   assert.equal(retired.length, 85);

@@ -7,7 +7,7 @@
     "dev": "node --experimental-strip-types server/dev.ts",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
-    "test": "node --experimental-strip-types --test \"src/**/*.test.ts\" \"server/**/*.test.ts\" \"agent/**/*.test.ts\"",
+    "test": "node --experimental-strip-types --test \"src/**/*.test.ts\" \"server/**/*.test.ts\" \"agent/**/*.test.ts\" \"cloudflare/**/*.test.ts\"",
     "api": "node --experimental-strip-types server/listen.ts",
     "projects": "node --experimental-strip-types agent/projects.ts",
     "mcp": "node --experimental-strip-types agent/mcp-server.ts",

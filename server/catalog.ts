@@ -6,7 +6,7 @@
  */
 import { createHash } from 'node:crypto';
 import { canonicalJson, type Actor, type HistoryEntry } from '../src/jobs/revision.ts';
-import type { JobStore } from './job-store.ts';
+import type { JobStore } from './job-store-types.ts';
 
 // ---------------------------------------------------------------------------------------------------------------
 // Refusals

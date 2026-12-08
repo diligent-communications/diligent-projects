@@ -23,6 +23,7 @@
     "src/**/*.test.ts",
     "src/**/*.ts",
     "server/**/*.ts",
-    "agent/**/*.ts"
+    "agent/**/*.ts",
+    "cloudflare/**/*.ts"
   ]
 }
