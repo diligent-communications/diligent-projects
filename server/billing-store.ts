@@ -1,15 +1,23 @@
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { defaultContract } from '../src/billing/contract-wording.ts';
-import { BillingError, defaultNextNumber, defaultPrefix, invoiceNumberText, type Actor, type BillingSettings, type Business, type BusinessSigner, type Customer, type Invoice, type InvoiceLayoutVersion } from '../src/billing/model.ts';
+import { BillingError, invoiceNumberText, type Actor, type BillingSettings, type Customer, type Invoice, type InvoiceLayoutVersion } from '../src/billing/model.ts';
 import { defaultWaivers } from '../src/billing/waiver.ts';
 import type { KeptDrawPaper } from '../src/documents/paper.ts';
-import { sampleWordingNotice, type PaperEntry } from '../src/documents/wording.ts';
+import {
+  defaultSettings,
+  settingsWithWording,
+  storedSettings,
+  type LegacyBillingSettings,
+} from './billing-settings-workflow.ts';
 import { createWordingStore, type WordingStore } from './documents-store.ts';
 import { ownTable, ownValue } from './draws-store.ts';
 import type { JobStore } from './job-store.ts';
 import { stageBillingDatabase } from './jobs-stage.ts';
 import { isSharingError, renameStoreFile } from './rename-store-file.ts';
+import type { StoredBillingSettings } from './runtime-ports.ts';
+
+export { defaultSettings, settingsWithWording, storedSettings };
 
 export const billingBackupFiles = { record: 'billing.json', files: /^billing-logos\/[a-f0-9]{64}$/ };
 
@@ -29,13 +37,8 @@ export type BillingHistoryEntry = {
   note?: { kind: 'legacy_contract_signer'; signerName: string; signerTitle: string };
 };
 
-type StoredSettings = Omit<BillingSettings, 'waivers' | 'contract'>;
-type LegacySettings = Omit<StoredSettings, 'business' | 'logo'> & {
-  business: Partial<Business>;
-  logo?: StoredSettings['logo'];
-  waivers?: Partial<BillingSettings['waivers']>;
-  contract?: Partial<BillingSettings['contract']>;
-};
+type StoredSettings = StoredBillingSettings;
+type LegacySettings = LegacyBillingSettings;
 
 export type BillingJournalEntry = { operation: string; payloadHash: string; subject: string; revision: number; data: unknown };
 
@@ -74,49 +77,6 @@ export type BillingStore = {
   attachInvoicePaper: (invoiceId: string, reference: KeptDrawPaper) => KeptDrawPaper;
   markInvoicePaperPublished: (invoiceId: string, record: 'issue' | 'void', sha256: string) => void;
 };
-
-/** Wording comes from the install's document store. Keep the three old Billing read fields for existing readers. */
-export function settingsWithWording(settings: StoredSettings, wording: ReturnType<WordingStore['read']>): BillingSettings {
-  const progress = wording.papers['waiver.conditional_progress'];
-  const final = wording.papers['waiver.conditional_final'];
-  const terms = wording.papers['contract.terms'];
-  const preview = (entry?: PaperEntry) => entry ? { title: entry.slots.title, sample: entry.sample } : undefined;
-  const { signerName, signerTitle } = settings.business;
-  return {
-    ...settings,
-    waivers: {
-      signerName, signerTitle, progressText: progress?.slots.body ?? '', finalText: final?.slots.body ?? '',
-      progress: preview(progress), final: preview(final), enabled: wording.waiverOnEveryDraw,
-    },
-    contract: {
-      signerName, signerTitle,
-      text: terms?.sample ? `${sampleWordingNotice}\n\n${terms.slots.body}` : terms?.slots.body ?? '',
-    },
-  };
-}
-
-const emptyBusiness: Business = { name: '', address: '', phone: '', email: '', website: '', signerName: '', signerTitle: '' };
-
-export function defaultSettings(): StoredSettings {
-  return { revision: 1, prefix: defaultPrefix, nextNumber: defaultNextNumber, business: { ...emptyBusiness }, logo: null };
-}
-
-function legacySignerValue(waivers: Partial<BusinessSigner> | undefined, contract: Partial<BusinessSigner> | undefined, key: keyof BusinessSigner): string {
-  const waiverValue = waivers?.[key];
-  return waiverValue?.trim() ? waiverValue : contract?.[key] ?? '';
-}
-
-/** Select stored settings fields explicitly so old aliases never carry their wording into a new journal entry. */
-export function storedSettings({ revision, prefix, nextNumber, business, logo, waivers, contract }: LegacySettings): StoredSettings {
-  return {
-    revision, prefix, nextNumber, logo: logo ?? null,
-    business: {
-      ...emptyBusiness, ...business,
-      signerName: business.signerName ?? legacySignerValue(waivers, contract, 'signerName'),
-      signerTitle: business.signerTitle ?? legacySignerValue(waivers, contract, 'signerTitle'),
-    },
-  };
-}
 
 function emptyDatabase(): BillingDatabase {
   return { schema: 'billing-store/v1', settings: defaultSettings(), customers: ownTable(), invoices: ownTable(), requests: ownTable(), history: [] };

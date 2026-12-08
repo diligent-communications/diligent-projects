@@ -21,13 +21,15 @@
  *   verified R2 blobs or `ASSETS` fonts needed for that single request, then execute the exact
  *   shared synchronous catalog operation.
  */
+import { maxLogoBytes, type BillingSettings, type BusinessLogo } from '../src/billing/model.ts';
 import type { Actor, JobSnapshot, SubmitResult } from '../src/jobs/revision.ts';
 import { drawPaper, drawPaperTextMode, drawPaperUnsupportedTextMessage, frameDrawPaper } from '../src/documents/draw-paper.ts';
-import type { KeptDrawPaper, PaperFile } from '../src/documents/paper.ts';
+import type { KeptDrawPaper, PaperFile, PaperLogo } from '../src/documents/paper.ts';
 import { paperFallbackFaces } from '../src/documents/paper-frame.ts';
 import { UnsupportedPaperText } from '../src/documents/paper-text.ts';
 import {
   frameProposalPaper,
+  proposalAllowanceDisclosurePaperId,
   proposalPaperFileName,
   proposalPaperIdentity,
   proposalTextMode,
@@ -36,6 +38,8 @@ import {
 import type { DrawCommandType } from '../src/draws/commands.ts';
 import { isBillingHeld, isFiledOriginal, maxBillDocumentBytes } from '../src/draws/model.ts';
 import { buildDraftPacketPreview } from '../src/draws/packet.ts';
+import { logoMediaType, parseBusinessLogo, verifyBusinessLogoBytes } from '../server/billing-logo-core.ts';
+import { billingSettingsRefusals, createBillingSettingsOperations } from '../server/billing-settings-workflow.ts';
 import {
   OperationFailure,
   executeOperation,
@@ -49,6 +53,7 @@ import {
   type OperationRefusal,
   type Workflow,
 } from '../server/catalog.ts';
+import { createDocumentsWordingOperations, documentsWordingRefusals } from '../server/documents-workflow.ts';
 import {
   DrawsRefusal,
   buildAcceptEstimatePlan,
@@ -59,12 +64,8 @@ import {
 import { badSnapshot } from '../server/estimate-core.ts';
 import { createEstimateWorkflow } from '../server/estimate-workflow.ts';
 import {
-  createBillingGetSettingsOperation,
   createContractReadOperation,
-  createDocumentsReadOperations,
   createReadHistoryOriginalOperation,
-  defaultReadOnlyBillingSettings,
-  defaultReadOnlyWordingDatabase,
   referencedHistoryOriginal,
 } from '../server/hosted-reads.ts';
 import { hashBytes, type JobStore } from '../server/job-store-types.ts';
@@ -73,6 +74,7 @@ import { acceptedPacketByDigest, buildWorkingProposalPaper, createPaperDrawOpera
 import { bytesToBase64, previewDigest, renderProposalPaperFile } from '../server/paper-render.ts';
 import {
   ownValue,
+  type BillingSettingsStorePort,
   type DatedScheduleReadPort,
   type DrawsReadPort,
   type DrawsStorePort,
@@ -83,6 +85,8 @@ import {
   type ScheduleStorePort,
   type StoredDocumentVerifyPort,
   type ThemeStorePort,
+  type WordingDatabaseView,
+  type WordingStorePort,
 } from '../server/runtime-ports.ts';
 import { readDatedScheduleFromPort } from '../server/schedule-read.ts';
 import { createScheduleWorkflow } from '../server/schedule-workflow.ts';
@@ -94,6 +98,121 @@ import type { HostedWorkspaceStore } from './workspace-store.ts';
 
 /** Bounded maximum size of a rendered or read kept paper PDF (16 MiB). */
 export const MAX_KEPT_PAPER_BYTES = 16 * 1024 * 1024;
+
+/**
+ * The sole documented synthetic preview workspace identity (`wrangler.jsonc` -> `env.preview.vars.WORKSPACE_ID`).
+ * Every other workspace ID is treated as a real-class workspace and fails closed on acceptance until required
+ * Business Settings and approved applicable wording are configured.
+ */
+export const SYNTHETIC_PREVIEW_WORKSPACE_ID = 'synthetic-preview';
+
+export function isSyntheticPreviewWorkspace(workspaceId: string): boolean {
+  return workspaceId === SYNTHETIC_PREVIEW_WORKSPACE_ID;
+}
+
+/** Exact Business Settings fields required before a real-class hosted workspace can freeze an accepted estimate. */
+export const REQUIRED_HOSTED_ACCEPT_BUSINESS_FIELDS = [
+  ['name', 'Business name', 'business'],
+  ['address', 'Address', 'business'],
+  ['phone', 'Phone', 'business'],
+  ['email', 'Email', 'business'],
+  ['signerName', 'Signer', 'documents'],
+  ['signerTitle', "Signer's title", 'documents'],
+] as const;
+
+/**
+ * Server-side hosted acceptance setup gate.
+ * On real-class workspaces (every workspace other than exact `'synthetic-preview'`), refuses `estimate.accept`
+ * with an actionable `acceptance_setup_required` (409) or `wording_is_sample` (422) before freezing an empty
+ * business profile or missing/unapproved applicable wording (including `proposal.allowance_disclosure` on an
+ * allowance job).
+ */
+export function checkHostedRealWorkspaceAcceptSetup(params: {
+  workspaceId: string;
+  settings: BillingSettings;
+  wording: WordingDatabaseView;
+  hasAllowances: boolean;
+}): void {
+  if (isSyntheticPreviewWorkspace(params.workspaceId)) return;
+
+  const missingBusinessKeys: string[] = [];
+  const missingBusinessLabels: string[] = [];
+  const missingSignerLabels: string[] = [];
+  for (const [key, label, section] of REQUIRED_HOSTED_ACCEPT_BUSINESS_FIELDS) {
+    if (!params.settings.business[key].trim()) {
+      missingBusinessKeys.push(key);
+      if (section === 'business') missingBusinessLabels.push(label);
+      else missingSignerLabels.push(label);
+    }
+  }
+
+  const missingWordingKeys: string[] = [];
+  const missingWordingLabels: string[] = [];
+  const contractTerms = params.wording.papers['contract.terms'];
+  if (!contractTerms || !contractTerms.slots.body.trim()) {
+    missingWordingKeys.push('contract.terms');
+    missingWordingLabels.push('Contract terms');
+  } else if (contractTerms.sample) {
+    throw new DrawsRefusal('wording_is_sample', 'Wording for contract.terms is sample wording and cannot be accepted.', {
+      paper: 'contract.terms',
+    });
+  }
+
+  if (params.hasAllowances) {
+    const allowanceWording = params.wording.papers[proposalAllowanceDisclosurePaperId];
+    if (!allowanceWording || !allowanceWording.slots.body.trim()) {
+      missingWordingKeys.push(proposalAllowanceDisclosurePaperId);
+      missingWordingLabels.push('Proposal allowance disclosure');
+    } else if (allowanceWording.sample) {
+      throw new DrawsRefusal('wording_is_sample', undefined, {
+        paper: proposalAllowanceDisclosurePaperId,
+      });
+    }
+  }
+
+  if (missingBusinessKeys.length === 0 && missingWordingKeys.length === 0) return;
+
+  const sections: string[] = [];
+  const issues: string[] = [];
+  if (missingBusinessLabels.length > 0) {
+    const detail = `Settings → Business: ${missingBusinessLabels.join(', ')}.`;
+    sections.push(detail);
+    issues.push(`Complete ${detail}`);
+  }
+  const documentsMissing = [...missingSignerLabels, ...missingWordingLabels];
+  if (documentsMissing.length > 0) {
+    const detail = `Settings → Documents: ${documentsMissing.join(', ')}.`;
+    sections.push(detail);
+    issues.push(`Complete ${detail}`);
+  }
+
+  throw new DrawsRefusal(
+    'acceptance_setup_required',
+    `Complete required workspace setup before accepting this estimate. Missing in ${sections.join(' Missing in ')}`,
+    {
+      missingBusinessFields: missingBusinessKeys,
+      missingWording: missingWordingKeys,
+      issues,
+    },
+  );
+}
+
+const R2_MAX_ATTEMPTS = 3;
+
+async function retryR2<T>(attempt: () => Promise<T>): Promise<T> {
+  let lastError: unknown;
+  for (let i = 0; i < R2_MAX_ATTEMPTS; i += 1) {
+    try {
+      return await attempt();
+    } catch (error) {
+      lastError = error;
+      if (i + 1 < R2_MAX_ATTEMPTS) {
+        await new Promise((resolve) => setTimeout(resolve, 15 * (i + 1)));
+      }
+    }
+  }
+  throw lastError;
+}
 
 const HOSTED_DRAW_COMMANDS: readonly DrawCommandType[] = [
   'create_draft',
@@ -171,8 +290,15 @@ export const HOSTED_OPERATION_ALLOWLIST: ReadonlySet<string> = new Set([
   'paper.estimate',
   'paper.draw',
   'billing.get_settings',
+  'billing.update_settings',
+  'billing.set_logo',
+  'billing.remove_logo',
+  'billing.read_logo',
   'documents.wording_status',
   'documents.read_wording',
+  'documents.load_wording',
+  'documents.remove_wording',
+  'documents.update_settings',
   'contract.read',
   'schedule.templates',
   'schedule.read',
@@ -198,6 +324,8 @@ export const HOSTED_OPERATION_ALLOWLIST: ReadonlySet<string> = new Set([
 export type HostedRuntimePorts = {
   drawsFor: (store: JobStore) => DrawsReadPort | DrawsStorePort;
   schedulesFor: (store: JobStore) => ScheduleStorePort;
+  billingSettingsFor?: (store: JobStore) => BillingSettingsStorePort;
+  wordingFor?: (store: JobStore) => WordingStorePort;
   readBillingSettings: PreviewSettingsPort;
   readDatedSchedule: DatedScheduleReadPort;
   verifyStoredDocument: StoredDocumentVerifyPort;
@@ -217,11 +345,17 @@ export type HostedAsyncContext = {
 
 type RequestScopedState = {
   timeZone: string;
+  now: () => string;
   fonts?: PaperFontPort;
   stagedProposal?: {
     reference: KeptDrawPaper;
     expectedPreviewSha256: string;
   };
+  stagedLogo?: {
+    document: BusinessLogo;
+    encoded: string;
+  };
+  prefetchedLogos: Map<string, { document: BusinessLogo; bytesBase64: string }>;
   prefetchedProposals: Map<string, { file: PaperFile; preview: ProposalPaperDocument }>;
   prefetchedHistoryOriginals: Map<string, Uint8Array | 'damaged'>;
 };
@@ -289,6 +423,14 @@ function hostedScheduleStore(store: JobStore): ScheduleStorePort {
   return (store as HostedWorkspaceStore).schedules;
 }
 
+function hostedBillingSettingsStore(store: JobStore): BillingSettingsStorePort {
+  return (store as HostedWorkspaceStore).billingSettings;
+}
+
+function hostedWordingStore(store: JobStore): WordingStorePort {
+  return (store as HostedWorkspaceStore).wording;
+}
+
 function hostedThemeStore(store: JobStore): ThemeStorePort {
   const workspace = store as HostedWorkspaceStore;
   const unsupported = (): never => {
@@ -303,8 +445,14 @@ function hostedThemeStore(store: JobStore): ThemeStorePort {
   };
 }
 
-function defaultHostedPaperProfile(): { business: ReturnType<typeof defaultReadOnlyBillingSettings>['business']; logo?: undefined } {
-  return { business: defaultReadOnlyBillingSettings().business, logo: undefined };
+function defaultHostedPaperProfile(store: JobStore): { business: BillingSettings['business']; logo?: PaperLogo } {
+  const settings = hostedBillingSettingsStore(store).readStoredSettings();
+  if (!settings.logo) return { business: settings.business, logo: undefined };
+  const logo = hostedBillingSettingsStore(store).readLogo(settings.logo);
+  return {
+    business: settings.business,
+    logo: { ...settings.logo, bytesBase64: logo.bytesBase64 },
+  };
 }
 
 const unprefetchedFonts: PaperFontPort = {
@@ -328,7 +476,9 @@ const unprefetchedProposals: KeptProposalPaperPort = {
 export const defaultHostedPorts: HostedRuntimePorts = {
   drawsFor: hostedDrawsStore,
   schedulesFor: hostedScheduleStore,
-  readBillingSettings: () => defaultReadOnlyBillingSettings(),
+  billingSettingsFor: hostedBillingSettingsStore,
+  wordingFor: hostedWordingStore,
+  readBillingSettings: (store) => hostedBillingSettingsStore(store).readSettings(new Date().toISOString()),
   readDatedSchedule: (store, jobId, damagedMessage) => readDatedScheduleFromPort(hostedScheduleStore(store), jobId, damagedMessage),
   verifyStoredDocument(store, jobId, document) {
     const workspace = store as HostedWorkspaceStore;
@@ -354,6 +504,7 @@ const hostedRefusalOverrides: Record<string, number> = {
 const paperWorkflowRefusals: Record<string, number> = {
   paper_file_damaged: 500,
   logo_digest_mismatch: 500,
+  logo_unavailable: 503,
   paper_render_failed: 500,
   paper_not_saved: 503,
   invoice_face_mismatch: 503,
@@ -418,10 +569,7 @@ const historyTransferRefusals: Record<string, number> = {
 };
 
 const documentsWorkflowRefusals: Record<string, number> = {
-  wording_not_loaded: 404,
-  waiver_text_invalid: 422,
-  contract_text_invalid: 422,
-  wording_save_busy: 423,
+  ...documentsWordingRefusals,
   approved_form_unverified: 422,
   approved_form_save_busy: 423,
   notice_form_unavailable: 409,
@@ -472,17 +620,54 @@ function refusalAnswer(operation: string, error: unknown): OperationAnswer {
 export function createHostedCatalog(portOverrides?: Partial<HostedRuntimePorts>) {
   const schedulesFor = portOverrides?.schedulesFor ?? defaultHostedPorts.schedulesFor;
   const rawDrawsFor = portOverrides?.drawsFor ?? defaultHostedPorts.drawsFor;
-  const paperProfile = portOverrides?.paperProfile ?? defaultHostedPaperProfile;
+  const rawBillingSettingsFor = portOverrides?.billingSettingsFor ?? defaultHostedPorts.billingSettingsFor!;
+  const rawWordingFor = portOverrides?.wordingFor ?? defaultHostedPorts.wordingFor!;
   const baseFonts = portOverrides?.fonts ?? defaultHostedPorts.fonts!;
   const baseKeptProposals = portOverrides?.keptProposals ?? defaultHostedPorts.keptProposals!;
   const defaultTimeZone = resolveWorkspaceTimeZone(portOverrides?.timeZone ?? DEFAULT_WORKSPACE_TIMEZONE);
 
   // Active request-scoped state while one synchronous operation executes inside the single-threaded DO.
   let activeRequest: RequestScopedState | null = null;
+  let activeWorkspaceId: string | null = null;
 
   const activeTimeZone = () => activeRequest?.timeZone ?? defaultTimeZone;
+  const activeNow = () => activeRequest?.now() ?? new Date().toISOString();
   const activeBusinessDate = (at: string) => workspaceBusinessDate(at, activeTimeZone());
   const activeFonts = (): PaperFontPort => activeRequest?.fonts ?? baseFonts();
+
+  const wordingStoreFor = (store: JobStore): WordingStorePort => rawWordingFor(store);
+
+  const billingSettingsStoreFor = (store: JobStore): BillingSettingsStorePort => {
+    const base = rawBillingSettingsFor(store);
+    if (!activeRequest) return base;
+    const req = activeRequest;
+    return {
+      ...base,
+      storeLogo(encoded, metadata) {
+        if (req.stagedLogo && req.stagedLogo.encoded === encoded) {
+          return req.stagedLogo.document;
+        }
+        return base.storeLogo(encoded, metadata);
+      },
+      readLogo(document) {
+        const hit = req.prefetchedLogos.get(document.sha256);
+        if (hit) return hit;
+        return base.readLogo(document);
+      },
+    };
+  };
+
+  const paperProfile: PaperProfilePort = portOverrides?.paperProfile
+    ?? ((store: JobStore) => {
+      const settingsPort = billingSettingsStoreFor(store);
+      const settings = settingsPort.readStoredSettings();
+      if (!settings.logo) return { business: settings.business, logo: undefined };
+      const logo = settingsPort.readLogo(settings.logo);
+      return {
+        business: settings.business,
+        logo: { ...settings.logo, bytesBase64: logo.bytesBase64 },
+      };
+    });
 
   const drawsStoreFor = (store: JobStore): DrawsStorePort => {
     const base = asDrawsStorePort(rawDrawsFor(store));
@@ -522,11 +707,17 @@ export function createHostedCatalog(portOverrides?: Partial<HostedRuntimePorts>)
     },
   };
 
+  const readBillingSettingsPort: PreviewSettingsPort = portOverrides?.readBillingSettings
+    ?? ((store) => billingSettingsStoreFor(store).readSettings(activeNow()));
+
   const ports: HostedRuntimePorts = {
     ...defaultHostedPorts,
     ...portOverrides,
     drawsFor: drawsStoreFor,
     schedulesFor,
+    billingSettingsFor: billingSettingsStoreFor,
+    wordingFor: wordingStoreFor,
+    readBillingSettings: readBillingSettingsPort,
     readDatedSchedule: portOverrides?.readDatedSchedule
       ?? ((store, jobId, damagedMessage) => readDatedScheduleFromPort(schedulesFor(store), jobId, damagedMessage)),
     paperProfile,
@@ -534,9 +725,18 @@ export function createHostedCatalog(portOverrides?: Partial<HostedRuntimePorts>)
     keptProposals: keptProposalsPort,
   };
 
-  const readOnlySettingsPort = {
-    readSettings: () => defaultReadOnlyBillingSettings(),
-    readWording: () => defaultReadOnlyWordingDatabase(),
+  const settingsReadPort = {
+    readSettings: (store: JobStore, at: string) => billingSettingsStoreFor(store).readSettings(at),
+    readWording: (store: JobStore, at: string) => wordingStoreFor(store).peek(at),
+  };
+
+  const requireHostedAcceptSetupFor = (store: JobStore) => (ctx: {
+    settings: BillingSettings;
+    wording: WordingDatabaseView;
+    hasAllowances: boolean;
+  }) => {
+    const workspaceId = (store as HostedWorkspaceStore).workspaceId ?? 'default';
+    checkHostedRealWorkspaceAcceptSetup({ workspaceId, ...ctx });
   };
 
   const jobWorkflow = createJobWorkflow({ drawsFor: ports.drawsFor });
@@ -548,13 +748,18 @@ export function createHostedCatalog(portOverrides?: Partial<HostedRuntimePorts>)
   });
   const drawsWorkflow = createDrawsWorkflow({
     drawsFor: drawsStoreFor,
-    settings: readOnlySettingsPort,
+    settings: settingsReadPort,
     paperProfile,
     readDatedSchedule: ports.readDatedSchedule,
     keptProposals: keptProposalsPort,
     businessDate: activeBusinessDate,
     ownerItemTimeZone: activeTimeZone,
     commandTypes: HOSTED_DRAW_COMMANDS,
+    requireAcceptSetup: (ctx) => {
+      // Uses the active operation's store workspaceId via closure when called from runOperation / runOperationAsync.
+      // Fallback workspaceId is 'default' (fail-closed real-class).
+      checkHostedRealWorkspaceAcceptSetup({ workspaceId: activeWorkspaceId ?? 'default', ...ctx });
+    },
   });
   const historyTransferWorkflow: Workflow = {
     name: 'history-transfer',
@@ -564,13 +769,14 @@ export function createHostedCatalog(portOverrides?: Partial<HostedRuntimePorts>)
   };
   const billingWorkflow: Workflow = {
     name: 'billing',
-    refusals: {},
-    operations: [createBillingGetSettingsOperation({ readSettings: readOnlySettingsPort.readSettings })],
+    refusals: billingSettingsRefusals,
+    defaultRefusalStatus: 422,
+    operations: createBillingSettingsOperations({ settingsFor: billingSettingsStoreFor }),
   };
   const documentsWorkflow: Workflow = {
     name: 'documents',
     refusals: documentsWorkflowRefusals,
-    operations: createDocumentsReadOperations({ readWording: readOnlySettingsPort.readWording }),
+    operations: createDocumentsWordingOperations({ wordingFor: wordingStoreFor }),
   };
   const contractWorkflow: Workflow = {
     name: 'contract',
@@ -586,14 +792,14 @@ export function createHostedCatalog(portOverrides?: Partial<HostedRuntimePorts>)
         drawsFor: drawsStoreFor,
         keptProposals: keptProposalsPort,
         paperProfile,
-        readWording: readOnlySettingsPort.readWording,
+        readWording: settingsReadPort.readWording,
         fonts: activeFonts,
         resolvePreviewRead: (context, input, options) => estimate.resolvePreviewRead(context, input, options),
       }),
       createPaperDrawOperation({
         drawsFor: drawsStoreFor,
         paperProfile,
-        readWording: readOnlySettingsPort.readWording,
+        readWording: settingsReadPort.readWording,
         fonts: activeFonts,
         readIssuedDrawPaper() {
           throw new OperationFailure('operation_not_hosted_yet', 'Reading issued Draw PDFs is not enabled in the hosted workspace yet.');
@@ -630,13 +836,16 @@ export function createHostedCatalog(portOverrides?: Partial<HostedRuntimePorts>)
     return hostedOperations.find((op) => op.name === name || op.tool === name);
   }
 
-  function withRequestState<T>(state: RequestScopedState, fn: () => T): T {
+  function withRequestState<T>(state: RequestScopedState, workspaceId: string, fn: () => T): T {
     const previous = activeRequest;
+    const previousWorkspace = activeWorkspaceId;
     activeRequest = state;
+    activeWorkspaceId = workspaceId;
     try {
       return fn();
     } finally {
       activeRequest = previous;
+      activeWorkspaceId = previousWorkspace;
     }
   }
 
@@ -667,16 +876,63 @@ export function createHostedCatalog(portOverrides?: Partial<HostedRuntimePorts>)
     }
     const state: RequestScopedState = {
       timeZone: resolvedZone,
+      now,
+      prefetchedLogos: new Map(),
       prefetchedProposals: new Map(),
       prefetchedHistoryOriginals: new Map(),
     };
-    return withRequestState(state, () =>
+    return withRequestState(state, store.workspaceId, () =>
       executeOperation(definition, store, rawInput, actor, {
         now,
         today: () => workspaceBusinessDate(now(), resolvedZone),
         owner: true,
       }),
     );
+  }
+
+async function readR2BytesWithRetry(
+  bucket: R2BucketLike,
+  key: string,
+  maxBytes: number,
+): Promise<{ status: 'ok'; bytes: Uint8Array } | { status: 'missing' } | { status: 'oversize' }> {
+  return retryR2(async () => {
+    const obj = await bucket.get(key);
+    if (!obj) return { status: 'missing' as const };
+    if (obj.size > maxBytes) return { status: 'oversize' as const };
+    return { status: 'ok' as const, bytes: new Uint8Array(await obj.arrayBuffer()) };
+  });
+}
+
+  async function prefetchCurrentLogo(
+    store: HostedWorkspaceStore,
+    bucket: R2BucketLike,
+    state: RequestScopedState,
+  ): Promise<void> {
+    const settings = store.billingSettings.readStoredSettings();
+    const logo = settings.logo;
+    if (!logo) return;
+    if (state.prefetchedLogos.has(logo.sha256)) return;
+    const record = store.readLogoRecord(logo.sha256);
+    if (!record) {
+      throw new OperationFailure('logo_digest_mismatch', 'The stored logo is missing or its bytes do not match its fingerprint.');
+    }
+    let readResult;
+    try {
+      readResult = await readR2BytesWithRetry(bucket, record.r2Key, maxLogoBytes);
+    } catch {
+      throw new OperationFailure(
+        'logo_unavailable',
+        'The stored business logo could not be read from object storage right now. Try again.',
+      );
+    }
+    if (readResult.status !== 'ok') {
+      throw new OperationFailure('logo_digest_mismatch', 'The stored logo is missing or its bytes do not match its fingerprint.');
+    }
+    const verified = verifyBusinessLogoBytes(logo, readResult.bytes);
+    if (logoMediaType(readResult.bytes) !== logo.mediaType) {
+      throw new OperationFailure('logo_digest_mismatch', 'The stored logo is missing or its bytes do not match its fingerprint.');
+    }
+    state.prefetchedLogos.set(logo.sha256, verified);
   }
 
   async function prefetchKeptProposal(
@@ -702,7 +958,7 @@ export function createHostedCatalog(portOverrides?: Partial<HostedRuntimePorts>)
     }
     let obj;
     try {
-      obj = await bucket.get(kept.r2Key);
+      obj = await retryR2(() => bucket.get(kept.r2Key));
     } catch {
       throw new OperationFailure('paper_file_damaged', 'The kept proposal PDF could not be read from object storage.', {
         sha256: reference.sha256,
@@ -743,7 +999,7 @@ export function createHostedCatalog(portOverrides?: Partial<HostedRuntimePorts>)
   }
 
   /**
-   * Async hosted operation executor with bounded R2/ASSETS prefetch and 3-phase `estimate.accept` custody.
+   * Async hosted operation executor with bounded R2/ASSETS prefetch and 3-phase `estimate.accept` / `billing.set_logo` custody.
    */
   async function runOperationAsync(
     store: HostedWorkspaceStore,
@@ -791,13 +1047,127 @@ export function createHostedCatalog(portOverrides?: Partial<HostedRuntimePorts>)
     const pinnedAt = now();
     const pinnedNow = () => pinnedAt;
     const today = () => workspaceBusinessDate(pinnedAt, resolvedZone);
+    const workspaceId = store.workspaceId;
     const state: RequestScopedState = {
       timeZone: resolvedZone,
+      now: pinnedNow,
+      prefetchedLogos: new Map(),
       prefetchedProposals: new Map(),
       prefetchedHistoryOriginals: new Map(),
     };
 
     try {
+      if (definition.name === 'billing.set_logo') {
+        const requestId = input.requestId as string;
+
+        // Phase 1: Replay check, baseRevision check, and strict logo validation BEFORE any R2 I/O.
+        if (store.readBillingSettingsRequest(requestId)) {
+          return withRequestState(state, workspaceId, () =>
+            executeOperation(definition, store, input, checkedActor, { now: pinnedNow, today, owner: true }),
+          );
+        }
+        const currentSettings = store.billingSettings.readStoredSettings();
+        if (input.baseRevision !== currentSettings.revision) {
+          return withRequestState(state, workspaceId, () =>
+            executeOperation(definition, store, input, checkedActor, { now: pinnedNow, today, owner: true }),
+          );
+        }
+        const parsed = parseBusinessLogo(input.documentBase64 as string, input.document as Record<string, unknown>);
+
+        // Phase 2: Write-once conditional R2 put with bounded retry + mandatory R2 readback digest verification.
+        const r2Key = `${asyncContext.workspaceId}/billing-logos/${parsed.document.sha256}`;
+        try {
+          await retryR2(() =>
+            asyncContext.bucket.put(r2Key, parsed.bytes, {
+              onlyIf: { etagDoesNotMatch: '*' },
+              httpMetadata: { contentType: parsed.document.mediaType },
+              customMetadata: { sha256: parsed.document.sha256 },
+              sha256: parsed.document.sha256,
+            }),
+          );
+        } catch {
+          throw new OperationFailure(
+            'logo_save_busy',
+            'The logo could not be saved to object storage. Nothing was saved. Try again.',
+          );
+        }
+
+        let readBackResult;
+        try {
+          readBackResult = await readR2BytesWithRetry(asyncContext.bucket, r2Key, maxLogoBytes);
+        } catch {
+          throw new OperationFailure(
+            'logo_save_busy',
+            'The logo could not be read back from object storage. Nothing was saved. Try again.',
+          );
+        }
+        if (readBackResult.status === 'missing') {
+          throw new OperationFailure(
+            'logo_save_busy',
+            'The logo could not be verified in object storage. Nothing was saved. Try again.',
+          );
+        }
+        if (readBackResult.status === 'oversize') {
+          throw new OperationFailure(
+            'logo_digest_mismatch',
+            'The stored logo exceeds the allowed size limit. Nothing was saved.',
+          );
+        }
+        const verifiedBytes = readBackResult.bytes;
+        if (
+          verifiedBytes.byteLength !== parsed.bytes.byteLength
+          || hashBytes(verifiedBytes) !== parsed.document.sha256
+          || logoMediaType(verifiedBytes) !== parsed.document.mediaType
+        ) {
+          throw new OperationFailure(
+            'logo_digest_mismatch',
+            'The stored logo bytes did not match the uploaded image digest. Nothing was saved.',
+          );
+        }
+
+        // Phase 3: Single synchronous SQLite transaction re-checking replay/revision and committing logo metadata + settings atomically.
+        return store.transaction(() => {
+          if (store.readBillingSettingsRequest(requestId)) {
+            return withRequestState(state, workspaceId, () =>
+              executeOperation(definition, store, input, checkedActor, { now: pinnedNow, today, owner: true }),
+            );
+          }
+          const latestSettings = store.billingSettings.readStoredSettings();
+          if (input.baseRevision !== latestSettings.revision) {
+            return withRequestState(state, workspaceId, () =>
+              executeOperation(definition, store, input, checkedActor, { now: pinnedNow, today, owner: true }),
+            );
+          }
+          store.commitLogoRecord({
+            sha256: parsed.document.sha256,
+            mediaType: parsed.document.mediaType,
+            byteLength: parsed.document.byteLength,
+            width: parsed.document.width,
+            height: parsed.document.height,
+            r2Key,
+            createdAt: pinnedAt,
+          });
+          state.stagedLogo = {
+            document: parsed.document,
+            encoded: input.documentBase64 as string,
+          };
+          const answer = withRequestState(state, workspaceId, () =>
+            executeOperation(definition, store, input, checkedActor, { now: pinnedNow, today, owner: true }),
+          );
+          if (!answer.ok) {
+            throw new OperationFailure(answer.error.code, answer.error.message, answer.error.details);
+          }
+          return answer;
+        });
+      }
+
+      if (definition.name === 'billing.read_logo') {
+        await prefetchCurrentLogo(store, asyncContext.bucket, state);
+        return withRequestState(state, workspaceId, () =>
+          executeOperation(definition, store, input, checkedActor, { now: pinnedNow, today, owner: true }),
+        );
+      }
+
       if (definition.name === 'estimate.accept') {
         const jobId = input.jobId as string;
         const req = writeRequest({ actor: checkedActor, now: pinnedNow }, 'estimate.accept', input);
@@ -806,30 +1176,38 @@ export function createHostedCatalog(portOverrides?: Partial<HostedRuntimePorts>)
 
         // Phase 1a: Exact replay or requestId reuse resolves synchronously with zero fonts/rendering/R2 I/O.
         if (existing && ownValue(existing.journal, req.requestId)) {
-          return withRequestState(state, () =>
+          return withRequestState(state, workspaceId, () =>
             executeOperation(definition, store, input, checkedActor, { now: pinnedNow, today, owner: true }),
           );
         }
 
-        // Phase 1b: Pin source revisions and run pure domain dry-run before any async work.
-        const sourceJobRevision = store.readJob(jobId)?.revision ?? null;
+        // Phase 1b: Pin source revisions (job, schedule, draws, settings, wording) and prefetch verified logo before pure domain dry-run.
+        const sourceJob = store.readJob(jobId);
+        const sourceJobRevision = sourceJob?.revision ?? null;
         const sourceScheduleRevision = schedulesFor(store).read(jobId)?.revision ?? null;
         const sourceDrawsRevision = existing?.revision ?? null;
+        const sourceSettingsRevision = billingSettingsStoreFor(store).readStoredSettings().revision;
+        const sourceWordingRevision = wordingStoreFor(store).peek(pinnedAt).revision;
+
+        if (sourceJob && !(existing && isBillingHeld(existing.book))) {
+          await prefetchCurrentLogo(store, asyncContext.bucket, state);
+        }
 
         const opCtx: OperationContext = { store, actor: checkedActor, now: pinnedNow, today, owner: true };
-        const plan = withRequestState(state, () =>
+        const plan = withRequestState(state, workspaceId, () =>
           buildAcceptEstimatePlan(opCtx, input, existing, existing?.book, pinnedAt, {
-            settings: readOnlySettingsPort,
+            settings: settingsReadPort,
             paperProfile,
             readDatedSchedule: ports.readDatedSchedule,
             businessDate: activeBusinessDate,
+            requireAcceptSetup: requireHostedAcceptSetupFor(store),
           }),
         );
 
         // Unchanged reacceptance needs no new proposal PDF; commit atomically right away.
         if (plan.unchanged || !plan.newPacket) {
           return store.transaction(() =>
-            withRequestState(state, () =>
+            withRequestState(state, workspaceId, () =>
               executeOperation(definition, store, input, checkedActor, { now: pinnedNow, today, owner: true }),
             ),
           );
@@ -845,7 +1223,7 @@ export function createHostedCatalog(portOverrides?: Partial<HostedRuntimePorts>)
           throw error;
         }
 
-        // Phase 2: Async font prefetch, bounded PDF render, write-once R2 put, and mandatory R2 readback.
+        // Phase 2: Async font prefetch, bounded PDF render, write-once R2 put with retry, and mandatory R2 readback.
         const fonts = await loadHostedPaperFonts(asyncContext.assets, neededFaces);
         const file = renderProposalPaperFile(
           plan.newPacket.proposalDoc,
@@ -868,12 +1246,14 @@ export function createHostedCatalog(portOverrides?: Partial<HostedRuntimePorts>)
         const r2Key = `${asyncContext.workspaceId}/papers/${file.sha256}.pdf`;
 
         try {
-          await asyncContext.bucket.put(r2Key, bytes, {
-            onlyIf: { etagDoesNotMatch: '*' },
-            httpMetadata: { contentType: 'application/pdf' },
-            customMetadata: { sha256: file.sha256, previewSha256: previewSha },
-            sha256: file.sha256,
-          });
+          await retryR2(() =>
+            asyncContext.bucket.put(r2Key, bytes, {
+              onlyIf: { etagDoesNotMatch: '*' },
+              httpMetadata: { contentType: 'application/pdf' },
+              customMetadata: { sha256: file.sha256, previewSha256: previewSha },
+              sha256: file.sha256,
+            }),
+          );
         } catch {
           throw new OperationFailure(
             'paper_not_saved',
@@ -884,7 +1264,7 @@ export function createHostedCatalog(portOverrides?: Partial<HostedRuntimePorts>)
         // Mandatory readback verification: catches missing objects, transient failures, and byte substitution.
         let readBack;
         try {
-          readBack = await asyncContext.bucket.get(r2Key);
+          readBack = await retryR2(() => asyncContext.bucket.get(r2Key));
         } catch {
           throw new OperationFailure(
             'paper_not_saved',
@@ -921,7 +1301,7 @@ export function createHostedCatalog(portOverrides?: Partial<HostedRuntimePorts>)
         return store.transaction(() => {
           const latestDraws = draws.read(jobId);
           if (latestDraws && ownValue(latestDraws.journal, req.requestId)) {
-            return withRequestState(state, () =>
+            return withRequestState(state, workspaceId, () =>
               executeOperation(definition, store, input, checkedActor, { now: pinnedNow, today, owner: true }),
             );
           }
@@ -935,6 +1315,22 @@ export function createHostedCatalog(portOverrides?: Partial<HostedRuntimePorts>)
             throw new DrawsRefusal(
               'estimate_revision_changed',
               'The saved Schedule changed while accepting the estimate. Retry acceptance.',
+              { serverRevision: latestJob.revision },
+            );
+          }
+          const latestSettingsRevision = billingSettingsStoreFor(store).readStoredSettings().revision;
+          if (latestSettingsRevision !== sourceSettingsRevision) {
+            throw new DrawsRefusal(
+              'estimate_revision_changed',
+              'Business Settings changed while accepting the estimate. Retry acceptance.',
+              { serverRevision: latestJob.revision },
+            );
+          }
+          const latestWordingRevision = wordingStoreFor(store).peek(pinnedAt).revision;
+          if (latestWordingRevision !== sourceWordingRevision) {
+            throw new DrawsRefusal(
+              'estimate_revision_changed',
+              'Document wording changed while accepting the estimate. Retry acceptance.',
               { serverRevision: latestJob.revision },
             );
           }
@@ -967,7 +1363,7 @@ export function createHostedCatalog(portOverrides?: Partial<HostedRuntimePorts>)
             expectedPreviewSha256: previewSha,
           };
 
-          const answer = withRequestState(state, () =>
+          const answer = withRequestState(state, workspaceId, () =>
             executeOperation(definition, store, input, checkedActor, { now: pinnedNow, today, owner: true }),
           );
           if (!answer.ok) {
@@ -1001,7 +1397,7 @@ export function createHostedCatalog(portOverrides?: Partial<HostedRuntimePorts>)
           }
         } else {
           const opCtx: OperationContext = { store, actor: checkedActor, now: pinnedNow, today, owner: true };
-          const resolved = withRequestState(state, () =>
+          const resolved = withRequestState(state, workspaceId, () =>
             estimate.resolvePreviewRead(opCtx, input, { includeExplicitCurrentWorkingDatedSchedule: true }),
           );
           if (resolved.frozen || resolved.currentAcceptance || (!resolved.working && resolved.accepted)) {
@@ -1014,9 +1410,10 @@ export function createHostedCatalog(portOverrides?: Partial<HostedRuntimePorts>)
               );
             }
           } else {
-            const { business, logo } = paperProfile(store);
+            await prefetchCurrentLogo(store, asyncContext.bucket, state);
+            const { business, logo } = withRequestState(state, workspaceId, () => paperProfile(store));
             const wording = resolved.packet.allowances?.length
-              ? readOnlySettingsPort.readWording()
+              ? settingsReadPort.readWording(store, pinnedAt)
               : undefined;
             const paper = buildWorkingProposalPaper(resolved.packet, business, logo, today(), wording);
             let neededFaces;
@@ -1030,7 +1427,7 @@ export function createHostedCatalog(portOverrides?: Partial<HostedRuntimePorts>)
             state.fonts = await loadHostedPaperFonts(asyncContext.assets, neededFaces);
           }
         }
-        return withRequestState(state, () =>
+        return withRequestState(state, workspaceId, () =>
           executeOperation(definition, store, input, checkedActor, { now: pinnedNow, today, owner: true }),
         );
       }
@@ -1042,8 +1439,9 @@ export function createHostedCatalog(portOverrides?: Partial<HostedRuntimePorts>)
         const record = drawsStoreFor(store).read(jobId);
         const draw = record?.book.draws.find((item) => item.drawId === drawId);
         if (record && draw && draw.status === 'draft' && !invoiceId && !isBillingHeld(record.book) && record.book.amountsIncludeTax) {
-          const { business, logo } = paperProfile(store);
-          const wordings = defaultReadOnlyWordingDatabase().papers;
+          await prefetchCurrentLogo(store, asyncContext.bucket, state);
+          const { business, logo } = withRequestState(state, workspaceId, () => paperProfile(store));
+          const wordings = settingsReadPort.readWording(store, pinnedAt).papers;
           const wording = wordings['draw.authorization'];
           const orderWording = wordings['change_order.authorization'];
           const packet = buildDraftPacketPreview(
@@ -1063,7 +1461,7 @@ export function createHostedCatalog(portOverrides?: Partial<HostedRuntimePorts>)
           }
           state.fonts = await loadHostedPaperFonts(asyncContext.assets, neededFaces);
         }
-        return withRequestState(state, () =>
+        return withRequestState(state, workspaceId, () =>
           executeOperation(definition, store, input, checkedActor, { now: pinnedNow, today, owner: true }),
         );
       }
@@ -1082,7 +1480,7 @@ export function createHostedCatalog(portOverrides?: Partial<HostedRuntimePorts>)
             if (fileRecord) {
               const key = `${jobId}\u0000${targetSha}`;
               try {
-                const obj = await asyncContext.bucket.get(fileRecord.r2Key);
+                const obj = await retryR2(() => asyncContext.bucket.get(fileRecord.r2Key));
                 if (obj) {
                   if (obj.size > maxBillDocumentBytes) {
                     state.prefetchedHistoryOriginals.set(key, 'damaged');
@@ -1101,12 +1499,12 @@ export function createHostedCatalog(portOverrides?: Partial<HostedRuntimePorts>)
             }
           }
         }
-        return withRequestState(state, () =>
+        return withRequestState(state, workspaceId, () =>
           executeOperation(definition, store, input, checkedActor, { now: pinnedNow, today, owner: true }),
         );
       }
 
-      return withRequestState(state, () =>
+      return withRequestState(state, workspaceId, () =>
         executeOperation(definition, store, input, checkedActor, { now: pinnedNow, today, owner: true }),
       );
     } catch (error) {

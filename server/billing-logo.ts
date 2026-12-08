@@ -1,57 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, writeSync, type BigIntStats } from 'node:fs';
 import { join } from 'node:path';
-import { maxLogoBytes, type BusinessLogo, type LogoMediaType } from '../src/billing/model.ts';
+import { maxLogoBytes, type BusinessLogo } from '../src/billing/model.ts';
+import { logoMediaType, parseBusinessLogo, verifyBusinessLogoBytes } from './billing-logo-core.ts';
 import { OperationFailure } from './catalog.ts';
 import { isSharingError, renameStoreFile } from './rename-store-file.ts';
 
-const pngSignature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
-const jpegSignature = Buffer.from([255, 216, 255]);
-
-export function logoMediaType(bytes: Buffer): LogoMediaType | undefined {
-  if (bytes.subarray(0, pngSignature.length).equals(pngSignature)) return 'image/png';
-  if (bytes.subarray(0, jpegSignature.length).equals(jpegSignature)) return 'image/jpeg';
-}
-
-function pngDimensions(bytes: Buffer) {
-  if (bytes.length < 33 || bytes.readUInt32BE(8) !== 13 || bytes.toString('ascii', 12, 16) !== 'IHDR') return;
-  const width = bytes.readUInt32BE(16);
-  const height = bytes.readUInt32BE(20);
-  let imageData = false;
-  for (let start = 33; start + 12 <= bytes.length;) {
-    const length = bytes.readUInt32BE(start);
-    const end = start + length + 12;
-    if (end > bytes.length) return;
-    const type = bytes.toString('ascii', start + 4, start + 8);
-    if (type === 'IDAT' && length > 0) imageData = true;
-    if (type === 'IEND') return imageData && length === 0 && end === bytes.length ? { width, height } : undefined;
-    start = end;
-  }
-}
-
-function jpegDimensions(bytes: Buffer) {
-  if (bytes.at(-2) !== 255 || bytes.at(-1) !== 217) return;
-  let dimensions: { width: number; height: number } | undefined;
-  for (let start = 2; start + 3 < bytes.length;) {
-    if (bytes[start++] !== 255) return;
-    while (bytes[start] === 255) start++;
-    if (start + 2 >= bytes.length) return;
-    const marker = bytes[start++]!;
-    const length = bytes.readUInt16BE(start);
-    const end = start + length;
-    if (length < 2 || end > bytes.length - 2) return;
-    if (marker >= 192 && marker <= 207 && marker !== 196 && marker !== 200 && marker !== 204) {
-      if (length < 11 || length !== 8 + 3 * bytes[start + 7]!) return;
-      dimensions = { width: bytes.readUInt16BE(start + 5), height: bytes.readUInt16BE(start + 3) };
-    }
-    if (marker === 218) return length >= 8 && end < bytes.length - 2 ? dimensions : undefined;
-    start = end;
-  }
-}
-
-function logoInvalid(reason: string): never {
-  throw new OperationFailure('logo_invalid', reason, { reason });
-}
+export { logoMediaType };
 
 function digest(bytes: Buffer): string {
   return createHash('sha256').update(bytes).digest('hex');
@@ -165,20 +120,9 @@ export function writeStage(stage: string, bytes: Buffer): FileIdentity {
 
 /** Save the validated bytes before Billing commits their settings reference. The name on disk is always the digest. */
 export function storeBusinessLogo(directory: string, encoded: string, metadata: Record<string, unknown>): BusinessLogo {
-  const { fileName, mediaType } = metadata;
-  if (typeof fileName !== 'string' || !fileName.trim() || fileName.length > 255 || /[/\\\p{Cc}]/u.test(fileName)) {
-    logoInvalid('Use a file name of 1 to 255 characters without a path or control characters.');
-  }
-  if (mediaType !== 'image/png' && mediaType !== 'image/jpeg') logoInvalid('Choose a PNG or JPEG logo.');
-  if (!encoded.length || encoded.length > Math.ceil(maxLogoBytes / 3) * 4) logoInvalid('The logo must be from 1 byte to 1 MB.');
-  const bytes = Buffer.from(encoded, 'base64');
-  if (!bytes.length || bytes.length > maxLogoBytes) logoInvalid('The logo must be from 1 byte to 1 MB.');
-  if (bytes.toString('base64') !== encoded) logoInvalid('The logo bytes must be base64 encoded.');
-  if (logoMediaType(bytes) !== mediaType) logoInvalid('The logo bytes do not match the stated image type.');
-  const dimensions = mediaType === 'image/png' ? pngDimensions(bytes) : jpegDimensions(bytes);
-  if (!dimensions?.width || !dimensions.height) logoInvalid('The logo is damaged or has invalid pixel dimensions.');
-
-  const sha256 = digest(bytes);
+  const { document, bytes: parsedBytes } = parseBusinessLogo(encoded, metadata);
+  const bytes = Buffer.from(parsedBytes.buffer, parsedBytes.byteOffset, parsedBytes.byteLength);
+  const { sha256 } = document;
   const folder = join(directory, 'billing-logos');
   const path = join(folder, sha256);
   removeOwnedStages(folder);
@@ -204,7 +148,7 @@ export function storeBusinessLogo(directory: string, encoded: string, metadata: 
       throw error;
     }
   }
-  return { sha256, fileName, mediaType, byteLength: bytes.length, ...dimensions };
+  return document;
 }
 
 export function readBusinessLogo(directory: string, document: BusinessLogo) {
@@ -216,6 +160,5 @@ export function readBusinessLogo(directory: string, document: BusinessLogo) {
   } catch {
     throw damaged();
   }
-  if (bytes.length !== document.byteLength || digest(bytes) !== document.sha256) throw damaged();
-  return { document, bytesBase64: bytes.toString('base64') };
+  return verifyBusinessLogoBytes(document, bytes);
 }

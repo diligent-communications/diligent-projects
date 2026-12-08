@@ -3,12 +3,12 @@
  * Both the local Node listener (`server/*-operations.ts`) and the Cloudflare Worker (`cloudflare/hosted-operations.ts`)
  * run the exact same catalog definitions and validation rules over concrete implementations of these ports.
  */
-import type { BillingSettings, Business } from '../src/billing/model.ts';
+import type { BillingSettings, Business, BusinessLogo } from '../src/billing/model.ts';
 import type { ContractPacketDocument } from '../src/documents/contract-packet.ts';
 import type { KeptDrawPaper, PaperDescription, PaperFile, PaperLogo } from '../src/documents/paper.ts';
 import type { PaperFallbackFont } from '../src/documents/paper-text.ts';
 import type { ProposalPaperDocument } from '../src/documents/proposal-paper.ts';
-import type { exclusionsId, ListEntry, PaperEntry, PaperId } from '../src/documents/wording.ts';
+import type { exclusionsId, ListEntry, PaperEntry, PaperId, WordingId, WordingStatus } from '../src/documents/wording.ts';
 import type { Actor as DrawsActor, Draw, DrawBook } from '../src/draws/model.ts';
 import { buildPacket, estimatePacketDigest, type Packet } from '../src/jobs/packet.ts';
 import type { Actor, JobDocument, WriteMeta } from '../src/jobs/revision.ts';
@@ -268,4 +268,89 @@ export type ThemeStorePort = {
   };
   remove: (change: ThemeWriteInput & { id: string }, meta: WriteMeta) => unknown;
   choose: (change: ThemeWriteInput & { mode: ThemeMode; theme?: string }, meta: WriteMeta) => unknown;
+};
+
+/** Stored Business/Billing settings fields (wording aliases are composed from WordingStorePort). */
+export type StoredBillingSettings = Omit<BillingSettings, 'waivers' | 'contract'>;
+
+export type BillingSettingsHistoryEntry = {
+  requestId: string;
+  operation: string;
+  actor: Actor;
+  at: string;
+  subject: string;
+  revision: number;
+};
+
+export type BillingSettingsWriteRequest = {
+  requestId: string;
+  contentHash: string;
+  meta: { actor: Actor; operation: string; at: string };
+};
+
+export type BillingSettingsWriteResult =
+  | {
+      status: 'accepted';
+      replayed: boolean;
+      requestId: string;
+      subject: string;
+      revision: number;
+      entry: BillingSettingsHistoryEntry | null;
+      data: unknown;
+    }
+  | { status: 'rejected'; reason: 'request_id_reused' };
+
+/** Narrow Business Settings & Logo store port shared by local disk (`billing-store.ts`) and hosted DO SQLite + R2. */
+export type BillingSettingsStorePort = {
+  readSettings: (at: string) => BillingSettings;
+  readStoredSettings: () => StoredBillingSettings;
+  readWording: (at: string) => WordingDatabaseView;
+  writeSettings: (
+    request: BillingSettingsWriteRequest,
+    change: (current: StoredBillingSettings) => { settings: StoredBillingSettings; revision: number; data: unknown },
+  ) => BillingSettingsWriteResult;
+  storeLogo: (encoded: string, metadata: Record<string, unknown>) => BusinessLogo;
+  readLogo: (document: BusinessLogo) => { document: BusinessLogo; bytesBase64: string };
+};
+
+export type WordingContents = {
+  papers: Partial<Record<PaperId, PaperEntry>>;
+  lists: { [exclusionsId]?: ListEntry };
+  waiverOnEveryDraw: boolean;
+};
+
+export type WordingWriteEntry = {
+  requestId: string;
+  operation: string;
+  actor: Actor;
+  at: string;
+  revision: number;
+};
+
+export type WordingWriteRequest = Omit<WordingWriteEntry, 'revision'> & {
+  hash: string;
+  baseRevision: number;
+};
+
+export type WordingHistoryEntry = WordingWriteEntry & {
+  previous: Partial<Record<WordingId, PaperEntry | ListEntry>>;
+};
+
+export type WordingWriteResult = {
+  status: 'accepted';
+  replayed: boolean;
+  requestId: string;
+  revision: number;
+  history: WordingWriteEntry;
+  data: WordingStatus & { waiverEnabled: boolean };
+};
+
+/** Narrow Document Wording store port shared by local disk (`documents-store.ts`) and hosted DO SQLite. */
+export type WordingStorePort = {
+  read: (at: string) => WordingDatabaseView;
+  peek: (at: string) => WordingDatabaseView;
+  write: (
+    request: WordingWriteRequest,
+    change: (contents: WordingContents) => Partial<Record<WordingId, PaperEntry | ListEntry>>,
+  ) => WordingWriteResult;
 };

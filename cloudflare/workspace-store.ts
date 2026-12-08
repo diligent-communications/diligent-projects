@@ -23,9 +23,13 @@ import { themePresets } from '../src/theme/presets.js';
 import { defaultChoice, themeModes, type ThemeList, type ThemeMode } from '../src/theme/theme.js';
 import { freezeCostPlusPrices } from '../src/draws/engine.ts';
 import { isDrawsId, type DrawBook } from '../src/draws/model.ts';
+import type { LogoMediaType } from '../src/billing/model.ts';
 import type { PaperLayout } from '../src/documents/paper.ts';
+import type { exclusionsId, ListEntry, PaperEntry, PaperId } from '../src/documents/wording.ts';
 import type { ScheduleDocument } from '../src/schedule/model.ts';
 import { OperationFailure } from '../server/catalog.ts';
+import { defaultSettings, settingsWithWording, storedSettings, type LegacyBillingSettings } from '../server/billing-settings-workflow.ts';
+import { wordingStatusView } from '../server/hosted-reads.ts';
 import {
   hashBytes,
   isDocumentId,
@@ -40,6 +44,8 @@ import {
   ownTable,
   ownValue,
   revisionBook,
+  type BillingSettingsHistoryEntry,
+  type BillingSettingsStorePort,
   type DrawsApplyResult,
   type DrawsChange,
   type DrawsRecord,
@@ -52,6 +58,13 @@ import {
   type ScheduleApplyResult,
   type ScheduleReadHistoryEntry,
   type ScheduleStorePort,
+  type StoredBillingSettings,
+  type WordingContents,
+  type WordingDatabaseView,
+  type WordingHistoryEntry,
+  type WordingStorePort,
+  type WordingWriteEntry,
+  type WordingWriteResult,
 } from '../server/runtime-ports.ts';
 import type { TransactionalStorageLike } from './types.ts';
 
@@ -79,6 +92,25 @@ export type StoredDrawsFileRecord = {
   byteLength: number;
   r2Key: string;
   createdAt: string;
+};
+
+export type StoredLogoRecord = {
+  sha256: string;
+  mediaType: LogoMediaType;
+  byteLength: number;
+  width: number;
+  height: number;
+  r2Key: string;
+  createdAt: string;
+};
+
+export type StoredBillingSettingsRequest = {
+  requestId: string;
+  operation: string;
+  payloadHash: string;
+  subject: string;
+  revision: number;
+  data: unknown;
 };
 
 type JobRow = {
@@ -178,6 +210,61 @@ type KeptPaperRow = {
   created_at: string;
 };
 
+type BillingSettingsRow = {
+  revision: number;
+  settings_json: string;
+};
+
+type BillingSettingsRequestRow = {
+  request_id: string;
+  operation: string;
+  payload_hash: string;
+  subject: string;
+  revision: number;
+  data_json: string;
+};
+
+type BillingSettingsHistoryRow = {
+  request_id: string;
+  operation: string;
+  actor_json: string;
+  at: string;
+  subject: string;
+  revision: number;
+};
+
+type BillingLogoRow = {
+  sha256: string;
+  media_type: string;
+  byte_length: number;
+  width: number;
+  height: number;
+  r2_key: string;
+  created_at: string;
+};
+
+type WordingStateRow = {
+  revision: number;
+  waiver_on_every_draw: number;
+  papers_json: string;
+  lists_json: string;
+};
+
+type WordingRequestRow = {
+  request_id: string;
+  hash: string;
+  result_json: string;
+};
+
+type WordingHistoryRow = {
+  revision: number;
+  request_id: string;
+  operation: string;
+  actor_json: string;
+  at: string;
+  previous_json: string;
+};
+
 type AppearanceChoice = { mode: ThemeMode; theme: string };
 type AppearanceJournalEntry = { hash: string; revision: number; choice: AppearanceChoice };
 
@@ -186,6 +273,8 @@ const starterIds = new Set(starterThemes.map((item) => item.id));
 const sha256Pattern = /^[0-9a-f]{64}$/;
 
 export type HostedWorkspaceStore = JobStore & {
+  /** Authoritative server-side workspace ID for this Durable Object. */
+  readonly workspaceId: string;
   /** Execute a synchronous closure inside one SQLite transaction (re-entrant without nested BEGIN). */
   transaction: <T>(closure: () => T) => T;
   readDocumentRecord: (jobId: string, documentId: string) => StoredDocumentRecord | null;
@@ -195,6 +284,13 @@ export type HostedWorkspaceStore = JobStore & {
   commitKeptPaperRecord: (record: StoredKeptPaperRecord) => StoredKeptPaperRecord;
   readDrawsFileRecord: (jobId: string, sha256: string) => StoredDrawsFileRecord | null;
   commitDrawsFileRecord: (jobId: string, sha256: string, byteLength: number, r2Key: string, at: string) => StoredDrawsFileRecord;
+  billingSettings: BillingSettingsStorePort;
+  readBillingSettingsRequest: (requestId: string) => StoredBillingSettingsRequest | null;
+  readBillingSettingsHistory: () => BillingSettingsHistoryEntry[];
+  readLogoRecord: (sha256: string) => StoredLogoRecord | null;
+  commitLogoRecord: (record: StoredLogoRecord) => StoredLogoRecord;
+  wording: WordingStorePort;
+  readWordingHistory: () => WordingHistoryEntry[];
   schedules: ScheduleStorePort;
   listAppearance: () => ThemeList;
   chooseAppearance: (write: { baseRevision: number; requestId: string; hash: string; mode: ThemeMode; theme?: string }) => {
@@ -356,6 +452,75 @@ export function initWorkspaceSchema(storage: TransactionalStorageLike): void {
       preview_json TEXT,
       r2_key TEXT NOT NULL,
       created_at TEXT NOT NULL
+    )
+  `);
+  storage.sql.exec(`
+    CREATE TABLE IF NOT EXISTS billing_settings (
+      singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+      revision INTEGER NOT NULL,
+      settings_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )
+  `);
+  storage.sql.exec(`
+    CREATE TABLE IF NOT EXISTS billing_settings_requests (
+      request_id TEXT PRIMARY KEY,
+      operation TEXT NOT NULL,
+      payload_hash TEXT NOT NULL,
+      subject TEXT NOT NULL,
+      revision INTEGER NOT NULL,
+      data_json TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    )
+  `);
+  storage.sql.exec(`
+    CREATE TABLE IF NOT EXISTS billing_settings_history (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT,
+      request_id TEXT NOT NULL,
+      operation TEXT NOT NULL,
+      actor_json TEXT NOT NULL,
+      at TEXT NOT NULL,
+      subject TEXT NOT NULL,
+      revision INTEGER NOT NULL
+    )
+  `);
+  storage.sql.exec(`
+    CREATE TABLE IF NOT EXISTS billing_logos (
+      sha256 TEXT PRIMARY KEY,
+      media_type TEXT NOT NULL,
+      byte_length INTEGER NOT NULL,
+      width INTEGER NOT NULL,
+      height INTEGER NOT NULL,
+      r2_key TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    )
+  `);
+  storage.sql.exec(`
+    CREATE TABLE IF NOT EXISTS wording_state (
+      singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+      revision INTEGER NOT NULL,
+      waiver_on_every_draw INTEGER NOT NULL,
+      papers_json TEXT NOT NULL,
+      lists_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )
+  `);
+  storage.sql.exec(`
+    CREATE TABLE IF NOT EXISTS wording_requests (
+      request_id TEXT PRIMARY KEY,
+      hash TEXT NOT NULL,
+      result_json TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    )
+  `);
+  storage.sql.exec(`
+    CREATE TABLE IF NOT EXISTS wording_history (
+      revision INTEGER PRIMARY KEY,
+      request_id TEXT NOT NULL,
+      operation TEXT NOT NULL,
+      actor_json TEXT NOT NULL,
+      at TEXT NOT NULL,
+      previous_json TEXT NOT NULL
     )
   `);
 }
@@ -1043,7 +1208,350 @@ export function createHostedWorkspaceStore(storage: TransactionalStorageLike, wo
     });
   }
 
+  function isPlainRecord(value: unknown): value is Record<string, unknown> {
+    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+  }
+
+  function readWordingState(): WordingDatabaseView {
+    const row = storage.sql.exec<WordingStateRow>(
+      'SELECT revision, waiver_on_every_draw, papers_json, lists_json FROM wording_state WHERE singleton = 1',
+    ).toArray()[0];
+    if (!row) {
+      return { revision: 1, waiverOnEveryDraw: false, papers: {}, lists: {} };
+    }
+    if (
+      !Number.isSafeInteger(row.revision)
+      || row.revision < 1
+      || (row.waiver_on_every_draw !== 0 && row.waiver_on_every_draw !== 1)
+    ) {
+      throw new Error('store_damaged');
+    }
+    const papers = parseJson<unknown>(row.papers_json);
+    const lists = parseJson<unknown>(row.lists_json);
+    if (!isPlainRecord(papers) || !isPlainRecord(lists)) {
+      throw new Error('store_damaged');
+    }
+    return {
+      revision: row.revision,
+      waiverOnEveryDraw: row.waiver_on_every_draw === 1,
+      papers: papers as Partial<Record<PaperId, PaperEntry>>,
+      lists: lists as { [exclusionsId]?: ListEntry },
+    };
+  }
+
+  function readWordingHistory(): WordingHistoryEntry[] {
+    const rows = storage.sql.exec<WordingHistoryRow>(
+      'SELECT revision, request_id, operation, actor_json, at, previous_json FROM wording_history ORDER BY revision ASC',
+    ).toArray();
+    return rows.map((row) => ({
+      revision: row.revision,
+      requestId: row.request_id,
+      operation: row.operation,
+      actor: parseJson<Actor>(row.actor_json),
+      at: row.at,
+      previous: parseJson<WordingHistoryEntry['previous']>(row.previous_json),
+    }));
+  }
+
+  const wording: WordingStorePort = {
+    read: () => readWordingState(),
+    peek: () => readWordingState(),
+    write(request, change): WordingWriteResult {
+      return transaction(() => {
+        const earlier = storage.sql.exec<WordingRequestRow>(
+          'SELECT request_id, hash, result_json FROM wording_requests WHERE request_id = ?',
+          request.requestId,
+        ).toArray()[0];
+        if (earlier) {
+          if (earlier.hash !== request.hash) {
+            throw new OperationFailure('request_id_reused', 'This requestId was already used for a different request. Nothing was saved.');
+          }
+          const saved = parseJson<{ history: WordingWriteEntry; data: WordingWriteResult['data'] }>(earlier.result_json);
+          return {
+            status: 'accepted',
+            replayed: true,
+            requestId: request.requestId,
+            revision: saved.history.revision,
+            history: saved.history,
+            data: saved.data,
+          };
+        }
+        const current = readWordingState();
+        if (request.baseRevision !== current.revision) {
+          throw new OperationFailure('stale_base_revision', 'Document wording changed. Reload it before saving.', {
+            serverRevision: current.revision,
+          });
+        }
+        const working: WordingContents = {
+          papers: structuredClone(current.papers),
+          lists: structuredClone(current.lists),
+          waiverOnEveryDraw: current.waiverOnEveryDraw,
+        };
+        const enabledBefore = working.waiverOnEveryDraw;
+        const previous = change(working);
+        const nextRevision = current.revision + 1;
+        const nextDatabase: WordingDatabaseView = {
+          revision: nextRevision,
+          waiverOnEveryDraw: working.waiverOnEveryDraw,
+          papers: working.papers,
+          lists: working.lists,
+        };
+        const history: WordingWriteEntry = {
+          requestId: request.requestId,
+          operation: request.operation,
+          actor: request.actor,
+          at: request.at,
+          revision: nextRevision,
+        };
+        const result = {
+          history,
+          data: {
+            ...wordingStatusView(nextDatabase),
+            waiverEnabled: !enabledBefore && working.waiverOnEveryDraw && request.operation === 'documents.load_wording',
+          },
+        };
+        storage.sql.exec(
+          `INSERT INTO wording_state (singleton, revision, waiver_on_every_draw, papers_json, lists_json, updated_at)
+           VALUES (1, ?, ?, ?, ?, ?)
+           ON CONFLICT(singleton) DO UPDATE SET
+             revision = excluded.revision,
+             waiver_on_every_draw = excluded.waiver_on_every_draw,
+             papers_json = excluded.papers_json,
+             lists_json = excluded.lists_json,
+             updated_at = excluded.updated_at`,
+          nextRevision,
+          working.waiverOnEveryDraw ? 1 : 0,
+          JSON.stringify(working.papers),
+          JSON.stringify(working.lists),
+          request.at,
+        );
+        storage.sql.exec(
+          'INSERT INTO wording_history (revision, request_id, operation, actor_json, at, previous_json) VALUES (?, ?, ?, ?, ?, ?)',
+          nextRevision,
+          request.requestId,
+          request.operation,
+          JSON.stringify(request.actor),
+          request.at,
+          JSON.stringify(previous),
+        );
+        storage.sql.exec(
+          'INSERT INTO wording_requests (request_id, hash, result_json, created_at) VALUES (?, ?, ?, ?)',
+          request.requestId,
+          request.hash,
+          JSON.stringify(result),
+          request.at,
+        );
+        return {
+          status: 'accepted',
+          replayed: false,
+          requestId: request.requestId,
+          revision: nextRevision,
+          history,
+          data: result.data,
+        };
+      });
+    },
+  };
+
+  function readStoredBillingSettings(): StoredBillingSettings {
+    const row = storage.sql.exec<BillingSettingsRow>(
+      'SELECT revision, settings_json FROM billing_settings WHERE singleton = 1',
+    ).toArray()[0];
+    if (!row) return defaultSettings();
+    const parsed = parseJson<unknown>(row.settings_json);
+    if (
+      !isPlainRecord(parsed)
+      || !Number.isSafeInteger(row.revision)
+      || row.revision < 1
+      || parsed.revision !== row.revision
+      || typeof parsed.prefix !== 'string'
+      || typeof parsed.nextNumber !== 'number'
+      || !Number.isSafeInteger(parsed.nextNumber)
+      || parsed.nextNumber < 1
+      || !isPlainRecord(parsed.business)
+    ) {
+      throw new Error('store_damaged');
+    }
+    return storedSettings(parsed as unknown as LegacyBillingSettings);
+  }
+
+  function readBillingSettingsRequest(requestId: string): StoredBillingSettingsRequest | null {
+    const row = storage.sql.exec<BillingSettingsRequestRow>(
+      'SELECT request_id, operation, payload_hash, subject, revision, data_json FROM billing_settings_requests WHERE request_id = ?',
+      requestId,
+    ).toArray()[0];
+    if (!row) return null;
+    return {
+      requestId: row.request_id,
+      operation: row.operation,
+      payloadHash: row.payload_hash,
+      subject: row.subject,
+      revision: row.revision,
+      data: parseJson<unknown>(row.data_json),
+    };
+  }
+
+  function readBillingSettingsHistory(): BillingSettingsHistoryEntry[] {
+    const rows = storage.sql.exec<BillingSettingsHistoryRow>(
+      'SELECT request_id, operation, actor_json, at, subject, revision FROM billing_settings_history ORDER BY seq ASC',
+    ).toArray();
+    return rows.map((row) => ({
+      requestId: row.request_id,
+      operation: row.operation,
+      actor: parseJson<Actor>(row.actor_json),
+      at: row.at,
+      subject: row.subject,
+      revision: row.revision,
+    }));
+  }
+
+  function readLogoRecord(sha256: string): StoredLogoRecord | null {
+    requireSha256(sha256);
+    const row = storage.sql.exec<BillingLogoRow>(
+      'SELECT sha256, media_type, byte_length, width, height, r2_key, created_at FROM billing_logos WHERE sha256 = ?',
+      sha256,
+    ).toArray()[0];
+    if (!row) return null;
+    if (row.media_type !== 'image/png' && row.media_type !== 'image/jpeg') {
+      throw new OperationFailure('logo_digest_mismatch', 'The stored logo record has an unexpected image type.');
+    }
+    return {
+      sha256: row.sha256,
+      mediaType: row.media_type,
+      byteLength: row.byte_length,
+      width: row.width,
+      height: row.height,
+      r2Key: row.r2_key,
+      createdAt: row.created_at,
+    };
+  }
+
+  function commitLogoRecord(record: StoredLogoRecord): StoredLogoRecord {
+    requireSha256(record.sha256);
+    return transaction(() => {
+      const existing = readLogoRecord(record.sha256);
+      if (existing) {
+        const same = existing.mediaType === record.mediaType
+          && existing.byteLength === record.byteLength
+          && existing.width === record.width
+          && existing.height === record.height
+          && existing.r2Key === record.r2Key;
+        if (!same) {
+          throw new OperationFailure('logo_digest_mismatch', 'The stored logo metadata does not match the verified image.');
+        }
+        return existing;
+      }
+      storage.sql.exec(
+        'INSERT INTO billing_logos (sha256, media_type, byte_length, width, height, r2_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        record.sha256,
+        record.mediaType,
+        record.byteLength,
+        record.width,
+        record.height,
+        record.r2Key,
+        record.createdAt,
+      );
+      return record;
+    });
+  }
+
+  const billingSettings: BillingSettingsStorePort = {
+    readSettings: (at) => settingsWithWording(readStoredBillingSettings(), wording.read(at)),
+    readStoredSettings: readStoredBillingSettings,
+    readWording: (at) => wording.read(at),
+    writeSettings(request, change) {
+      return transaction(() => {
+        const earlier = readBillingSettingsRequest(request.requestId);
+        if (earlier) {
+          if (earlier.payloadHash !== request.contentHash || earlier.operation !== request.meta.operation) {
+            return { status: 'rejected', reason: 'request_id_reused' };
+          }
+          const historyRow = storage.sql.exec<BillingSettingsHistoryRow>(
+            'SELECT request_id, operation, actor_json, at, subject, revision FROM billing_settings_history WHERE request_id = ? ORDER BY seq ASC LIMIT 1',
+            request.requestId,
+          ).toArray()[0];
+          const entry: BillingSettingsHistoryEntry | null = historyRow
+            ? {
+                requestId: historyRow.request_id,
+                operation: historyRow.operation,
+                actor: parseJson<Actor>(historyRow.actor_json),
+                at: historyRow.at,
+                subject: historyRow.subject,
+                revision: historyRow.revision,
+              }
+            : null;
+          return {
+            status: 'accepted',
+            replayed: true,
+            requestId: request.requestId,
+            subject: earlier.subject,
+            revision: earlier.revision,
+            entry,
+            data: earlier.data,
+          };
+        }
+        const current = readStoredBillingSettings();
+        const next = change(structuredClone(current));
+        const normalized = storedSettings(next.settings);
+        const entry: BillingSettingsHistoryEntry = {
+          requestId: request.requestId,
+          operation: request.meta.operation,
+          actor: request.meta.actor,
+          at: request.meta.at,
+          subject: 'settings',
+          revision: next.revision,
+        };
+        storage.sql.exec(
+          `INSERT INTO billing_settings (singleton, revision, settings_json, updated_at)
+           VALUES (1, ?, ?, ?)
+           ON CONFLICT(singleton) DO UPDATE SET
+             revision = excluded.revision,
+             settings_json = excluded.settings_json,
+             updated_at = excluded.updated_at`,
+          normalized.revision,
+          JSON.stringify(normalized),
+          request.meta.at,
+        );
+        storage.sql.exec(
+          'INSERT INTO billing_settings_requests (request_id, operation, payload_hash, subject, revision, data_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+          request.requestId,
+          request.meta.operation,
+          request.contentHash,
+          'settings',
+          next.revision,
+          JSON.stringify(next.data === undefined ? null : next.data),
+          request.meta.at,
+        );
+        storage.sql.exec(
+          'INSERT INTO billing_settings_history (request_id, operation, actor_json, at, subject, revision) VALUES (?, ?, ?, ?, ?, ?)',
+          entry.requestId,
+          entry.operation,
+          JSON.stringify(entry.actor),
+          entry.at,
+          entry.subject,
+          entry.revision,
+        );
+        return {
+          status: 'accepted',
+          replayed: false,
+          requestId: request.requestId,
+          subject: 'settings',
+          revision: next.revision,
+          entry,
+          data: next.data,
+        };
+      });
+    },
+    storeLogo() {
+      throw new OperationFailure('logo_save_busy', 'The business logo must be stored and verified in private R2 custody before SQLite commit.');
+    },
+    readLogo() {
+      throw new OperationFailure('logo_unavailable', 'The stored business logo must be prefetched and verified from private R2 custody.');
+    },
+  };
+
   return {
+    workspaceId,
     directory: `cloudflare-do:${workspaceId}`,
     transaction,
     createJob(jobId, snapshot, meta, warranty) {
@@ -1184,6 +1692,13 @@ export function createHostedWorkspaceStore(storage: TransactionalStorageLike, wo
     commitKeptPaperRecord,
     readDrawsFileRecord,
     commitDrawsFileRecord,
+    billingSettings,
+    readBillingSettingsRequest,
+    readBillingSettingsHistory,
+    readLogoRecord,
+    commitLogoRecord,
+    wording,
+    readWordingHistory,
     schedules,
     listAppearance(): ThemeList {
       const state = readAppearanceState();

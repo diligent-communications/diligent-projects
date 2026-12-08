@@ -1,21 +1,18 @@
-import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { BillingSettings } from '../src/billing/model.ts';
-import { exclusionsId, paperIds, type ListEntry, type LoadFacts, type PaperEntry, type PaperId, type Slot, type Slots, type WordingId, type WordingStatus } from '../src/documents/wording.ts';
-import { canonicalJson, type Actor } from '../src/jobs/revision.ts';
+import type { ListEntry, PaperEntry, PaperId, WordingId, WordingStatus } from '../src/documents/wording.ts';
 import { OperationFailure } from './catalog.ts';
+import { loadWordingEntry } from './documents-workflow.ts';
+import { listStatusView, paperStatusView, wordingStatusView } from './hosted-reads.ts';
 import { stageWordingDatabase } from './jobs-stage.ts';
 import { isSharingError, renameStoreFile } from './rename-store-file.ts';
+import type { WordingContents, WordingHistoryEntry, WordingWriteEntry, WordingWriteRequest, WordingWriteResult } from './runtime-ports.ts';
 
-type Contents = {
-  papers: Partial<Record<PaperId, PaperEntry>>;
-  lists: { [exclusionsId]?: ListEntry };
-  waiverOnEveryDraw: boolean;
-};
-type WriteEntry = { requestId: string; operation: string; actor: Actor; at: string; revision: number };
-type WriteResult = { history: WriteEntry; data: WordingStatus & { waiverEnabled: boolean } };
-type WordingHistory = WriteEntry & { previous: Partial<Record<WordingId, PaperEntry | ListEntry>> };
+type Contents = WordingContents;
+type WriteEntry = WordingWriteEntry;
+type WriteResult = Pick<WordingWriteResult, 'history' | 'data'>;
+type WordingHistory = WordingHistoryEntry;
 type Database = Contents & {
   schema: 'wording-store/v1';
   revision: number;
@@ -23,41 +20,14 @@ type Database = Contents & {
   history: WordingHistory[];
 };
 
-type Request = Omit<WriteEntry, 'revision'> & { hash: string; baseRevision: number };
+type Request = WordingWriteRequest;
 export const wordingBackupFiles = { record: 'wording.json' };
 export type WordingStore = ReturnType<typeof createWordingStore>;
 
-export function loadEntry<T extends { slots: Slots } | { rows: string[] }>(
-  content: T, source: string, sample: boolean, loadedAt: string, loadedBy: Actor,
-): T & LoadFacts {
-  const sha256 = createHash('sha256').update(canonicalJson('slots' in content ? content.slots : content.rows)).digest('hex');
-  return { ...content, source, sample, loadedAt, loadedBy, sha256 };
-}
-
-function statusFacts(entry?: LoadFacts) {
-  return {
-    loaded: entry !== undefined, sample: entry?.sample ?? null, source: entry?.source ?? null,
-    loadedAt: entry?.loadedAt ?? null, loadedBy: entry?.loadedBy ?? null, sha256: entry?.sha256 ?? null,
-  };
-}
-
-export function paperStatus(entry?: PaperEntry) {
-  const filledSlots = entry ? (Object.keys(entry.slots) as Slot[]).filter((slot) => entry.slots[slot]?.trim()) : [];
-  return { ...statusFacts(entry), filledSlots };
-}
-
-export function listStatus(entry?: ListEntry) {
-  return { ...statusFacts(entry), rowCount: entry?.rows.length ?? 0 };
-}
-
-export function wordingStatus(database: Database): WordingStatus {
-  return {
-    revision: database.revision,
-    waiverOnEveryDraw: database.waiverOnEveryDraw,
-    papers: Object.fromEntries(paperIds.map((id) => [id, paperStatus(database.papers[id])])) as WordingStatus['papers'],
-    lists: { [exclusionsId]: listStatus(database.lists[exclusionsId]) },
-  };
-}
+export const loadEntry = loadWordingEntry;
+export const paperStatus = paperStatusView;
+export const listStatus = listStatusView;
+export const wordingStatus = (database: Database): WordingStatus => wordingStatusView(database);
 
 export function createWordingStore(directory: string, legacySettings: () => Pick<BillingSettings, 'waivers' | 'contract'>) {
   const path = join(directory, wordingBackupFiles.record);

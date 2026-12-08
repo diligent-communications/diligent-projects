@@ -322,6 +322,34 @@ async function hostedFixture(t: TestContext) {
     const tx = await callOp('estimate.set_tax_rate', { jobId, baseRevision: rev, requestId: `${jobId}-tax`, taxRateBps: 0 });
     assert.equal(tx.status, 200);
     rev = (tx.body.result as { revision: number }).revision;
+    const currentSettings = await callOp('billing.get_settings', {});
+    assert.equal(currentSettings.status, 200);
+    if ((currentSettings.body.result as { revision: number }).revision === 1) {
+      const saveBiz = await callOp('billing.update_settings', {
+        baseRevision: 1,
+        requestId: `${jobId}-seed-biz`,
+        business: {
+          name: 'Synthetic Hosted Builder LLC',
+          address: '100 Cedar Way\nBellingham, WA 98225',
+          phone: '360-555-0190',
+          email: 'office@hosted-builder.example',
+          signerName: 'Jordan Synthetic',
+          signerTitle: 'Managing Member',
+        },
+      });
+      assert.equal(saveBiz.status, 200);
+      const saveTerms = await callOp('documents.load_wording', {
+        baseRevision: 1,
+        requestId: `${jobId}-seed-terms`,
+        pack: {
+          schema: 'wording-pack/v1',
+          source: 'Synthetic Hosted Test Pack',
+          sample: false,
+          papers: { 'contract.terms': { body: 'Synthetic approved terms for {business} and {customer}.' } },
+        },
+      });
+      assert.equal(saveTerms.status, 200);
+    }
     const acc = await callOp('estimate.accept', { jobId, requestId: `${jobId}-accept`, estimateRevision: rev, contingencyCents: 100_000 });
     assert.equal(acc.status, 200);
     const dr = await callOp('draws.create_draft', { jobId, baseRevision: 1, requestId: `${jobId}-draft`, drawId: 'draw-1' });
