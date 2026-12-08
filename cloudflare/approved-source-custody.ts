@@ -216,6 +216,7 @@ export async function runApprovedSourceOperation(
   }
   const custody = store.approvedSources;
   const revision = custody.revision();
+  const templateIntakeAvailable = policy.templates.length > 0;
   if (name === 'documents.template_status') {
     const templates = [];
     for (const record of custody.current('template')) {
@@ -224,7 +225,7 @@ export async function runApprovedSourceOperation(
       const state = docxState === 'verified' ? await storedObjectState(context, 'pin', record.pin) : docxState;
       templates.push(templateView(record, state));
     }
-    return { revision, templates };
+    return { revision, templates, templateIntakeAvailable };
   }
   if (name === 'documents.form_status') {
     const record = custody.current('form', policy.form.formNumber)[0];
@@ -239,6 +240,9 @@ export async function runApprovedSourceOperation(
   const { baseRevision, requestId } = input;
   const saved = custody.receipt(requestId);
   if (!saved && baseRevision !== revision) staleBase(revision);
+  if (!saved && name === 'documents.load_contract_template' && !templateIntakeAvailable) {
+    throw new OperationFailure('approved_source_authorization_required', 'Original contract template intake is unavailable.');
+  }
 
   let prepared;
   try {

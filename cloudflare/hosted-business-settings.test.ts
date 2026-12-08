@@ -1360,7 +1360,8 @@ test('hosted approved sources require independent registry and review, and retai
   const access = await createAccessFixture();
   const f = hostedSourceFixture();
   const real = createHarness(':memory:', access.env);
-  const synthetic = createHarness(':memory:', access.env, { approvedSourcePolicy: f.policy, workspaceId: 'synthetic-preview' });
+  const fixtureOptions = { approvedSourcePolicy: f.policy, workspaceId: 'synthetic-preview' };
+  const synthetic = createHarness(':memory:', access.env, fixtureOptions);
   const actor = { kind: 'agent' as const, label: 'Fixture CLI' };
   const auth = { jwt: access.ownerJwt, actor, extraHeaders: { 'x-projects-owner-email': 'spoof@synthetic.example' } };
   const call = (operation: string, input: Record<string, unknown> = {}) => postOp(synthetic.env, access.authOptions, operation, input, auth);
@@ -1368,11 +1369,19 @@ test('hosted approved sources require independent registry and review, and retai
   const loadForm = 'documents.load_form';
   const initial = { ...f.template, requestId: 'source-first', baseRevision: 0 };
   try {
+    const unavailable = await postOp(real.env, access.authOptions, 'documents.template_status', {}, auth);
+    assert.equal(unavailable.status, 200);
+    assert.deepEqual(unavailable.body.result, { revision: 0, templates: [], templateIntakeAvailable: false });
     assert.equal((await postOp(real.env, access.authOptions, loadForm, { ...f.form, requestId: 'form-1', baseRevision: 0 }, auth)).status, 422);
     assert.equal((await postOp(real.env, access.authOptions, loadTemplate, initial, auth)).status, 403);
+    const unavailableWithInvalidBytes = await postOp(real.env, access.authOptions, loadTemplate, {
+      ...initial, docxBase64: 'invalid*base64',
+    }, auth);
+    assert.equal(unavailableWithInvalidBytes.status, 403);
+    assert.equal((unavailableWithInvalidBytes.body.error as { code: string }).code, 'approved_source_authorization_required');
     assert.equal((await postOp(synthetic.env, access.authOptions, loadTemplate, initial, { actor })).status, 401);
     assert.deepEqual(real.r2.counts(), { puts: 0, gets: 0, deletes: 0 });
-    assert.deepEqual((await call('documents.template_status')).body.result, { revision: 0, templates: [] });
+    assert.deepEqual((await call('documents.template_status')).body.result, { revision: 0, templates: [], templateIntakeAvailable: true });
     assert.equal((await call(loadTemplate, { ...initial, baseRevision: undefined })).status, 428);
     const first = await call(loadTemplate, initial);
     assert.equal(first.status, 200);
@@ -1402,6 +1411,15 @@ test('hosted approved sources require independent registry and review, and retai
     assert.equal((await call('documents.form_status')).body.ok, true);
     assert.equal(synthetic.store.approvedSources.revision(), 3);
     assert.equal(synthetic.r2.counts().deletes, 0);
+
+    fixtureOptions.approvedSourcePolicy = { ...f.policy, templates: [] };
+    const closedIntake = (await call('documents.template_status')).body.result as {
+      templates: unknown[]; templateIntakeAvailable: boolean;
+    };
+    assert.equal(closedIntake.templateIntakeAvailable, false);
+    assert.equal(closedIntake.templates.length, 1, 'selected custody survives an unavailable intake');
+    assert.deepEqual((await call(loadTemplate, initial)).body.result, first.body.result, 'the original receipt remains recoverable');
+    assert.equal((await call(loadTemplate, { ...initial, requestId: 'new-after-close', baseRevision: 3 })).status, 403);
   } finally {
     real.close();
     synthetic.close();

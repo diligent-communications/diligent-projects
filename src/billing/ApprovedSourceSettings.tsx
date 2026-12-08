@@ -15,7 +15,7 @@ type SourceStatus = {
   approvalScope: 'synthetic_fixture' | 'agency_registry';
 };
 type FormStatus = SourceStatus & { form: string; title: string; revision: string; registryRevision: string };
-type Inventory = { revision: number; templates: SourceStatus[]; forms: FormStatus[] };
+type Inventory = { revision: number; templates: SourceStatus[]; templateIntakeAvailable: boolean; forms: FormStatus[] };
 type SourceKind = 'template' | 'form';
 type Submission = {
   kind: SourceKind; baseRevision: number; requestId: string; workspace: string; file: File; pin?: File; form?: string;
@@ -25,7 +25,7 @@ const connectedFetch: typeof fetch = (resource, options) => fetch(resource, { ..
 
 async function readInventory(): Promise<ReadOutcome<Inventory>> {
   const [templates, forms] = await Promise.all([
-    readDocuments<Pick<Inventory, 'revision' | 'templates'>>('template_status', {}, connectedFetch),
+    readDocuments<Omit<Inventory, 'forms'>>('template_status', {}, connectedFetch),
     readDocuments<Pick<Inventory, 'revision' | 'forms'>>('form_status', {}, connectedFetch),
   ]);
   if (!templates.ok) return templates;
@@ -33,7 +33,14 @@ async function readInventory(): Promise<ReadOutcome<Inventory>> {
   if (templates.value.revision !== forms.value.revision) {
     return { ok: false, code: 'stale_base_revision', message: 'Approved sources changed while loading. Refresh their status.' };
   }
-  return { ok: true, value: { ...templates.value, forms: forms.value.forms } };
+  return {
+    ok: true,
+    value: {
+      ...templates.value,
+      templateIntakeAvailable: templates.value.templateIntakeAvailable === true,
+      forms: forms.value.forms,
+    },
+  };
 }
 
 function displaySource(source: SourceStatus) {
@@ -75,15 +82,16 @@ export function ApprovedSourceSettings() {
   const sending = useRef(false);
   const [busy, setBusy] = useState(false);
 
-  async function submit(event: FormEvent<HTMLFormElement>, kind: SourceKind, { revision, forms }: Inventory) {
+  async function submit(event: FormEvent<HTMLFormElement>, kind: SourceKind, { revision, forms, templateIntakeAvailable }: Inventory) {
     event.preventDefault();
+    const isTemplate = kind === 'template';
+    if (isTemplate && !templateIntakeAvailable) return;
     const runtime = getHostedRuntimeStatus();
     if (sending.current || runtime.kind !== 'active' || runtime.mode !== 'cloudflare_access'
       || !runtime.identity || isHostedOffline(runtime)) return;
     setFeedback(null);
     try {
       const data = new FormData(event.currentTarget);
-      const isTemplate = kind === 'template';
       const workspace = JSON.stringify(runtime.identity);
       const submission = pending.current ?? {
         kind, baseRevision: revision, requestId: newRequestId('approved-source'), workspace,
@@ -113,7 +121,7 @@ export function ApprovedSourceSettings() {
       } else {
         pending.current = null;
         setFeedback({ message: result.message, error: true });
-        if (result.code === 'stale_base_revision') reload();
+        if (result.code === 'stale_base_revision' || (isTemplate && result.code === 'approved_source_authorization_required')) reload();
       }
     } catch (error) {
       setFeedback({ message: error instanceof Error ? error.message : 'The files could not be read.', error: true });
@@ -125,8 +133,11 @@ export function ApprovedSourceSettings() {
 
   function sourceControls(kind: SourceKind, inventory: Inventory) {
     const isTemplate = kind === 'template';
-    if (selected !== kind) {
-      return <button type="button" className="button" disabled={awaitingConnection || selected !== null} onClick={() => {
+    if (isTemplate && !inventory.templateIntakeAvailable) return null;
+    const activeSelection = selected === 'template' && !inventory.templateIntakeAvailable ? null : selected;
+    if (activeSelection !== kind) {
+      return <button type="button" className="button" disabled={awaitingConnection || busy || activeSelection !== null} onClick={() => {
+        pending.current = null;
         setFeedback(null);
         setSelected(kind);
       }}>Choose {isTemplate ? 'DOCX and pin' : 'PDF'}…</button>;
@@ -162,9 +173,12 @@ export function ApprovedSourceSettings() {
       <ReadGate state={state} onRetry={reload} what="approved sources" loading="Checking approved sources…">
         {(inventory) => <div className="settings-block">
           <SettingsRow id="approved-template" title="Original contract template"
-            description={inventory.templates.length
-              ? `DOCX and pin JSON. ${inventory.templates.map(displaySource).join(' ')}`
-              : 'DOCX and reviewed pin JSON. No version loaded.'}>
+            description={[
+              inventory.templates.length
+                ? `DOCX and pin JSON. ${inventory.templates.map(displaySource).join(' ')}`
+                : inventory.templateIntakeAvailable ? 'DOCX and reviewed pin JSON. No version loaded.' : 'No version loaded.',
+              inventory.templateIntakeAvailable ? null : 'Template uploads are unavailable.',
+            ].filter(Boolean).join(' ')}>
             {sourceControls('template', inventory)}
           </SettingsRow>
           {inventory.forms.map((form) => <SettingsRow key={form.form} id="approved-notice" title="Washington L&I Notice to Customer"

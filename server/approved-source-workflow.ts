@@ -36,7 +36,7 @@ export function createApprovedSourceOperations(run: ApprovedSourceHandlers): Ope
     {
       name: 'documents.template_status', tool: 'documents_template_status', access: 'read',
       title: 'Read original contract template status',
-      description: 'Read original DOCX inventory and pin verification metadata. A pin match establishes correspondence to the field map. Hosted status includes the custody revision and source provenance. Original bytes and field maps stay private.',
+      description: 'Read original DOCX inventory and pin verification metadata. A pin match establishes correspondence to the field map. Hosted status includes the custody revision, source provenance and whether template intake is available. Original bytes and field maps stay private.',
       app: 'Settings → Documents (hosted) or Preview → Contract (local selector)', appRoutes: [],
       subject: 'contract templates', revisioned: false, idempotent: true, destructive: false,
       input: { properties: {}, required: [] },
