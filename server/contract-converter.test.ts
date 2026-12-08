@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { fork } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
@@ -6,6 +7,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { inflateSync } from 'node:zlib';
 import { pinSyntheticNoticeForm, syntheticEdgeContentNoticeFormPdf } from '../checks/approved-form-fixture.ts';
 import { noticeToCustomerForm } from '../src/documents/notice-form.ts';
@@ -46,8 +48,10 @@ import {
   type ContractConverterTransportRequest,
   type ContractConverterTransportResponse,
 } from './contract-converter.ts';
+import { createLocalContractConverter, createLoopbackConverterFetcher, parseContractConverterTarget } from './contract-converter-local.ts';
 import { nodeContractConverterCodecs } from './contract-template-store.ts';
 import { createJobStore } from './job-store.ts';
+import { listenerOptions, listenerUsage } from './listen-options.ts';
 import { handleApi } from './local-api.ts';
 import { httpStatus, runOperation, runOperationAsync, type OperationAnswer } from './operations.ts';
 
@@ -1781,5 +1785,262 @@ test('server converter enforces caller-visible deadline when injected transport 
     assert.equal(calls, 1, 'cooperating fetch timeout performs zero retries');
     assert.equal(fetchAborted, true, 'cooperating fetch receives AbortSignal abort');
     assert.equal(streamCanceled, true, 'cooperating fetch cancels stalled response stream on abort');
+  }
+});
+
+// ---- The local listener's opt-in seam (server/contract-converter-local.ts, `--contract-converter`) ----
+
+const listenEntry = fileURLToPath(new URL('./listen.ts', import.meta.url));
+const cwdForOptions = join(tmpdir(), 'projects-converter-options');
+
+async function freeLoopbackPort() {
+  const probe = createServer();
+  probe.listen(0, '127.0.0.1');
+  await once(probe, 'listening');
+  const { port } = probe.address() as { port: number };
+  probe.close();
+  await once(probe, 'close');
+  return port;
+}
+
+/** The real `server/listen.ts` entry in a child process, so what the operator launches is what is tested. */
+function launchListener(t: TestContext, args: string[], env: Record<string, string> = {}) {
+  const child = fork(listenEntry, args, { silent: true, execArgv: ['--experimental-strip-types'], env: { ...process.env, ...env } });
+  let stdout = '';
+  let stderr = '';
+  let announce!: (line: string) => void;
+  const ready = new Promise<string>((resolveReady) => { announce = resolveReady; });
+  child.stdout!.setEncoding('utf8').on('data', (chunk: string) => {
+    stdout += chunk;
+    const line = /local api pid [^\n]*/.exec(stdout);
+    if (line) announce(line[0].trim());
+  });
+  child.stderr!.setEncoding('utf8').on('data', (chunk: string) => { stderr += chunk; });
+  const exited = once(child, 'close').then(([code]) => ({ code: code as number | null, stdout, stderr }));
+  const live = () => child.exitCode === null && child.signalCode === null;
+  const stop = async () => {
+    if (live()) child.kill();
+    const late = setTimeout(() => { if (live()) child.kill('SIGKILL'); }, 5000);
+    try { return await exited; } finally { clearTimeout(late); }
+  };
+  t.after(stop);
+  return { ready, exited, stop, outcome: Promise.race([ready.then((line) => ({ ready: line })), exited]) };
+}
+
+type StubAnswer = { status: number; type?: string; body?: string; headers?: Record<string, string> } | 'hang';
+
+/** A loopback stand-in for the owned converter that records every request it receives. */
+async function stubConverter(t: TestContext, answer: (body: Buffer) => StubAnswer | Promise<StubAnswer>) {
+  const seen: { method?: string; url?: string; type?: string; headerNames: string[]; body: Buffer }[] = [];
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', async () => {
+      const body = Buffer.concat(chunks);
+      seen.push({ method: req.method, url: req.url, type: req.headers['content-type'], headerNames: Object.keys(req.headers).sort(), body });
+      const reply = await answer(body);
+      if (reply === 'hang') return;
+      res.writeHead(reply.status, { 'content-type': reply.type ?? 'application/json', ...reply.headers }).end(reply.body ?? '');
+    });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  return { seen, port: (server.address() as { port: number }).port };
+}
+
+test('the listener names a converter only through an exact loopback launch flag, and refuses anything else before serving', async (t) => {
+  assert.equal('contractConverter' in listenerOptions([], cwdForOptions), false, 'no flag, no converter');
+  assert.equal('contractConverter' in listenerOptions(['--port', '24659', '--data', 'stores/trial'], cwdForOptions), false);
+  assert.equal(listenerOptions(['--contract-converter', 'http://127.0.0.1:24700'], cwdForOptions).contractConverter, 'http://127.0.0.1:24700');
+  assert.equal(listenerOptions(['--port', '24659', '--data', 'stores/trial', '--contract-converter', 'http://127.0.0.1:24700'], cwdForOptions).contractConverter, 'http://127.0.0.1:24700');
+  for (const target of [
+    'http://localhost:24700', 'http://0.0.0.0:24700', 'http://[::1]:24700', 'http://192.168.0.2:24700', 'http://127.0.0.2:24700', 'http://example.test:24700',
+    'https://127.0.0.1:24700', 'http://127.0.0.1', 'http://127.0.0.1:24700/', 'http://127.0.0.1:24700/v1/convert-and-extract', 'http://127.0.0.1:24700?x=1',
+    'http://127.0.0.1:24700#x', 'http://user:pass@127.0.0.1:24700', 'http://127.0.0.1:080', 'http://127.0.0.1:024700', 'http://127.0.0.1:80', 'http://127.0.0.1:65536',
+    'http://127.0.0.1:5197', 'http://127.0.0.1:5199', 'http://127.0.0.1:24659', ' http://127.0.0.1:24700', '127.0.0.1:24700',
+  ]) {
+    assert.throws(() => listenerOptions(['--port', '24659', '--data', 'stores/trial', '--contract-converter', target], cwdForOptions), /--contract-converter must be http:\/\/127\.0\.0\.1:<port>/, target);
+  }
+  assert.throws(() => listenerOptions(['--contract-converter', 'http://127.0.0.1:5199'], cwdForOptions), /--contract-converter must be/, 'the default listener is not its own converter');
+  for (const args of [['--contract-converter'], ['--contract-converter', 'http://127.0.0.1:24700', '--contract-converter', 'http://127.0.0.1:24701']]) {
+    assert.throws(() => listenerOptions(args, cwdForOptions), (error) => (error as Error).message === listenerUsage, args.join(' '));
+  }
+  assert.throws(() => parseContractConverterTarget('http://127.0.0.1:24700', [24700]));
+
+  // The real entry refuses a bad target before opening the store or the port, and never sends anything.
+  const stub = await stubConverter(t, () => ({ status: 500 }));
+  const ctx = setupAcceptedJob(t, { loadNoticeForm: false });
+  const before = snapshotDataDir(ctx.directory);
+  const port = await freeLoopbackPort();
+  for (const target of [`http://localhost:${stub.port}`, `http://127.0.0.1:${stub.port}/v1/convert-and-extract`, `http://127.0.0.1:${port}`]) {
+    const refusedStart = launchListener(t, ['--port', String(port), '--data', ctx.directory, '--contract-converter', target]);
+    const done = await refusedStart.exited;
+    assert.equal(done.code, 1, target);
+    assert.doesNotMatch(done.stdout, /local api pid/);
+    assert.match(done.stderr, /--contract-converter must be http:\/\/127\.0\.0\.1:<port>/);
+  }
+  assert.deepEqual(snapshotDataDir(ctx.directory), before, 'a refused launch leaves the store untouched');
+  assert.equal(stub.seen.length, 0);
+});
+
+test('local listener: unconfigured it has no converter; configured it runs the qualified working preview, and an outage touches only that path', { timeout: 120_000 }, async (t) => {
+  const ctx = setupAcceptedJob(t, { loadNoticeForm: false });
+  const input = { jobId: ctx.jobId, preview: true, templateId: 'sample-remodel-contract-v1', templateInputs: ctx.explicitInputs, cancellationNoticeApplies: false };
+  let mode: 'synth' | StubAnswer | ((envelope: Record<string, unknown>) => void) = 'synth';
+  const trap = await stubConverter(t, () => ({ status: 500 }));
+  const stub = await stubConverter(t, (body) => {
+    if (typeof mode === 'object' || mode === 'hang') return mode as StubAnswer;
+    const base = ok<{ originalTemplate: { report: TemplateReadinessReport } }>(ctx.call('paper.contract', input));
+    const synth = synthesizeConverterPayload(body, ctx.pin, base.originalTemplate.report, typeof mode === 'function' ? { mutateEnvelope: mode } : undefined);
+    return { status: 200, type: 'application/json; charset=utf-8', body: JSON.stringify(synth.envelope) };
+  });
+  const before = snapshotDataDir(ctx.directory);
+  const asked = (port: number, operation: string, body: Record<string, unknown>) =>
+    fetch(`http://127.0.0.1:${port}/api/operations/${operation}`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ actor, input: body }),
+    }).then(async (res) => ({ status: res.status, answer: (await res.json()) as OperationAnswer }));
+
+  // Unconfigured: today's behaviour. The templated preview carries no rendered agreement, the Standard document is fine, nothing is sent.
+  const plainPort = await freeLoopbackPort();
+  const plain = launchListener(t, ['--port', String(plainPort), '--data', ctx.directory]);
+  assert.doesNotMatch((await plain.outcome as { ready: string }).ready, / contract-converter http/);
+  const unverified = ok<{ originalTemplate: { pdfVerification: string; keepEligible: boolean; verificationReceipt?: unknown } }>((await asked(plainPort, 'paper.contract', input)).answer);
+  assert.equal(unverified.originalTemplate.pdfVerification, 'none', 'with no converter the templated preview has no rendered agreement');
+  assert.equal(unverified.originalTemplate.verificationReceipt, undefined);
+  assert.equal((await asked(plainPort, 'paper.contract', { jobId: ctx.jobId, preview: true })).status, 200);
+  assert.equal(stub.seen.length, 0, 'an unconfigured listener never contacts a converter');
+  await plain.stop();
+
+  // Configured, with a hostile ambient environment that must change nothing.
+  const proxy = `http://127.0.0.1:${trap.port}`;
+  const hostile = { HTTP_PROXY: proxy, http_proxy: proxy, HTTPS_PROXY: proxy, ALL_PROXY: proxy, NODE_USE_ENV_PROXY: '1', CONTRACT_CONVERTER: proxy };
+  const port = await freeLoopbackPort();
+  const target = `http://127.0.0.1:${stub.port}`;
+  const configured = launchListener(t, ['--port', String(port), '--data', ctx.directory, '--contract-converter', target], hostile);
+  assert.match((await configured.outcome as { ready: string }).ready, new RegExp(`data .* contract-converter ${target.replaceAll('.', '\\.')}$`));
+  assert.equal(stub.seen.length, 0, 'starting the listener sends nothing, not even a health check');
+
+  const first = await asked(port, 'paper.contract', input);
+  assert.equal(first.status, 200, JSON.stringify(first.answer));
+  const verified = ok<PaperFile & { source: { status: string }; originalTemplate: { pdfVerification: string; keepEligible: boolean; renderedPageCount: number; filledDocx: { sha256: string } } }>(first.answer);
+  assert.equal(verified.originalTemplate.pdfVerification, 'verified_working_preview');
+  assert.equal(verified.originalTemplate.keepEligible, false);
+  assert.equal(verified.source.status, 'working');
+  assert.equal(stub.seen.length, 1);
+  assert.equal(stub.seen[0]!.method, 'POST');
+  assert.equal(stub.seen[0]!.url, contractConverterPath);
+  assert.equal(stub.seen[0]!.type, contractConverterDocxMediaType);
+  assert.equal(sha(stub.seen[0]!.body), verified.originalTemplate.filledDocx.sha256, 'the converter received the authoritative filled DOCX');
+  assert.deepEqual(stub.seen[0]!.headerNames, ['accept', 'connection', 'content-length', 'content-type', 'host'], 'no ambient header, cookie or credential');
+  const pages = readPdfPages(Buffer.from(verified.bytesBase64, 'base64'));
+  for (let i = 0; i < verified.originalTemplate.renderedPageCount; i += 1) {
+    assert.match(pages[i]!.content, /DRAFT WORKING PREVIEW - NOT FOR KEEP OR SIGNING/, `imported page ${i + 1} keeps the warning`);
+    assert.match(pages[i]!.content, /Draft working preview - not for signature/);
+  }
+  assert.deepEqual(trap.seen, [], 'proxy variables are ignored');
+  assert.deepEqual(snapshotDataDir(ctx.directory), before, 'the verified preview writes nothing');
+
+  // Manual, Standard and original-template Keep controls are unchanged by the converter, and none reaches it.
+  const std = await asked(port, 'paper.contract', { jobId: ctx.jobId, preview: true });
+  assert.equal(std.status, 200);
+  const keep = await asked(port, 'contract.keep_paper', {
+    jobId: ctx.jobId, baseRevision: ctx.drawRevision, requestId: 'keep-original', estimateRevision: ctx.estimateRevision, packetDigest: ctx.packetDigest,
+    templateId: 'sample-remodel-contract-v1', templateInputs: ctx.explicitInputs, cancellationNoticeApplies: false,
+  });
+  assert.equal(keep.answer.ok, false, 'original-template Keep stays refused with a converter configured');
+  assert.notEqual(keep.status, 200);
+  assert.equal(stub.seen.length, 1);
+  assert.deepEqual(snapshotDataDir(ctx.directory), before, 'a refused Keep writes nothing');
+
+  // A busy, mismatched or redirecting converter is one attempt and one refusal, with no PDF and no write.
+  const attempt = async (code: string, status: number) => {
+    const sent = stub.seen.length;
+    const res = await asked(port, 'paper.contract', input);
+    assert.equal(res.status, status);
+    refused(res.answer, code, status);
+    assert.equal(stub.seen.length, sent + 1, `${code}: exactly one attempt`);
+    assert.doesNotMatch(JSON.stringify(res.answer), /127\.0\.0\.1|http:\/\//, `${code}: no converter address in the answer`);
+    assert.deepEqual(snapshotDataDir(ctx.directory), before);
+  };
+  mode = { status: 503, body: JSON.stringify({ schema: contractConverterErrorSchema, error: { code: 'service_busy', message: 'Busy' } }) };
+  await attempt('contract_converter_busy', 503);
+  mode = { status: 302, headers: { location: `${proxy}/elsewhere` } };
+  await attempt('contract_converter_failed', 502);
+  mode = (envelope) => { envelope.renderedPdfSha256 = 'a'.repeat(64); };
+  await attempt('pdf_digest_mismatch', 422);
+  mode = (envelope) => { envelope.filledDocxSha256 = 'b'.repeat(64); };
+  await attempt('docx_digest_mismatch', 422);
+  assert.deepEqual(trap.seen, [], 'a redirect was never followed');
+  mode = 'synth';
+  assert.equal((await asked(port, 'paper.contract', input)).status, 200, 'the next honest answer works with no restart');
+
+  // The converter going away affects only the verified working path.
+  stub.seen.length = 0;
+  mode = 'hang';
+  const stalled = asked(port, 'paper.contract', input).then(() => 'answered', () => 'dropped');
+  assert.equal((await asked(port, 'paper.contract', { jobId: ctx.jobId, preview: true })).status, 200, 'Standard documents are served while a render waits');
+  assert.equal((await asked(port, 'job.read', { jobId: ctx.jobId })).status, 200);
+  await configured.stop();
+  assert.equal(await stalled, 'dropped', 'a render still waiting when the listener ends is never answered');
+  const offlinePort = await freeLoopbackPort();
+  const offline = launchListener(t, ['--port', String(offlinePort), '--data', ctx.directory, '--contract-converter', `http://127.0.0.1:${await freeLoopbackPort()}`]);
+  assert.match((await offline.outcome as { ready: string }).ready, /contract-converter/, 'a listener starts with its converter down');
+  assert.equal((await asked(offlinePort, 'job.read', { jobId: ctx.jobId })).status, 200);
+  const down = await asked(offlinePort, 'paper.contract', input);
+  assert.equal(down.status, 503);
+  refused(down.answer, 'contract_converter_unavailable', 503);
+  assert.equal((await asked(offlinePort, 'paper.contract', { jobId: ctx.jobId, preview: true })).status, 200);
+  assert.deepEqual(snapshotDataDir(ctx.directory), before);
+});
+
+test('the local converter fetcher reaches only its own route, once, and holds its deadline without a retry', async (t) => {
+  const ctx = setupAcceptedJob(t, { loadNoticeForm: false });
+  const prepared = ok<{
+    originalTemplate: {
+      bindingDigest: string;
+      binding: Parameters<ReturnType<typeof createServerContractConverter>['renderAndVerify']>[0]['binding'];
+      filledDocx: { bytesBase64: string };
+      report: TemplateReadinessReport;
+    };
+  }>(ctx.call('paper.contract', {
+    jobId: ctx.jobId, preview: true, templateId: 'sample-remodel-contract-v1', templateInputs: ctx.explicitInputs, cancellationNoticeApplies: false,
+  })).originalTemplate;
+  const renderInput = {
+    filledDocxBytes: new Uint8Array(Buffer.from(prepared.filledDocx.bytesBase64, 'base64')),
+    pin: ctx.pin,
+    report: prepared.report,
+    binding: prepared.binding,
+    bindingDigest: prepared.bindingDigest,
+  };
+
+  const stalled = await stubConverter(t, () => 'hang');
+  const started = Date.now();
+  await assert.rejects(
+    () => createLocalContractConverter(`http://127.0.0.1:${stalled.port}`, { timeoutMs: 300 }).renderAndVerify(renderInput),
+    (error) => (error as { code?: string }).code === 'contract_converter_timeout',
+  );
+  assert.ok(Date.now() - started < 5000);
+  await new Promise((resolveWait) => setTimeout(resolveWait, 500));
+  assert.equal(stalled.seen.length, 1, 'one attempt and no retry after the deadline');
+  assert.equal(stalled.seen[0]!.url, contractConverterPath);
+
+  const fetcher = createLoopbackConverterFetcher(`http://127.0.0.1:${stalled.port}`);
+  const route = `http://127.0.0.1:${stalled.port}${contractConverterPath}`;
+  const body = new Uint8Array([1]);
+  for (const [url, init] of [
+    [`http://127.0.0.1:${stalled.port}/other`, { method: 'POST', body, redirect: 'error' }],
+    [`http://localhost:${stalled.port}${contractConverterPath}`, { method: 'POST', body, redirect: 'error' }],
+    [route, { method: 'GET', redirect: 'error' }],
+    [route, { method: 'POST', body, redirect: 'follow' }],
+    [route, { method: 'POST', body: 'text', redirect: 'error' }],
+  ] as const) {
+    await assert.rejects(() => fetcher.fetch(url, init as RequestInit), /only sends the converter route/, `${url} ${init.method}`);
+  }
+  assert.equal(stalled.seen.length, 1, 'a refused request is never sent');
+
+  // Only the exact literal loopback target can build a converter, and only its fixed route can be sent.
+  for (const target of ['http://localhost:24700', 'http://127.0.0.1:24700/x', 'https://127.0.0.1:24700', 'http://127.0.0.1']) {
+    assert.throws(() => createLocalContractConverter(target), /--contract-converter must be/, target);
   }
 });
