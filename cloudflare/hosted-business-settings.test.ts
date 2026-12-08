@@ -7,11 +7,17 @@
  * Synthetic data only.
  */
 import assert from 'node:assert/strict';
+import type { HostedContractConverter } from './hosted-contract-preview.ts';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import { synthesizeConverterPayload } from '../checks/contract-converter-fixture.ts';
+import { syntheticContractBusiness, syntheticContractWording } from '../checks/contract-paper-fixture.ts';
+import { syntheticZeroAllowanceInputs } from '../checks/contract-template-fixture.ts';
+import { resolveContractPreviewFields } from '../server/contract-preview-core.ts';
+import type { ProposalPaperDocument } from '../src/documents/proposal-paper.ts';
 import { createJobStore } from '../server/job-store.ts';
 import { hashBytes } from '../server/job-store-types.ts';
 import { httpStatus, runOperation } from '../server/operations.ts';
@@ -243,6 +249,7 @@ function createHarness(
     now?: () => string;
     timeZone?: string;
     approvedSourcePolicy?: CustodyPolicy;
+    contractConverter?: HostedContractConverter;
   } = {},
 ) {
   const workspaceId = (options.workspaceId ?? 'default').trim() || 'default';
@@ -264,6 +271,7 @@ function createHarness(
             assets,
             timeZone,
             approvedSourcePolicy: options.approvedSourcePolicy,
+            contractConverter: options.contractConverter,
           }),
       }),
       getByName: () => ({
@@ -273,6 +281,7 @@ function createHarness(
             assets,
             timeZone,
             approvedSourcePolicy: options.approvedSourcePolicy,
+            contractConverter: options.contractConverter,
           }),
       }),
     },
@@ -1357,11 +1366,13 @@ test('R2 logo custody retry, conditional PUT/digest refusal, transient read resi
   }
 });
 
-test('hosted approved sources require independent registry and review, and retain exact private version receipts', async () => {
+test('hosted approved sources require independent registry and review, and retain exact private version receipts', async (t) => {
   const access = await createAccessFixture();
   const f = hostedSourceFixture();
   const real = createHarness(':memory:', access.env);
-  const fixtureOptions = { approvedSourcePolicy: f.policy, workspaceId: 'synthetic-preview' };
+  const fixtureOptions: { approvedSourcePolicy: CustodyPolicy; workspaceId: string; contractConverter?: HostedContractConverter } = {
+    approvedSourcePolicy: f.policy, workspaceId: 'synthetic-preview',
+  };
   const synthetic = createHarness(':memory:', access.env, fixtureOptions);
   const actor = { kind: 'agent' as const, label: 'Fixture CLI' };
   const auth = { jwt: access.ownerJwt, actor, extraHeaders: { 'x-projects-owner-email': 'spoof@synthetic.example' } };
@@ -1412,6 +1423,112 @@ test('hosted approved sources require independent registry and review, and retai
     assert.equal((await call('documents.form_status')).body.ok, true);
     assert.equal(synthetic.store.approvedSources.revision(), 3);
     assert.equal(synthetic.r2.counts().deletes, 0);
+
+    await t.test('a signed owner gets a draft with zero writes, and an in-flight render refuses stale settings', async () => {
+      const jobId = 'SYN-WORKING-CONTRACT';
+      const revision = await importJob(call, jobId);
+      assert.equal((await call('billing.update_settings', {
+        baseRevision: 1, requestId: 'contract-business', business: syntheticContractBusiness,
+      })).status, 200);
+      const { sample, ...defect } = syntheticContractWording.defectNotice;
+      assert.equal((await call('documents.load_wording', {
+        baseRevision: 1, requestId: 'contract-wording',
+        pack: { schema: 'wording-pack/v1', source: 'Invented notice', sample, papers: { 'contract.defect_notice': defect } },
+      })).status, 200);
+      assert.equal((await call('estimate.accept', { jobId, estimateRevision: revision, requestId: 'contract-accept' })).status, 200);
+
+      const entry = synthetic.store.draws.read(jobId)!.book.acceptedPackets!.at(-1)!;
+      const packetDigest = entry.packet.digest;
+      const proposal = await call('paper.estimate', { jobId, revision, packetDigest, preview: true, readOnly: true });
+      assert.equal(proposal.status, 200);
+      const frozen = proposal.body.result as { sha256: string; preview: ProposalPaperDocument };
+      const pin = f.replacement.pin;
+      const templateId = f.replacement.templateId;
+      const options = {
+        templateInputs: syntheticZeroAllowanceInputs({ 'client.name': entry.packet.customerName, 'site.location': entry.packet.siteLabel }),
+        cancellationNoticeApplies: false,
+      };
+      const snapshot = synthetic.store.readRevision(jobId, revision)!.snapshot;
+      const date = workspaceBusinessDate(entry.acceptedAt, 'America/Los_Angeles');
+      const report = resolveContractPreviewFields(
+        { templateId, title: pin.title ?? templateId, pin, pinDigest: originalTemplatePinDigest(pin),
+          docxBytes: Buffer.from(f.replacement.docxBase64, 'base64') },
+        entry, snapshot, frozen.preview, syntheticContractBusiness, date, options,
+      );
+      assert.equal(report.customerReady, true, report.issues.join(' '));
+
+      let markEntered!: () => void;
+      let resume!: () => void;
+      const entered = new Promise<void>((resolve) => { markEntered = resolve; });
+      const paused = new Promise<void>((resolve) => { resume = resolve; });
+      let pause = false;
+      fixtureOptions.contractConverter = {
+        latest: new Map(),
+        binding: {
+          async fetch(url, init) {
+            const request = new Request(url, init);
+            assert.equal(request.url, 'http://contract-converter.internal/v1/convert-and-extract');
+            assert.equal(request.method, 'POST');
+            assert.equal(request.headers.has('cf-access-jwt-assertion'), false);
+            const docx = new Uint8Array(await request.arrayBuffer());
+            if (pause) {
+              markEntered();
+              await paused;
+            }
+            return Response.json(synthesizeConverterPayload(docx, pin, report).envelope);
+          },
+        },
+      };
+      const input = { jobId, revision, packetDigest, preview: true, templateId, templateVersion: 2, ...options };
+      const writeCounts = () => {
+        const { puts, deletes } = synthetic.r2.counts();
+        return { sql: synthetic.db.prepare('SELECT total_changes() AS changes').get()!.changes, puts, deletes };
+      };
+      try {
+        const before = writeCounts();
+        const reply = await call('paper.contract', input);
+        assert.equal(reply.status, 200, JSON.stringify(reply.body));
+        const rendered = reply.body.result as {
+          workingOnly: boolean; keepEligible: boolean; kept: boolean; proposalSha256: string;
+          readiness: { draft: boolean };
+          paper: { fileName: string; bytesBase64: string; byteLength: number; sha256: string };
+        };
+        assert.equal(rendered.workingOnly, true);
+        assert.equal(rendered.keepEligible, false);
+        assert.equal(rendered.kept, false);
+        assert.equal(rendered.readiness.draft, true);
+        assert.equal(rendered.proposalSha256, frozen.sha256);
+        const pdf = Buffer.from(rendered.paper.bytesBase64, 'base64');
+        assert.equal(hashBytes(pdf), rendered.paper.sha256);
+        assert.equal(pdf.length, rendered.paper.byteLength);
+        assert.match(rendered.paper.fileName, /-draft[.]pdf$/);
+        assert.ok(pdf.includes('DRAFT WORKING PREVIEW - NOT FOR KEEP OR SIGNING'));
+        assert.deepEqual(writeCounts(), before);
+
+        pause = true;
+        const pending = call('paper.contract', input);
+        await Promise.race([
+          entered,
+          pending.then((result) => assert.fail('Preview ended before conversion: ' + JSON.stringify(result.body))),
+        ]);
+        try {
+          assert.equal((await call('billing.update_settings', {
+            baseRevision: 2, requestId: 'contract-business-change',
+            business: { contractorRegistrationNumber: 'SYN-REVISED-2027' },
+          })).status, 200);
+        } finally {
+          resume();
+        }
+        const afterEdit = writeCounts();
+        const stale = await pending;
+        assert.equal(stale.status, 409, JSON.stringify(stale.body));
+        assert.equal((stale.body.error as { code: string }).code, 'rendered_agreement_pdf_stale');
+        assert.equal(stale.body.result, undefined);
+        assert.deepEqual(writeCounts(), afterEdit);
+      } finally {
+        fixtureOptions.contractConverter = undefined;
+      }
+    });
 
     fixtureOptions.approvedSourcePolicy = { ...f.policy, templates: [] };
     const closedIntake = (await call('documents.template_status')).body.result as {
@@ -1514,5 +1631,53 @@ test('hosted approved source failures leave no SQL selection or receipt, and an 
     assert.equal((damaged.body.result as { templates: { state: string }[] }).templates[0]?.state, 'unverified');
   } finally {
     harness.close();
+  }
+});
+
+
+test('hosted working Contract capability requires a bound converter and its inventory is owner-only', async () => {
+  const access = await createAccessFixture();
+  const fixture = hostedSourceFixture();
+  const options: { approvedSourcePolicy: CustodyPolicy; contractConverter?: HostedContractConverter } = {
+    approvedSourcePolicy: fixture.policy,
+  };
+  const h = createHarness(':memory:', access.env, options);
+  try {
+    const call = (operation: string, input: Record<string, unknown> = {}, jwt = access.ownerJwt) =>
+      postOp(h.env, access.authOptions, operation, input, { jwt });
+    const catalog = async () => {
+      const response = await handleHostedFetch(new Request('https://projects.synthetic.test/api/operations', {
+        headers: { 'cf-access-jwt-assertion': access.ownerJwt },
+      }), h.env, access.authOptions);
+      assert.equal(response.status, 200);
+      const body = await response.json() as { operations: { name: string }[] };
+      return body.operations.map((operation) => operation.name);
+    };
+    const initial = await call('documents.load_contract_template', { ...fixture.template, requestId: 'template', baseRevision: 0 });
+    assert.equal(initial.status, 200);
+    assert.equal((await catalog()).includes('paper.contract'), false);
+    assert.equal((await call('paper.contract')).status, 501);
+    assert.equal(Object.hasOwn((await call('documents.template_status')).body.result as object, 'previewTemplates'), false);
+    options.contractConverter = {
+      binding: { async fetch() { assert.fail('Refusals and inventory must never call the converter.'); } },
+      latest: new Map(),
+    };
+    assert.equal((await catalog()).includes('paper.contract'), true);
+    assert.equal((await call('paper.contract', {}, access.nonOwnerJwt)).status, 403);
+    const inventory = (await call('documents.template_status')).body.result as { previewTemplates: { templateId: string; version: number }[] };
+    assert.equal(inventory.previewTemplates[0]?.templateId, fixture.template.templateId);
+    assert.equal(inventory.previewTemplates[0]?.version, 1);
+    assert.ok(!JSON.stringify(inventory).includes(fixture.template.pin.fields[0]!.token));
+    const exact = { jobId: 'SYN-NOT-FOUND', revision: 1, packetDigest: 'a'.repeat(64), preview: true,
+      templateId: fixture.template.templateId, templateVersion: 1 };
+    assert.equal((await call('paper.contract', { ...exact, preview: false })).status, 501);
+    assert.equal((await call('paper.contract', { ...exact, renderedAgreementPdfBase64: 'cGRm' })).status, 400);
+    assert.equal((await call('paper.contract', exact)).status, 404);
+    assert.equal((await call('contract.keep_paper', { jobId: exact.jobId })).status, 501);
+    assert.equal((await call('contract.record_signed', { jobId: exact.jobId })).status, 501);
+    assert.equal((await call('draws.issue_draw', { jobId: exact.jobId })).status, 501);
+    assert.equal(h.store.approvedSources.revision(), 1);
+  } finally {
+    h.close();
   }
 });

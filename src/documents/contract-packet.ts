@@ -25,6 +25,7 @@ import {
   placeNoticeFormText,
   type ApprovedFormState,
   type NoticeFormFill,
+  type ApprovedForm,
 } from './notice-form.ts';
 import { framePaper, paperFallbackFaces, paperTextHelpers, type PaperCommand } from './paper-frame.ts';
 import type { KeptDrawPaper, PaperDescription, PaperIdentity, PaperLayout, PaperLogo } from './paper.ts';
@@ -143,6 +144,8 @@ export type ContractPacketInput = {
    * the construction defect notice with only its designated fields filled, in place of the typed notice section.
    */
   noticeForm?: ApprovedFormState;
+  /** Server-selected registry for verified fixture or agency custody. */
+  noticeRegistry?: ApprovedForm;
   /**
    * Optional original-template contract working preview metadata.
    * Both manually supplied PDFs (`unverified_working_preview`) and server-rendered verified PDFs
@@ -984,9 +987,10 @@ export function composeContractPacket(input: ContractPacketInput): ContractPacke
   );
   const frozenProposal = structuredClone(proposal);
   let noticeForm: NoticeFormFill | undefined;
+  const noticeRegistry = input.noticeRegistry ?? noticeToCustomerForm;
   if (input.noticeForm?.state === 'verified') {
     const { business } = contractInput;
-    noticeForm = noticeFormFill(noticeToCustomerForm, {
+    noticeForm = noticeFormFill(noticeRegistry, {
       businessName: business.name,
       registrationNumber: business.contractorRegistrationNumber ?? '',
       registrationExpiration: formatIsoDate(business.contractorRegistrationExpirationDate),
@@ -998,7 +1002,7 @@ export function composeContractPacket(input: ContractPacketInput): ContractPacke
     // labelled placeholder and never draw the original.
     if (readiness.customerReady || verifiedWorkingNoticeReady) {
       try {
-        placeNoticeFormText(noticeToCustomerForm, noticeForm);
+        placeNoticeFormText(noticeRegistry, noticeForm);
       } catch (error) {
         if (!(error instanceof NoticeFormValueTooLong)) throw error;
         throw new ContractCompositionError('notice_form_value_too_long', error.message, { form: noticeToCustomerForm.formNumber, field: error.field });
@@ -1110,6 +1114,8 @@ const contractFooterPattern = /^(.+) \/ (\d+) of (\d+)$/;
 export function frameContractPacket(
   paper: ContractPacketDocument,
   textMode?: PaperTextMode,
+  noticeRegistry = noticeToCustomerForm,
+  labelWorkingProposal = false,
 ): {
   width: number;
   height: number;
@@ -1155,7 +1161,7 @@ export function frameContractPacket(
   // A marked packet holds a placeholder for the agency page unless it is a verified working preview with all non-Keep
   // setup complete, in which case the original L&I page prints verbatim inside application-owned working preview framing.
   const hasFormPage = paper.noticeForm !== undefined;
-  if (paper.noticeForm !== undefined) checkNoticeFormFill(paper.noticeForm);
+  if (paper.noticeForm !== undefined) checkNoticeFormFill(paper.noticeForm, noticeRegistry);
   if (
     !isRecord(paper.proposal)
     || paper.proposal.layout?.name !== proposalPaperLayout.name
@@ -1251,7 +1257,8 @@ export function frameContractPacket(
     if (!match || Number(match[1]) !== index + 1 || Number(match[2]) !== proposalCount) {
       throw new ContractCompositionError('composed_document_invalid', `Appended proposal page ${index + 1} footer (${last.value}) could not be renumbered.`);
     }
-    const nextTag = `Accepted proposal / ${originalCount + contractCount + formCount + index + 1} of ${totalPages}`;
+    const pageTag = labelWorkingProposal && mark ? 'Accepted proposal - draft, not for signing' : 'Accepted proposal';
+    const nextTag = `${pageTag} / ${originalCount + contractCount + formCount + index + 1} of ${totalPages}`;
     const { runs: _runs, ...rest } = last;
     const updatedFooter: Extract<PaperCommand, { kind: 'text' }> = {
       ...rest,
@@ -1275,7 +1282,7 @@ export function frameContractPacket(
     : mark && markCommand && !showVerifiedNoticeForm
       ? frameNoticeFormPlaceholder(mark, markCommand, formPageNumber, totalPages)
       : frameNoticeForm(
-          paper.noticeForm!,
+          paper.noticeForm!, noticeRegistry,
           mark ? { mark, pageNumber: formPageNumber, totalPages } : undefined,
         );
 
@@ -1314,8 +1321,7 @@ function frameNoticeFormPlaceholder(
 }
 
 /** Refuse filled values that are not the original's designated fields in order. Fitting them to the widgets is separate. */
-function checkNoticeFormFill(fill: NoticeFormFill) {
-  const form = noticeToCustomerForm;
+function checkNoticeFormFill(fill: NoticeFormFill, form: ApprovedForm) {
   const expected = form.fields.filter((field) => Object.values(form.fill).some((names) => names.includes(field.name)));
   if (
     !isRecord(fill)
@@ -1383,10 +1389,10 @@ function workingPreviewPageFrame(
 
 function frameNoticeForm(
   fill: NoticeFormFill,
+  form: ApprovedForm,
   workingFrame?: { mark: 'DRAFT' | 'SAMPLE'; pageNumber: number; totalPages: number },
 ): PaperCommand[] {
-  const form = noticeToCustomerForm;
-  checkNoticeFormFill(fill);
+  checkNoticeFormFill(fill, form);
   let fields;
   try {
     fields = placeNoticeFormText(form, fill);
@@ -1557,10 +1563,11 @@ export function renderContractPacket(
     textMode?: PaperTextMode;
     readFallbackFont?: (font: PaperFallbackFont) => Uint8Array;
     readApprovedForm?: ReadApprovedForm;
+    noticeRegistry?: ApprovedForm;
     readOriginalContractPdf?: ReadOriginalContractPdf;
   },
 ): Uint8Array {
-  const framed = frameContractPacket(paper, options?.textMode);
+  const framed = frameContractPacket(paper, options?.textMode, options?.noticeRegistry);
   const neededFaces = paperFallbackFaces(framed.pages);
   if (neededFaces.length > 0 && !options?.readFallbackFont) {
     throw new Error(

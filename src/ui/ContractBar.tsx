@@ -85,6 +85,7 @@ export type ContractTemplateControls = {
   onCancellationNoticeChange: (value: boolean | null) => void;
   renderedPdfName: string | null;
   renderedPdfPageCount: number;
+  hostedVerified?: boolean;
   onAttachRenderedPdf: (file: File) => void;
   onClearRenderedPdf: () => void;
   onDownloadFilledDocx: () => void;
@@ -93,6 +94,7 @@ export type ContractTemplateControls = {
 
 export type ContractKeepControls = {
   kept: boolean;
+  workingOnly?: boolean;
   verified: boolean;
   projectName: string;
   defaultProjectName: string;
@@ -108,9 +110,10 @@ export type ContractKeepControls = {
   template?: ContractTemplateControls | null;
 };
 
-export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signingLock, paper, verifiedPaper, draft, setDraft, contractKeep, onRefreshPreview }: {
+export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signingLock, paper, verifiedPaper, draft, setDraft, contractKeep, onRefreshPreview, signingUnavailable = false }: {
   jobId: string; refreshKey: number; locked: boolean | null; acceptedRevision: number | null;
   paper: ShownPaper | null;
+  signingUnavailable?: boolean;
   verifiedPaper: ShownPaper | null;
   signingLock: EstimateLockStatus | null;
   draft: RecordDraft | null;
@@ -181,8 +184,8 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signi
   const held = Boolean(current?.data.billingHeld || signingLock?.billingHeld);
   const state = current ? contractBarState(current) : null;
   const readOnlyHeld = held || Boolean(state && 'readOnly' in state && state.readOnly);
-  const form = readOnlyHeld ? null : activeContractConfirmation(confirm, current);
-  const recordBlockedByContract = Boolean(readOnlyHeld || (contractKeep && (!contractKeep.kept || !contractKeep.verified)));
+  const form = readOnlyHeld || signingUnavailable ? null : activeContractConfirmation(confirm, current);
+  const recordBlockedByContract = Boolean(readOnlyHeld || signingUnavailable || (contractKeep && (!contractKeep.kept || !contractKeep.verified)));
 
   function openVoid() {
     if (!current) return;
@@ -253,13 +256,14 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signi
   const baseLabel = locked === false ? 'Not accepted'
     : held && !state ? 'Billing held · signing unavailable'
       : state?.label ?? (read?.key !== refreshKey ? 'Checking contract…' : 'Contract status unavailable');
-  const label = !readOnlyHeld && contractKeep && !contractKeep.kept && state?.action === 'record' ? 'Contract not kept yet' : baseLabel;
+  const label = signingUnavailable && state?.action === 'record' ? 'Signing unavailable'
+    : !readOnlyHeld && contractKeep && !contractKeep.kept && state?.action === 'record' ? 'Contract not kept yet' : baseLabel;
   return (
     <section className="contract-bar no-print" aria-label="Contract signing">
       <div className="contract-bar-row">
         <span className="status-word" role="status">{label}</span>
         <div className="contract-bar-actions">
-          {!readOnlyHeld && state?.action === 'record' && (
+          {!readOnlyHeld && !signingUnavailable && state?.action === 'record' && (
             <button
               ref={opener}
               type="button"
@@ -269,7 +273,7 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signi
               onClick={() => void openRecord()}
             >Record signed</button>
           )}
-          {!readOnlyHeld && state?.action === 'attach' && <label className="button contract-file-action">
+          {!readOnlyHeld && !signingUnavailable && state?.action === 'attach' && <label className="button contract-file-action">
             Attach signed copy
             <input type="file" aria-label="Attach signed copy" disabled={busy || !!form} onChange={(event) => {
               const chosen = event.currentTarget.files?.[0];
@@ -278,7 +282,7 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signi
             }} />
           </label>}
           {state?.action === 'open' && <button type="button" className="button" disabled={busy || !!form} onClick={() => void openCopy()}>Open</button>}
-          {!readOnlyHeld && state?.signing && <button type="button" className="button" disabled={busy || !!form} onClick={openVoid}>Void signing…</button>}
+          {!readOnlyHeld && !signingUnavailable && state?.signing && <button type="button" className="button" disabled={busy || !!form} onClick={openVoid}>Void signing…</button>}
         </div>
       </div>
       {!readOnlyHeld && contractKeep && !contractKeep.kept && !state?.signing && (
@@ -312,7 +316,7 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signi
                 disabled={contractKeep.busy}
                 onChange={(event) => contractKeep.template?.onTemplateChange(event.target.value)}
               >
-                <option value="">Standard composed contract</option>
+                <option value="">{contractKeep.workingOnly ? 'Choose an original template' : 'Standard composed contract'}</option>
                 {contractKeep.template.selectedTemplateId
                   && !contractKeep.template.templates.some((item) => item.templateId === contractKeep.template!.selectedTemplateId) ? (
                   <option value={contractKeep.template.selectedTemplateId}>
@@ -327,14 +331,14 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signi
           ) : null}
           <div className="contract-keep-actions">
             {contractKeep.previewUpdating ? <span className="contract-keep-note" role="status">Updating preview…</span> : null}
-            <button
+            {!contractKeep.workingOnly && <button
               type="button"
               className="button button-main"
               disabled={!contractKeep.canKeep || contractKeep.busy}
               onClick={contractKeep.onKeep}
             >
               {contractKeep.busy ? 'Keeping…' : contractKeep.retryable ? 'Retry keep' : 'Keep contract'}
-            </button>
+            </button>}
           </div>
         </div>
       )}
@@ -420,7 +424,7 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signi
                 <option value="yes">Applies (blocks until form is held)</option>
               </select>
             </label>
-            <div className="contract-keep-actions">
+            {!contractKeep.workingOnly && <div className="contract-keep-actions">
               {contractKeep.template.preview?.filledDocx ? (
                 <button
                   type="button"
@@ -456,12 +460,16 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signi
                   onClick={contractKeep.template.onClearRenderedPdf}
                 >Clear PDF</button>
               ) : null}
-            </div>
+            </div>}
           </div>
           {contractKeep.template.renderedPdfName ? (
             <p className="contract-keep-note" role="status">
               Unverified working preview PDF: {contractKeep.template.renderedPdfName}
               {contractKeep.template.renderedPdfPageCount > 0 ? ` (${contractKeep.template.renderedPdfPageCount} pages)` : ''} — not verified against filled DOCX; cannot be kept or signed.
+            </p>
+          ) : contractKeep.template.hostedVerified ? (
+            <p className="contract-keep-note" role="status" data-contract-verified-preview="">
+              Verified working preview PDF — draft, unavailable for Keep or signing.
             </p>
           ) : contractKeep.template.preview?.pdfVerification === 'verified_working_preview' ? (
             <p className="contract-keep-note" role="status" data-contract-verified-preview="">
@@ -536,7 +544,8 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signi
           data-contract-readiness=""
         >
           <div className="contract-readiness-head">
-            <strong>{contractKeep.readiness.sample ? 'Sample wording cannot be kept' : 'Complete setup before keeping this contract'}</strong>
+            <strong>{contractKeep.workingOnly ? 'Complete the working preview setup'
+              : contractKeep.readiness.sample ? 'Sample wording cannot be kept' : 'Complete setup before keeping this contract'}</strong>
             <a className="button" href="#/settings">Open Settings</a>
           </div>
           <ul className="contract-readiness-list">

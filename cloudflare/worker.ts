@@ -20,6 +20,8 @@ type DurableObjectStateLike = {
 export class ProjectsWorkspaceDO extends DurableObject<HostedEnv> {
   /** Only a separate synthetic test entrypoint supplies a fixture registry. */
   protected approvedSourcePolicy?: CustodyPolicy;
+  protected contractConverterTimeoutMs?: number;
+  private readonly latestContractRequests = new Map<string, symbol>();
   private readonly store: HostedWorkspaceStore;
   private readonly workspaceId: string;
 
@@ -34,6 +36,9 @@ export class ProjectsWorkspaceDO extends DurableObject<HostedEnv> {
       assets: this.env.ASSETS,
       timeZone: this.env.WORKSPACE_TIMEZONE,
       approvedSourcePolicy: this.approvedSourcePolicy,
+      contractConverter: typeof this.env.CONTRACT_CONVERTER?.fetch === 'function' ? {
+        binding: this.env.CONTRACT_CONVERTER, latest: this.latestContractRequests, timeoutMs: this.contractConverterTimeoutMs,
+      } : undefined,
     });
   }
 }

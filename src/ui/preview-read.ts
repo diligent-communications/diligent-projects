@@ -9,6 +9,7 @@ import type {
   OriginalTemplateBindingIdentity,
   OriginalTemplateProofOptions,
   TemplateReadinessReport,
+  TemplateExplicitSuggestion,
 } from '../documents/original-contract-template.ts';
 import type { RenderedContractCompletenessReceipt } from '../documents/rendered-contract-completeness.ts';
 import type { PaperFile } from '../documents/paper.ts';
@@ -21,6 +22,7 @@ import {
 } from '../documents/proposal-paper.ts';
 import type { Packet } from '../jobs/packet.ts';
 import { canonicalJson, type JobSnapshot } from '../jobs/revision.ts';
+import { sha256HexBytes } from '../draws/packet.ts';
 import type { ShownPaper } from './record-signed-state.ts';
 
 export type EstimatePaperPreviewFile = PaperFile & {
@@ -75,6 +77,57 @@ export type ContractPaperPreviewFile = PaperFile & {
 export type ContractPaperResult =
   | { ok: true; file: ContractPaperPreviewFile }
   | { ok: false; code: string; message: string };
+
+export type HostedWorkingContractPreview = {
+  revision: number;
+  packetDigest: string;
+  proposalSha256: string;
+  templateId: string;
+  templateVersion: number;
+  workingOnly: true;
+  keepEligible: false;
+  kept: false;
+  readiness: ContractPaperReadiness;
+  renderedPageCount?: number;
+  fieldReport: {
+    prefills: TemplateExplicitSuggestion[];
+    missingExplicitInputs: string[];
+    signingBlanksCount: number;
+  };
+  paper: PaperFile | null;
+};
+
+export async function readHostedWorkingContract(
+  input: {
+    jobId: string; revision: number; packetDigest: string; templateId: string; templateVersion: number;
+    proposalSha256: string; projectName?: string; templateInputs?: Record<string, string>; cancellationNoticeApplies?: boolean;
+  },
+  fetcher?: typeof fetch,
+): Promise<{ ok: true; preview: HostedWorkingContractPreview } | { ok: false; code: string; message: string }> {
+  const { proposalSha256, ...request } = input;
+  const answer = await callDrawsOperation('paper.contract', { ...request, preview: true }, fetcher);
+  if (!answer.ok) return { ok: false, code: answer.error.code, message: answer.error.message };
+  const result = answer.result as HostedWorkingContractPreview | null;
+  const invalid = { ok: false as const, code: 'invalid_response', message: 'The working Contract did not match the current preview request.' };
+  if (!result || result.workingOnly !== true || result.keepEligible !== false || result.kept !== false
+    || result.revision !== input.revision || result.packetDigest !== input.packetDigest || result.proposalSha256 !== proposalSha256
+    || result.templateId !== input.templateId || result.templateVersion !== input.templateVersion
+    || result.readiness?.customerReady !== false || !Array.isArray(result.readiness.issues)
+    || !Array.isArray(result.fieldReport?.prefills) || !Array.isArray(result.fieldReport.missingExplicitInputs)) return invalid;
+  if (result.paper !== null) {
+    const file = result.paper;
+    if (!file || typeof file.fileName !== 'string' || !file.fileName.endsWith('-draft.pdf')
+      || file.mediaType !== 'application/pdf' || file.layout?.name !== contractPacketLayout.name
+      || file.layout.version !== contractPacketLayout.version || typeof file.bytesBase64 !== 'string') return invalid;
+    try {
+      const bytes = Uint8Array.from(atob(file.bytesBase64), (char) => char.charCodeAt(0));
+      if (bytes.length !== file.byteLength || sha256HexBytes(bytes) !== file.sha256) return invalid;
+    } catch {
+      return invalid;
+    }
+  }
+  return { ok: true, preview: result };
+}
 
 async function readProposalPaper(
   input: { jobId: string; revision?: number; packetDigest?: string; readOnly?: true; preview: true },

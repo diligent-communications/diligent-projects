@@ -26,8 +26,11 @@ import {
 import type { AssetFetcher, HostedEnv, R2BucketLike } from './types.ts';
 import type { HostedWorkspaceStore } from './workspace-store.ts';
 
+import { hostedWorkingContractRequestLimit, type HostedContractConverter } from './hosted-contract-preview.ts';
+
 export type WorkspaceApiOptions = {
   approvedSourcePolicy?: CustodyPolicy;
+  contractConverter?: HostedContractConverter;
   now?: () => string;
   assets?: AssetFetcher;
   timeZone?: string;
@@ -162,12 +165,16 @@ export async function handleWorkspaceApiRequest(
   try {
     operationName = operationRoute ? decodeURIComponent(parts[2]!) : '';
 
+    const owner = request.headers.get(AUTH_MODE_HEADER) === 'cloudflare_access'
+      ? request.headers.get(OWNER_HEADER) ?? undefined : undefined;
+    const contractConverter = owner ? options.contractConverter : undefined;
     if (request.method === 'GET' && url.pathname === '/api/operations') {
-      return jsonResponse(200, { operations: hostedCatalogView() });
+      return jsonResponse(200, { operations: hostedCatalogView(Boolean(contractConverter)) });
     }
 
     if (operationRoute) {
-      const body = await readJsonObject(request, documentRequestLimit);
+      const contractPreview = operationName === 'paper.contract' || operationName === 'paper_contract';
+      const body = await readJsonObject(request, contractPreview ? hostedWorkingContractRequestLimit : documentRequestLimit);
       const actor = validActor(body.actor);
       if (!actor) {
         return jsonResponse(400, {
@@ -183,9 +190,7 @@ export async function handleWorkspaceApiRequest(
         actor,
         {
           bucket, workspaceId, assets: options.assets, timeZone: options.timeZone,
-          owner: request.headers.get(AUTH_MODE_HEADER) === 'cloudflare_access'
-            ? request.headers.get(OWNER_HEADER) ?? undefined : undefined,
-          policy: options.approvedSourcePolicy,
+          owner, contractConverter, policy: options.approvedSourcePolicy,
         },
         now,
       );
