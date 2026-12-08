@@ -1,0 +1,1083 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { deflateRawSync, deflateSync, inflateRawSync, inflateSync } from 'node:zlib';
+import { pinSyntheticNoticeForm } from '../../checks/approved-form-fixture.ts';
+import { syntheticContractBusiness, syntheticContractWording } from '../../checks/contract-paper-fixture.ts';
+import {
+  syntheticExplicitInputs,
+  syntheticOriginalContractTemplate,
+  syntheticRenderedAgreementPdf,
+} from '../../checks/contract-template-fixture.ts';
+import { createJobStore } from '../../server/job-store.ts';
+import { httpStatus, runOperation, type OperationAnswer } from '../../server/operations.ts';
+import { deriveDraft, readEstimateDraft, type EstimateTemplate } from '../estimate/model.ts';
+import { buildPacket, estimatePacketDigest } from '../jobs/packet.ts';
+import type { JobSnapshot } from '../jobs/revision.ts';
+import type { AcceptedContractSource } from './contract-packet.ts';
+import { createDocxZip, extractZipPart, readDocxZip } from './docx-zip.ts';
+import {
+  fillOriginalContractDocx,
+  originalContractBindingSchema,
+  originalTemplateBindingDigest,
+  resolveOriginalTemplatePlaces,
+  type OriginalContractTemplatePin,
+  type OriginalTemplateBindingIdentity,
+} from './original-contract-template.ts';
+import { proposalPaper } from './proposal-paper.ts';
+import {
+  extractDocxVerificationPlan,
+  normalizeLegalText,
+  RenderedContractCompletenessError,
+  renderedContractCompletenessSchema,
+  renderedPdfTextEvidenceSchema,
+  verifyRenderedContractCompleteness,
+  type DocxVerificationPlan,
+  type PdfEvidencePage,
+  type PdfEvidenceSpan,
+  type RenderedPdfTextEvidence,
+} from './rendered-contract-completeness.ts';
+
+const codecs = {
+  deflateRaw: (bytes: Uint8Array) => new Uint8Array(deflateRawSync(bytes)),
+  inflateRaw: (bytes: Uint8Array, maxOutputLength?: number) =>
+    new Uint8Array(inflateRawSync(bytes, maxOutputLength !== undefined ? { maxOutputLength } : undefined)),
+  inflatePdf: (bytes: Uint8Array, maxOutputLength?: number) =>
+    new Uint8Array(inflateSync(bytes, maxOutputLength !== undefined ? { maxOutputLength } : undefined)),
+};
+const sha256 = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
+
+function buildBlankLetterPdf(pageCount: number, box: [number, number, number, number] = [0, 0, 612, 792]): Uint8Array {
+  const enc = new TextEncoder();
+  const objs: { num: number; body: Uint8Array }[] = [];
+  const kids = Array.from({ length: pageCount }, (_, i) => `${3 + i * 2} 0 R`).join(' ');
+  objs.push({ num: 1, body: enc.encode('<</Type /Catalog /Pages 2 0 R>>') });
+  objs.push({ num: 2, body: enc.encode(`<</Type /Pages /Kids [${kids}] /Count ${pageCount}>>`) });
+  for (let i = 0; i < pageCount; i += 1) {
+    const pNum = 3 + i * 2;
+    const cNum = 4 + i * 2;
+    const streamData = deflateSync(enc.encode(`% synthetic page ${i + 1}\n`));
+    objs.push({
+      num: pNum,
+      body: enc.encode(
+        `<</Type /Page /Parent 2 0 R /MediaBox [${box.join(' ')}] /CropBox [${box.join(' ')}] /Rotate 0 /Resources <<>> /Contents ${cNum} 0 R>>`,
+      ),
+    });
+    const head = enc.encode(`<</Filter /FlateDecode /Length ${streamData.length}>>\nstream\n`);
+    const tail = enc.encode('\nendstream');
+    const full = new Uint8Array(head.length + streamData.length + tail.length);
+    full.set(head, 0);
+    full.set(streamData, head.length);
+    full.set(tail, head.length + streamData.length);
+    objs.push({ num: cNum, body: full });
+  }
+  const chunks: Uint8Array[] = [enc.encode('%PDF-1.6\n')];
+  let offset = chunks[0]!.length;
+  const offsets = new Map<number, number>();
+  for (const o of objs) {
+    offsets.set(o.num, offset);
+    const pre = enc.encode(`${o.num} 0 obj\n`);
+    const suf = enc.encode('\nendobj\n');
+    chunks.push(pre, o.body, suf);
+    offset += pre.length + o.body.length + suf.length;
+  }
+  const maxNum = objs.reduce((m, o) => Math.max(m, o.num), 0);
+  let xref = `xref\n0 ${maxNum + 1}\n0000000000 65535 f \n`;
+  for (let n = 1; n <= maxNum; n += 1) {
+    const pos = offsets.get(n);
+    xref += pos !== undefined ? `${String(pos).padStart(10, '0')} 00000 n \n` : '0000000000 65535 f \n';
+  }
+  xref += `trailer\n<</Size ${maxNum + 1} /Root 1 0 R>>\nstartxref\n${offset}\n%%EOF\n`;
+  chunks.push(enc.encode(xref));
+  const total = chunks.reduce((s, c) => s + c.length, 0);
+  const out = new Uint8Array(total);
+  let at = 0;
+  for (const c of chunks) { out.set(c, at); at += c.length; }
+  return out;
+}
+
+function buildSyntheticContractContext(explicitOverrides: Record<string, string> = {}) {
+  const base = syntheticOriginalContractTemplate();
+  const parts = readDocxZip(base.docxBytes);
+  const utf8 = new TextDecoder('utf-8');
+  let docXml = utf8.decode(extractZipPart(parts.find((p) => p.name === 'word/document.xml')!, codecs));
+  let ctXml = utf8.decode(extractZipPart(parts.find((p) => p.name === '[Content_Types].xml')!, codecs));
+  let relsXml = utf8.decode(extractZipPart(parts.find((p) => p.name === 'word/_rels/document.xml.rels')!, codecs));
+
+  docXml = docXml.replace(
+    'General sample clause P3 for synthetic fixture testing.',
+    'Clause § 3.1 — Owner “Café Alder” &amp; Builder’s fixed-price finish/flooring, baffle &amp; waffle terms apply.',
+  );
+  docXml = docXml.replace(/<w:tr>(?!<w:trPr>)/g, '<w:tr><w:trPr><w:cantSplit/></w:trPr>');
+  docXml = docXml.replace(
+    '<w:sectPr><w:footerReference w:type="default" r:id="rIdFooter1"/><w:pgSz w:w="12240" w:h="15840"/></w:sectPr>',
+    '<w:sectPr><w:headerReference w:type="default" r:id="rIdHeader1"/><w:footerReference w:type="default" r:id="rIdFooter1"/><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1080" w:bottom="1440" w:left="1080" w:header="720" w:footer="720"/></w:sectPr>',
+  );
+  ctXml = ctXml.replace(
+    '</Types>',
+    '  <Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/>\n</Types>',
+  );
+  relsXml = relsXml.replace(
+    '</Relationships>',
+    '  <Relationship Id="rIdHeader1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>\n</Relationships>',
+  );
+  const headerXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>SYNTHETIC CONTRACT HEADER — REF $4,600.00</w:t></w:r></w:p></w:hdr>`;
+
+  const entries = parts.map((p) => {
+    if (p.name === 'word/document.xml') return { name: p.name, content: docXml };
+    if (p.name === '[Content_Types].xml') return { name: p.name, content: ctXml };
+    if (p.name === 'word/_rels/document.xml.rels') return { name: p.name, content: relsXml };
+    return { name: p.name, content: extractZipPart(p, codecs) };
+  });
+  entries.push({ name: 'word/header1.xml', content: headerXml });
+  const templateBytes = createDocxZip(entries, codecs);
+  const pin: OriginalContractTemplatePin = {
+    ...base.pin,
+    templateSha256: sha256(templateBytes),
+    templateByteLength: templateBytes.byteLength,
+  };
+
+  const template: EstimateTemplate = {
+    id: 'syn-est-completeness',
+    name: 'Synthetic Completeness Estimate',
+    defaultMarkupBps: 1500,
+    categories: [
+      { id: 'cat-1', code: '100', name: 'Shell', items: [] },
+      { id: 'cat-2', code: '200', name: 'Interior', items: [] },
+      { id: 'cat-3', code: '300', name: 'Mechanical', items: [] },
+    ],
+  };
+  const draft = readEstimateDraft(deriveDraft(template, 'SYN-COMPLETENESS'));
+  draft.taxRateBps = 850;
+  draft.defaultMarkupBps = 1500;
+  draft.categories = [
+    { categoryId: 'cat-1', code: '100', name: 'Site & Shell' },
+    { categoryId: 'cat-2', code: '200', name: 'Interior Finishes' },
+    { categoryId: 'cat-3', code: '300', name: 'Mechanical Systems' },
+  ];
+  draft.items = [
+    { itemId: 'i1', categoryId: 'cat-1', code: '100.1', name: 'Shell Structure', grouped: false },
+    { itemId: 'i2', categoryId: 'cat-2', code: '200.1', name: 'Flooring Package', allowance: true, specification: 'Oak & tile', allowanceBudget: { lineId: 'l2' } },
+    { itemId: 'i3', categoryId: 'cat-2', code: '200.2', name: 'Lighting Fixtures', allowance: true, specification: 'Decorative fixtures', allowanceBudget: { lineId: 'l3' } },
+    { itemId: 'i4', categoryId: 'cat-3', code: '300.1', name: 'Appliance Suite', allowance: true, specification: 'Kitchen appliances', allowanceBudget: { lineId: 'l4' } },
+  ];
+  draft.lines = [
+    { lineId: 'l1', categoryId: 'cat-1', itemId: 'i1', name: 'Framing', unit: 'ls', quantityThousandths: 1000, unitCostCents: 10000000, markupBps: null, taxable: true, note: '', manualCostCents: null, link: 'calculated' },
+    // Two distinct allowances sharing identical $4,600.00 pretax + one $2,300.00 final allowance row.
+    { lineId: 'l2', categoryId: 'cat-2', itemId: 'i2', name: 'Flooring Allowance', unit: 'ls', quantityThousandths: 1000, unitCostCents: 400000, markupBps: 1500, taxable: true, note: '', manualCostCents: null, link: 'calculated', allowance: true },
+    { lineId: 'l3', categoryId: 'cat-2', itemId: 'i3', name: 'Lighting Allowance', unit: 'ls', quantityThousandths: 1000, unitCostCents: 400000, markupBps: 1500, taxable: true, note: '', manualCostCents: null, link: 'calculated', allowance: true },
+    { lineId: 'l4', categoryId: 'cat-3', itemId: 'i4', name: 'Appliance Allowance', unit: 'ls', quantityThousandths: 1000, unitCostCents: 200000, markupBps: 1500, taxable: true, note: '', manualCostCents: null, link: 'calculated', allowance: true },
+  ];
+  const snapshot: JobSnapshot = {
+    jobId: 'SYN-COMPLETENESS',
+    customerName: 'Jordan & Casey Sample',
+    customerEmail: 'sample@example.invalid',
+    customerPhone: '555-0199',
+    siteLabel: '742 Evergreen Way, Olympia, WA',
+    templateId: template.id,
+    draft,
+    documents: [],
+  };
+  const basePacket = buildPacket(snapshot, 2, template, {
+    business: syntheticContractBusiness,
+    contract: { text: '', signerName: syntheticContractBusiness.signerName, signerTitle: syntheticContractBusiness.signerTitle },
+  });
+  const acceptedNoDigest = {
+    ...basePacket,
+    contract: {
+      wording: '',
+      signerName: syntheticContractBusiness.signerName,
+      signerTitle: syntheticContractBusiness.signerTitle,
+      terms: { pricing: 'fixed_price' as const, costPlusLines: [], contingencyCents: null },
+    },
+  };
+  const packet = { ...acceptedNoDigest, digest: estimatePacketDigest(acceptedNoDigest) };
+  const accepted: AcceptedContractSource = { estimateRevision: 2, acceptedAt: '2026-12-08T01:00:00Z', packet };
+  const proposal = proposalPaper({
+    packet: { ...packet, contract: null },
+    business: syntheticContractBusiness,
+    projectName: packet.siteLabel,
+    date: '2026-12-08',
+    mode: 'accepted',
+    requireAcceptedReady: true,
+  });
+
+  const report = resolveOriginalTemplatePlaces({
+    pin,
+    accepted,
+    acceptedSnapshot: snapshot,
+    proposal,
+    business: syntheticContractBusiness,
+    acceptedDate: '2026-12-08',
+    generationDate: '2026-12-08',
+    explicitInputs: {
+      ...syntheticExplicitInputs(),
+      'client.name': 'Jordan & Casey Sample',
+      'contractor.legalName': syntheticContractBusiness.name,
+      'allowances.row1.item': '200.1 Flooring Package',
+      'allowances.row1.scope': 'Install engineered oak finish flooring across main living area and hallways, including underlayment, transitions, and trim.',
+      'allowances.row1.markup': '15%',
+      'allowances.row2.item': '200.2 Lighting Fixtures',
+      'allowances.row2.scope': 'Supply and install interior and exterior decorative lighting fixtures per fixture schedule.',
+      'allowances.row2.markup': '15%',
+      'allowances.row3.item': '300.1 Appliance Suite',
+      'allowances.row3.scope': 'Supply and install kitchen range, hood, dishwasher, and refrigerator.',
+      'allowances.row3.markup': '15%',
+      ...explicitOverrides,
+    },
+    cancellationNoticeApplies: false,
+  });
+  assert.equal(report.customerReady, true, report.issues.join('; '));
+  const filled = fillOriginalContractDocx(templateBytes, pin, report, codecs);
+  const binding: OriginalTemplateBindingIdentity = {
+    schema: originalContractBindingSchema,
+    jobId: 'SYN-COMPLETENESS',
+    estimateRevision: 2,
+    packetDigest: packet.digest,
+    proposalPaper: { sha256: 'a'.repeat(64), previewSha256: 'b'.repeat(64) },
+    templateId: pin.templateId ?? 'sample-remodel-contract-v1',
+    templateSha256: pin.templateSha256,
+    pinDigest: 'c'.repeat(64),
+    filledDocxSha256: filled.sha256,
+    projectName: packet.siteLabel,
+    resolvedValues: report.resolvedValues,
+    cancellationNoticeApplies: false,
+    proofOptions: report.proofOptions,
+    noticeForm: { formNumber: 'F625-030-000', revision: '06-2025', state: 'verified', sha256: 'd'.repeat(64) },
+  };
+  return {
+    pin,
+    report,
+    filled,
+    binding,
+    bindingDigest: originalTemplateBindingDigest(binding),
+    plan: extractDocxVerificationPlan(filled.docxBytes, pin, report, codecs),
+  };
+}
+
+/** Synthesize positioned clip-aware evidence from a plan with configurable soft-wrap, ligatures, alignment, and scanline order. */
+function layoutPlanAsEvidence(
+  plan: DocxVerificationPlan,
+  opts?: {
+    wrapChars?: number;
+    useLigatures?: boolean;
+    useDecomposedAccent?: boolean;
+    splitDollarToken?: boolean;
+    verticalAlign?: 'top' | 'middle' | 'bottom';
+    yShiftPt?: number;
+    scanlineOrder?: boolean;
+    darkHeaderBand?: boolean;
+    addRunningHeaderDecoy?: boolean;
+    addFooterPageNumbers?: boolean;
+    mutateSpan?: (meta: { blockKind: 'paragraph' | 'table'; tableIndex?: number; rowIndex?: number; cellIndex?: number; lineNumber: number; span: PdfEvidenceSpan; pageIndex: number }) => PdfEvidenceSpan | null;
+    extraSpansByPage?: Record<number, PdfEvidenceSpan[]>;
+    extraRejectedByPage?: Record<number, NonNullable<PdfEvidencePage['rejectedSpans']>[number][]>;
+  },
+): { pdfBytes: Uint8Array; evidence: RenderedPdfTextEvidence } {
+  const wrapChars = opts?.wrapChars ?? 56;
+  const lineH = 13.5;
+  const topY = 72 + (opts?.yShiftPt ?? 0);
+  const maxBodyY = 710;
+  const pagesSpans: PdfEvidenceSpan[][] = [[]];
+  let pageIdx = 0;
+  let curY = topY;
+
+  const ensureSpace = (needed: number) => {
+    if (curY + needed > maxBodyY) {
+      pageIdx += 1;
+      pagesSpans.push([]);
+      curY = topY;
+    }
+  };
+
+  const transformText = (raw: string): string => {
+    let out = raw;
+    if (opts?.useLigatures) out = out.replace(/ffi/g, '\uFB03').replace(/fi/g, '\uFB01').replace(/fl/g, '\uFB02').replace(/ff/g, '\uFB00');
+    if (opts?.useDecomposedAccent) out = out.replace(/é/g, 'e\u0301');
+    return out;
+  };
+
+  const wrapWords = (text: string, maxChars: number): string[] => {
+    const words = text.split(' ').filter(Boolean);
+    const out: string[] = [];
+    let line = '';
+    for (const w of words) {
+      if (!line) line = w;
+      else if (line.length + 1 + w.length <= maxChars) line += ` ${w}`;
+      else { out.push(line); line = w; }
+    }
+    if (line) out.push(line);
+    return out;
+  };
+
+  const emitTextSpan = (
+    p: number,
+    x0: number,
+    y0: number,
+    text: string,
+    maxW: number,
+    extra?: Partial<PdfEvidenceSpan>,
+  ): PdfEvidenceSpan => {
+    const rendered = transformText(text);
+    const width = Math.min(maxW, Math.max(12, rendered.length * 5.2));
+    return {
+      text: rendered,
+      bbox: { x0, y0, x1: x0 + width, y1: y0 + 11 },
+      fontSizePt: 10.5,
+      renderMode: 0,
+      opacity: 1,
+      colorLuminance: 0,
+      clipped: false,
+      rasterVisible: true,
+      ...extra,
+    };
+  };
+
+  for (const block of plan.blocks) {
+    if (block.kind === 'paragraph') {
+      for (const line of block.lines) {
+        const wrapped = wrapWords(line.normalized, wrapChars);
+        for (const wLine of wrapped) {
+          ensureSpace(lineH);
+          const sp = emitTextSpan(pageIdx, 54, curY, wLine, 500);
+          const mutated = opts?.mutateSpan ? opts.mutateSpan({ blockKind: 'paragraph', lineNumber: line.lineNumber, span: sp, pageIndex: pageIdx }) : sp;
+          if (mutated) pagesSpans[pageIdx]!.push(mutated);
+          curY += lineH;
+        }
+      }
+      curY += 4;
+      continue;
+    }
+
+    const colCount = Math.max(1, block.gridColumnCount);
+    const colW = Math.floor(504 / colCount);
+    const colXs = Array.from({ length: colCount }, (_, c) => 54 + c * colW);
+    const headerRows = block.rows.filter((r) => r.isHeaderRow);
+
+    const drawRowHeaderOnCurrentPage = () => {
+      for (const hRow of headerRows) {
+        let rowH = lineH;
+        for (const cell of hRow.cells) {
+          const cx = colXs[cell.gridColStart]!;
+          const cw = colW * cell.gridSpan - 8;
+          let cy = curY;
+          for (const line of cell.lines) {
+            for (const wLine of wrapWords(line.normalized, Math.max(12, Math.floor(cw / 5.5)))) {
+              pagesSpans[pageIdx]!.push(emitTextSpan(pageIdx, cx, cy, wLine, cw, opts?.darkHeaderBand ? { colorLuminance: 1, hasDarkBackground: true, rasterVisible: true } : {}));
+              cy += lineH;
+            }
+          }
+          rowH = Math.max(rowH, cy - curY);
+        }
+        curY += rowH + 2;
+      }
+    };
+
+    for (const row of block.rows) {
+      // Lay out each cell's visual lines first to measure row height & support multi-page rows.
+      const cellLayouts = row.cells.map((cell) => {
+        const cx = colXs[cell.gridColStart]!;
+        const cw = colW * cell.gridSpan - 8;
+        const maxChars = Math.max(10, Math.floor(cw / 5.6));
+        const visual: { text: string; lineNumber: number }[] = [];
+        for (const line of cell.lines) {
+          for (const wLine of wrapWords(line.normalized, maxChars)) {
+            visual.push({ text: wLine, lineNumber: line.lineNumber });
+          }
+        }
+        return { cell, cx, cw, visual };
+      });
+
+      const maxLines = Math.max(1, ...cellLayouts.map((c) => c.visual.length));
+      const rowHeight = maxLines * lineH;
+      if (rowHeight <= maxBodyY - topY && curY + rowHeight > maxBodyY) {
+        pageIdx += 1;
+        pagesSpans.push([]);
+        curY = topY;
+        if (!row.isHeaderRow && headerRows.length > 0) drawRowHeaderOnCurrentPage();
+      }
+
+      const rowStartPage = pageIdx;
+      const rowStartY = curY;
+      let rowEndPage = pageIdx;
+      let rowEndY = curY + lineH;
+
+      for (const cl of cellLayouts) {
+        let p = rowStartPage;
+        const slack = Math.max(0, (maxLines - cl.visual.length) * lineH);
+        const vOffset =
+          rowHeight > maxBodyY - topY
+            ? 0
+            : opts?.verticalAlign === 'bottom'
+              ? slack
+              : opts?.verticalAlign === 'middle'
+                ? slack / 2
+                : 0;
+        let y = rowStartY + vOffset;
+
+        for (const item of cl.visual) {
+          if (y + lineH > maxBodyY) {
+            p += 1;
+            while (pagesSpans.length <= p) pagesSpans.push([]);
+            pageIdx = Math.max(pageIdx, p);
+            const savedPage = pageIdx;
+            const savedY = curY;
+            pageIdx = p;
+            curY = topY;
+            if (!row.isHeaderRow && headerRows.length > 0 && pagesSpans[p]!.length === 0) {
+              drawRowHeaderOnCurrentPage();
+            }
+            y = curY;
+            pageIdx = savedPage;
+            curY = savedY;
+          }
+
+          if (opts?.splitDollarToken && item.text.startsWith('$') && item.text.length > 1) {
+            const sp1 = emitTextSpan(p, cl.cx, y, '$', 8);
+            const sp2 = emitTextSpan(p, cl.cx + 6, y, item.text.slice(1), cl.cw - 6);
+            const m1 = opts?.mutateSpan ? opts.mutateSpan({ blockKind: 'table', tableIndex: block.tableIndex, rowIndex: row.rowIndex, cellIndex: cl.cell.cellIndex, lineNumber: item.lineNumber, span: sp1, pageIndex: p }) : sp1;
+            const m2 = opts?.mutateSpan ? opts.mutateSpan({ blockKind: 'table', tableIndex: block.tableIndex, rowIndex: row.rowIndex, cellIndex: cl.cell.cellIndex, lineNumber: item.lineNumber, span: sp2, pageIndex: p }) : sp2;
+            if (m1) pagesSpans[p]!.push(m1);
+            if (m2) pagesSpans[p]!.push(m2);
+          } else {
+            const sp = emitTextSpan(
+              p,
+              cl.cx,
+              y,
+              item.text,
+              cl.cw,
+              row.isHeaderRow && opts?.darkHeaderBand ? { colorLuminance: 1, hasDarkBackground: true, rasterVisible: true } : {},
+            );
+            const mutated = opts?.mutateSpan
+              ? opts.mutateSpan({ blockKind: 'table', tableIndex: block.tableIndex, rowIndex: row.rowIndex, cellIndex: cl.cell.cellIndex, lineNumber: item.lineNumber, span: sp, pageIndex: p })
+              : sp;
+            if (mutated) pagesSpans[p]!.push(mutated);
+          }
+          y += lineH;
+          if (p > rowEndPage || (p === rowEndPage && y > rowEndY)) {
+            rowEndPage = p;
+            rowEndY = y;
+          }
+        }
+      }
+
+      pageIdx = rowEndPage;
+      curY = rowEndY + 3;
+    }
+    curY += 6;
+  }
+
+  // Add running headers & footers (including $4,600.00 decoy in header on every page).
+  const totalPages = pagesSpans.length;
+  for (let p = 0; p < totalPages; p += 1) {
+    if (opts?.addRunningHeaderDecoy !== false) {
+      pagesSpans[p]!.unshift({
+        text: 'SYNTHETIC CONTRACT HEADER — REF $4,600.00',
+        bbox: { x0: 54, y0: 36, x1: 272, y1: 48 },
+        fontSizePt: 9.5,
+        renderMode: 0,
+        opacity: 1,
+        colorLuminance: 0,
+        rasterVisible: true,
+      });
+    }
+    if (opts?.addFooterPageNumbers !== false) {
+      pagesSpans[p]!.push({
+        text: `Page ${p + 1} of ${totalPages}`,
+        bbox: { x0: 270, y0: 756, x1: 330, y1: 766 },
+        fontSizePt: 8.5,
+        renderMode: 0,
+        opacity: 1,
+        colorLuminance: 0,
+        rasterVisible: true,
+        artifactRole: 'footer',
+      });
+    }
+    for (const extra of opts?.extraSpansByPage?.[p] ?? []) pagesSpans[p]!.push(extra);
+    if (opts?.scanlineOrder) {
+      pagesSpans[p]!.sort((a, b) => Math.round(a.bbox.y0) - Math.round(b.bbox.y0) || a.bbox.x0 - b.bbox.x0);
+    }
+  }
+
+  const pdfBytes = buildBlankLetterPdf(totalPages);
+  const evidence: RenderedPdfTextEvidence = {
+    schema: renderedPdfTextEvidenceSchema,
+    renderedPdfSha256: sha256(pdfBytes),
+    extractor: { name: 'synthetic-trusted-adapter', version: '1.0.0' },
+    capabilities: { clipAware: true, visibilityAware: true, rasterVisibilityVerified: true, clipGeometryVerified: true },
+    pages: pagesSpans.map((spans, i) => ({
+      pageIndex: i,
+      width: 612,
+      height: 792,
+      spans,
+      ...(opts?.extraRejectedByPage?.[i] ? { rejectedSpans: opts.extraRejectedByPage[i] } : {}),
+      unmappedGlyphCount: 0,
+    })),
+  };
+  return { pdfBytes, evidence };
+}
+
+test('normalizeLegalText handles NFC accents, OpenType ligatures, curly quotes, hyphens, and preserves legal symbols strictly', () => {
+  assert.equal(
+    normalizeLegalText('Clause § 3.1 — Owner “Cafe\u0301 Alder” & Builder’s \uFB01xed\u2011price \uFB02ooring\u00AD\u00A0ba\uFB04e $4,600.00'),
+    'Clause § 3.1 — Owner "Café Alder" & Builder\'s fixed-price flooring baffle $4,600.00',
+  );
+  // En-dash vs em-dash vs hyphen stay strictly distinct.
+  assert.notEqual(normalizeLegalText('a – b'), normalizeLegalText('a — b'));
+  assert.notEqual(normalizeLegalText('a — b'), normalizeLegalText('a - b'));
+});
+
+test('passes complete multi-page agreement with ligatures, NFC accents, soft reflows, header decoys, dark header bands, and non-identical rerenders', () => {
+  const ctx = buildSyntheticContractContext();
+
+  // Rerender A: ligatures + decomposed accent + dark header band + running header $4,600.00 decoy + cell order.
+  const runA = layoutPlanAsEvidence(ctx.plan, {
+    wrapChars: 54,
+    useLigatures: true,
+    useDecomposedAccent: true,
+    darkHeaderBand: true,
+    addRunningHeaderDecoy: true,
+  });
+  const receiptA = verifyRenderedContractCompleteness({
+    filledDocxBytes: ctx.filled.docxBytes,
+    pin: ctx.pin,
+    report: ctx.report,
+    renderedPdfBytes: runA.pdfBytes,
+    evidence: runA.evidence,
+    codecs,
+    binding: ctx.binding,
+    bindingDigest: ctx.bindingDigest,
+    options: { requireRasterVisibility: true },
+  });
+  assert.equal(receiptA.schema, renderedContractCompletenessSchema);
+  assert.equal(receiptA.filledDocxSha256, ctx.filled.sha256);
+  assert.equal(receiptA.renderedPdfSha256, sha256(runA.pdfBytes));
+  assert.equal(receiptA.bindingDigest, ctx.bindingDigest);
+  assert.equal(receiptA.tablesVerified, 5);
+  assert.equal(receiptA.rowsVerified, 25);
+  assert.ok(receiptA.headerFooterLinesIsolated >= receiptA.pageCount * 2);
+
+  // Rerender B: same exact filledDocxBytes, different PDF bytes (narrow wrap, split '$' tokens, middle-aligned cells, scanline order, y-shift).
+  const runB = layoutPlanAsEvidence(ctx.plan, {
+    wrapChars: 24,
+    splitDollarToken: true,
+    verticalAlign: 'middle',
+    yShiftPt: 2.25,
+    scanlineOrder: true,
+  });
+  assert.notEqual(sha256(runB.pdfBytes), sha256(runA.pdfBytes));
+  const receiptB = verifyRenderedContractCompleteness({
+    filledDocxBytes: ctx.filled.docxBytes,
+    pin: ctx.pin,
+    report: ctx.report,
+    renderedPdfBytes: runB.pdfBytes,
+    evidence: runB.evidence,
+    codecs,
+    binding: ctx.binding,
+    bindingDigest: ctx.bindingDigest,
+  });
+  assert.equal(receiptB.filledDocxSha256, receiptA.filledDocxSha256);
+  assert.notEqual(receiptB.renderedPdfSha256, receiptA.renderedPdfSha256);
+});
+
+test('handles over-tall cantSplit rows: passes clean multi-page split with repeated headers and fails closed on clipped/omitted overflow', () => {
+  const tallLines = Array.from({ length: 60 }, (_, i) => `Spec line ${String(i + 1).padStart(2, '0')} — finish flooring detail`).join('\n');
+  const ctx = buildSyntheticContractContext({ 'allowances.row1.scope': tallLines });
+
+  // Clean LibreOffice-style split across pages with repeated <w:tblHeader/> and all 60 lines + $4,600.00 visible.
+  const cleanSplit = layoutPlanAsEvidence(ctx.plan);
+  const receipt = verifyRenderedContractCompleteness({
+    filledDocxBytes: ctx.filled.docxBytes,
+    pin: ctx.pin,
+    report: ctx.report,
+    renderedPdfBytes: cleanSplit.pdfBytes,
+    evidence: cleanSplit.evidence,
+    codecs,
+  });
+  assert.equal(receipt.splitCantSplitRows.length, 1);
+  assert.equal(receipt.splitCantSplitRows[0]!.tableIndex, 3);
+  assert.equal(receipt.splitCantSplitRows[0]!.rowIndex, 1);
+
+  // Strict cantSplit mode rejects split unsplittable rows when requested.
+  assert.throws(
+    () =>
+      verifyRenderedContractCompleteness({
+        filledDocxBytes: ctx.filled.docxBytes,
+        pin: ctx.pin,
+        report: ctx.report,
+        renderedPdfBytes: cleanSplit.pdfBytes,
+        evidence: cleanSplit.evidence,
+        codecs,
+        options: { rejectSplitCantSplitRows: true },
+      }),
+    (err: unknown) =>
+      err instanceof RenderedContractCompletenessError
+      && err.code === 'rendered_agreement_pdf_incomplete'
+      && err.reason === 'unsplittable_row_spilled',
+  );
+
+  // Word-style over-tall cantSplit failure: lines 48..60 clipped out + Row 1 $4,600.00 omitted while running header & Row 2 still show $4,600.00.
+  const clippedOverflow = layoutPlanAsEvidence(ctx.plan, {
+    mutateSpan: ({ blockKind, tableIndex, rowIndex, cellIndex, lineNumber, span }) => {
+      if (blockKind === 'table' && tableIndex === 3 && rowIndex === 1 && cellIndex === 1 && lineNumber >= 48) {
+        return { ...span, clipped: true };
+      }
+      if (blockKind === 'table' && tableIndex === 3 && rowIndex === 1 && cellIndex === 4) {
+        return null;
+      }
+      return span;
+    },
+  });
+  assert.throws(
+    () =>
+      verifyRenderedContractCompleteness({
+        filledDocxBytes: ctx.filled.docxBytes,
+        pin: ctx.pin,
+        report: ctx.report,
+        renderedPdfBytes: clippedOverflow.pdfBytes,
+        evidence: clippedOverflow.evidence,
+        codecs,
+      }),
+    (err: unknown) =>
+      err instanceof RenderedContractCompletenessError
+      && err.code === 'rendered_agreement_pdf_incomplete'
+      && err.reason === 'clipped'
+      && err.details.field === 'allowances.row1.scope'
+      && err.details.lineNumber === 48,
+  );
+});
+
+test('defeats duplicated dollar decoys in running headers, adjacent rows, wrong columns, and below the final row', () => {
+  const ctx = buildSyntheticContractContext();
+
+  // Decoy 1: Row 1 $4,600.00 omitted while $4,600.00 exists in running headers, in Row 2 directly below, and in body prose after T3.
+  const decoyAdjacent = layoutPlanAsEvidence(ctx.plan, {
+    mutateSpan: ({ blockKind, tableIndex, rowIndex, cellIndex, span }) =>
+      blockKind === 'table' && tableIndex === 3 && rowIndex === 1 && cellIndex === 4 ? null : span,
+    extraSpansByPage: {
+      1: [{ text: '$4,600.00', bbox: { x0: 454, y0: 660, x1: 500, y1: 671 }, fontSizePt: 10.5, rasterVisible: true }],
+    },
+  });
+  assert.throws(
+    () =>
+      verifyRenderedContractCompleteness({
+        filledDocxBytes: ctx.filled.docxBytes,
+        pin: ctx.pin,
+        report: ctx.report,
+        renderedPdfBytes: decoyAdjacent.pdfBytes,
+        evidence: decoyAdjacent.evidence,
+        codecs,
+      }),
+    (err: unknown) =>
+      err instanceof RenderedContractCompletenessError
+      && err.code === 'rendered_agreement_pdf_incomplete'
+      && err.reason === 'row_vertical_displaced'
+      && err.details.field === 'allowances.row1.amount',
+  );
+
+  // Decoy 2: LAST Allowance Row (Row 3, $2,300.00) omitted while decoy $2,300.00 sits at exact Column 4 X just below Row 3.
+  let row3Col4X = 454;
+  let row3BottomY = 0;
+  let row3Page = 0;
+  const baseline = layoutPlanAsEvidence(ctx.plan, {
+    mutateSpan: ({ blockKind, tableIndex, rowIndex, cellIndex, span, pageIndex }) => {
+      if (blockKind === 'table' && tableIndex === 3 && rowIndex === 3) {
+        row3Page = pageIndex;
+        row3BottomY = Math.max(row3BottomY, span.bbox.y1);
+        if (cellIndex === 4) row3Col4X = span.bbox.x0;
+      }
+      return span;
+    },
+  });
+  assert.ok(baseline.pdfBytes.byteLength > 0);
+  const decoyBelowLast = layoutPlanAsEvidence(ctx.plan, {
+    mutateSpan: ({ blockKind, tableIndex, rowIndex, cellIndex, span }) =>
+      blockKind === 'table' && tableIndex === 3 && rowIndex === 3 && cellIndex === 4 ? null : span,
+    extraSpansByPage: {
+      [row3Page]: [{ text: '$2,300.00', bbox: { x0: row3Col4X, y0: row3BottomY + 2, x1: row3Col4X + 46, y1: row3BottomY + 13 }, fontSizePt: 10.5, rasterVisible: true }],
+    },
+  });
+  assert.throws(
+    () =>
+      verifyRenderedContractCompleteness({
+        filledDocxBytes: ctx.filled.docxBytes,
+        pin: ctx.pin,
+        report: ctx.report,
+        renderedPdfBytes: decoyBelowLast.pdfBytes,
+        evidence: decoyBelowLast.evidence,
+        codecs,
+      }),
+    (err: unknown) =>
+      err instanceof RenderedContractCompletenessError
+      && err.code === 'rendered_agreement_pdf_incomplete'
+      && err.reason === 'row_vertical_displaced'
+      && err.details.field === 'allowances.row3.amount',
+  );
+
+  // Decoy 3: Row 2 $4,600.00 displaced horizontally into Column 1/2 (well left of Column 4) inside Row 2's vertical band.
+  const wrongColumn = layoutPlanAsEvidence(ctx.plan, {
+    mutateSpan: ({ blockKind, tableIndex, rowIndex, cellIndex, span }) =>
+      blockKind === 'table' && tableIndex === 3 && rowIndex === 2 && cellIndex === 4
+        ? { ...span, bbox: { x0: 112, y0: span.bbox.y0 + 28, x1: 148, y1: span.bbox.y1 + 28 } }
+        : span,
+  });
+  assert.throws(
+    () =>
+      verifyRenderedContractCompleteness({
+        filledDocxBytes: ctx.filled.docxBytes,
+        pin: ctx.pin,
+        report: ctx.report,
+        renderedPdfBytes: wrongColumn.pdfBytes,
+        evidence: wrongColumn.evidence,
+        codecs,
+      }),
+    (err: unknown) =>
+      err instanceof RenderedContractCompletenessError
+      && err.code === 'rendered_agreement_pdf_incomplete'
+      && err.reason === 'column_displaced'
+      && err.details.field === 'allowances.row2.amount',
+  );
+});
+
+test('rejects clipped, off-page, invisible, transparent, microscopic, white-on-white, raster-occluded, dropped, collapsed-break, and unreplaced-token defects', () => {
+  const ctx = buildSyntheticContractContext({ 'allowances.row1.scope': 'Line Alpha\nLine Beta\nLine Gamma' });
+
+  const visibilityCases: { name: string; expectedReason: string; mutate: (sp: PdfEvidenceSpan) => PdfEvidenceSpan }[] = [
+    { name: 'clipBox partial clip', expectedReason: 'clipped', mutate: (sp) => ({ ...sp, clipBox: { x0: sp.bbox.x0, y0: sp.bbox.y0, x1: sp.bbox.x1, y1: sp.bbox.y1 - 3.5 } }) },
+    { name: 'off-page y', expectedReason: 'off_page', mutate: (sp) => ({ ...sp, bbox: { x0: sp.bbox.x0, y0: 800, x1: sp.bbox.x1, y1: 811 } }) },
+    { name: 'below printable body', expectedReason: 'below_printable_body', mutate: (sp) => ({ ...sp, bbox: { x0: sp.bbox.x0, y0: 774, x1: sp.bbox.x1, y1: 786 } }) },
+    { name: 'invisible 3 Tr', expectedReason: 'invisible_render_mode', mutate: (sp) => ({ ...sp, renderMode: 3 }) },
+    { name: 'transparent ca=0', expectedReason: 'transparent', mutate: (sp) => ({ ...sp, opacity: 0 }) },
+    { name: 'microscopic font', expectedReason: 'microscopic', mutate: (sp) => ({ ...sp, fontSizePt: 2.0 }) },
+    { name: 'white-on-white', expectedReason: 'white_on_white', mutate: (sp) => ({ ...sp, colorLuminance: 0.99, hasDarkBackground: false, rasterVisible: undefined }) },
+    { name: 'occluded in raster', expectedReason: 'hidden_in_raster', mutate: (sp) => ({ ...sp, colorLuminance: 0, rasterVisible: false }) },
+  ];
+
+  for (const vc of visibilityCases) {
+    const mutated = layoutPlanAsEvidence(ctx.plan, {
+      mutateSpan: ({ blockKind, tableIndex, rowIndex, cellIndex, span }) =>
+        blockKind === 'table' && tableIndex === 3 && rowIndex === 2 && cellIndex === 4 ? vc.mutate(span) : span,
+    });
+    assert.throws(
+      () =>
+        verifyRenderedContractCompleteness({
+          filledDocxBytes: ctx.filled.docxBytes,
+          pin: ctx.pin,
+          report: ctx.report,
+          renderedPdfBytes: mutated.pdfBytes,
+          evidence: mutated.evidence,
+          codecs,
+        }),
+      (err: unknown) =>
+        err instanceof RenderedContractCompletenessError
+        && err.code === 'rendered_agreement_pdf_incomplete'
+        && err.reason === vc.expectedReason,
+      `Expected ${vc.name} to fail with ${vc.expectedReason}`,
+    );
+  }
+
+  // Dropped trailing line of multi-line scope.
+  const droppedLine = layoutPlanAsEvidence(ctx.plan, {
+    mutateSpan: ({ blockKind, tableIndex, rowIndex, cellIndex, lineNumber, span }) =>
+      blockKind === 'table' && tableIndex === 3 && rowIndex === 1 && cellIndex === 1 && lineNumber === 3 ? null : span,
+  });
+  assert.throws(
+    () =>
+      verifyRenderedContractCompleteness({
+        filledDocxBytes: ctx.filled.docxBytes,
+        pin: ctx.pin,
+        report: ctx.report,
+        renderedPdfBytes: droppedLine.pdfBytes,
+        evidence: droppedLine.evidence,
+        codecs,
+      }),
+    (err: unknown) =>
+      err instanceof RenderedContractCompletenessError
+      && err.reason === 'content_omitted'
+      && err.details.lineNumber === 3,
+  );
+
+  // Collapsed hard <w:br/> onto the same visual line.
+  let line1Y = 0;
+  let line1EndX = 0;
+  const collapsedBreak = layoutPlanAsEvidence(ctx.plan, {
+    mutateSpan: ({ blockKind, tableIndex, rowIndex, cellIndex, lineNumber, span }) => {
+      if (blockKind === 'table' && tableIndex === 3 && rowIndex === 1 && cellIndex === 1) {
+        if (lineNumber === 1) { line1Y = span.bbox.y0; line1EndX = span.bbox.x1; }
+        if (lineNumber === 2) return { ...span, bbox: { x0: line1EndX + 3, y0: line1Y, x1: line1EndX + 42, y1: line1Y + 11 } };
+      }
+      return span;
+    },
+  });
+  assert.throws(
+    () =>
+      verifyRenderedContractCompleteness({
+        filledDocxBytes: ctx.filled.docxBytes,
+        pin: ctx.pin,
+        report: ctx.report,
+        renderedPdfBytes: collapsedBreak.pdfBytes,
+        evidence: collapsedBreak.evidence,
+        codecs,
+      }),
+    (err: unknown) =>
+      err instanceof RenderedContractCompletenessError
+      && err.reason === 'hard_line_break_collapsed'
+      && err.details.lineNumber === 2,
+  );
+
+  // Unreplaced template token remaining visible in rendered PDF.
+  const leakedToken = layoutPlanAsEvidence(ctx.plan, {
+    extraSpansByPage: {
+      0: [{ text: '[[K08]]', bbox: { x0: 420, y0: 680, x1: 465, y1: 691 }, fontSizePt: 10, rasterVisible: true }],
+    },
+  });
+  assert.throws(
+    () =>
+      verifyRenderedContractCompleteness({
+        filledDocxBytes: ctx.filled.docxBytes,
+        pin: ctx.pin,
+        report: ctx.report,
+        renderedPdfBytes: leakedToken.pdfBytes,
+        evidence: leakedToken.evidence,
+        codecs,
+      }),
+    (err: unknown) =>
+      err instanceof RenderedContractCompletenessError
+      && err.reason === 'unreplaced_template_token'
+      && err.details.token === '[[K08]]',
+  );
+});
+
+test('fails closed on unsupported extraction evidence, unmapped glyphs, raster-only PDFs, and exact DOCX/PDF/binding mismatches', () => {
+  const ctx = buildSyntheticContractContext();
+  const good = layoutPlanAsEvidence(ctx.plan);
+
+  // Clip-unaware extractor (e.g. naive pypdf stream dump).
+  assert.throws(
+    () =>
+      verifyRenderedContractCompleteness({
+        filledDocxBytes: ctx.filled.docxBytes,
+        pin: ctx.pin,
+        report: ctx.report,
+        renderedPdfBytes: good.pdfBytes,
+        evidence: { ...good.evidence, capabilities: { ...good.evidence.capabilities, clipAware: false } },
+        codecs,
+      }),
+    (err: unknown) => err instanceof RenderedContractCompletenessError && err.code === 'unsupported_extraction_evidence' && err.reason === 'clip_unaware_extractor',
+  );
+
+  // Visibility-unaware extractor.
+  assert.throws(
+    () =>
+      verifyRenderedContractCompleteness({
+        filledDocxBytes: ctx.filled.docxBytes,
+        pin: ctx.pin,
+        report: ctx.report,
+        renderedPdfBytes: good.pdfBytes,
+        evidence: { ...good.evidence, capabilities: { ...good.evidence.capabilities, visibilityAware: false } },
+        codecs,
+      }),
+    (err: unknown) => err instanceof RenderedContractCompletenessError && err.code === 'unsupported_extraction_evidence' && err.reason === 'visibility_unaware_extractor',
+  );
+
+  // Missing independent raster visibility when required.
+  assert.throws(
+    () =>
+      verifyRenderedContractCompleteness({
+        filledDocxBytes: ctx.filled.docxBytes,
+        pin: ctx.pin,
+        report: ctx.report,
+        renderedPdfBytes: good.pdfBytes,
+        evidence: { ...good.evidence, capabilities: { clipAware: true, visibilityAware: true } },
+        codecs,
+        options: { requireRasterVisibility: true },
+      }),
+    (err: unknown) => err instanceof RenderedContractCompletenessError && err.code === 'unsupported_extraction_evidence' && err.reason === 'raster_verification_required',
+  );
+
+  // Unmapped font glyphs (missing /ToUnicode CMap).
+  assert.throws(
+    () =>
+      verifyRenderedContractCompleteness({
+        filledDocxBytes: ctx.filled.docxBytes,
+        pin: ctx.pin,
+        report: ctx.report,
+        renderedPdfBytes: good.pdfBytes,
+        evidence: {
+          ...good.evidence,
+          pages: good.evidence.pages.map((p, i) => (i === 0 ? { ...p, unmappedGlyphCount: 12 } : p)),
+        },
+        codecs,
+      }),
+    (err: unknown) => err instanceof RenderedContractCompletenessError && err.code === 'rendered_agreement_pdf_unverifiable' && err.reason === 'unmapped_font_glyphs',
+  );
+
+  // Rasterized / image-only PDF (zero extractable text).
+  assert.throws(
+    () =>
+      verifyRenderedContractCompleteness({
+        filledDocxBytes: ctx.filled.docxBytes,
+        pin: ctx.pin,
+        report: ctx.report,
+        renderedPdfBytes: good.pdfBytes,
+        evidence: {
+          ...good.evidence,
+          pages: good.evidence.pages.map((p) => ({ ...p, spans: [] })),
+        },
+        codecs,
+      }),
+    (err: unknown) => err instanceof RenderedContractCompletenessError && err.code === 'rendered_agreement_pdf_unverifiable' && err.reason === 'no_extractable_text',
+  );
+
+  // Evidence SHA-256 mismatch against renderedPdfBytes.
+  assert.throws(
+    () =>
+      verifyRenderedContractCompleteness({
+        filledDocxBytes: ctx.filled.docxBytes,
+        pin: ctx.pin,
+        report: ctx.report,
+        renderedPdfBytes: good.pdfBytes,
+        evidence: { ...good.evidence, renderedPdfSha256: '0'.repeat(64) },
+        codecs,
+      }),
+    (err: unknown) => err instanceof RenderedContractCompletenessError && err.code === 'pdf_digest_mismatch',
+  );
+
+  // Filled DOCX SHA-256 mismatch against expected digest / binding.
+  assert.throws(
+    () =>
+      verifyRenderedContractCompleteness({
+        filledDocxBytes: ctx.filled.docxBytes,
+        pin: ctx.pin,
+        report: ctx.report,
+        renderedPdfBytes: good.pdfBytes,
+        evidence: good.evidence,
+        codecs,
+        expectedFilledDocxSha256: 'f'.repeat(64),
+      }),
+    (err: unknown) => err instanceof RenderedContractCompletenessError && err.code === 'docx_digest_mismatch',
+  );
+
+  // Non-US-Letter PDF (A4 595 x 842) refused.
+  const a4Pdf = buildBlankLetterPdf(good.evidence.pages.length, [0, 0, 595, 842]);
+  assert.throws(
+    () =>
+      verifyRenderedContractCompleteness({
+        filledDocxBytes: ctx.filled.docxBytes,
+        pin: ctx.pin,
+        report: ctx.report,
+        renderedPdfBytes: a4Pdf,
+        evidence: { ...good.evidence, renderedPdfSha256: sha256(a4Pdf) },
+        codecs,
+      }),
+    (err: unknown) => err instanceof RenderedContractCompletenessError && err.code === 'rendered_agreement_pdf_invalid' && err.reason === 'non_letter_page',
+  );
+});
+
+function snapshotDirHashes(directory: string, prefix = ''): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!existsSync(directory)) return out;
+  for (const entry of readdirSync(directory, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    const full = join(directory, entry.name);
+    if (entry.isDirectory()) Object.assign(out, snapshotDirHashes(full, rel));
+    else out[rel] = sha256(new Uint8Array(readFileSync(full)));
+  }
+  return out;
+}
+
+test('direct server contract.keep_paper continues to refuse externally supplied PDFs with zero writes', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'projects-completeness-keep-refusal-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const formPin = pinSyntheticNoticeForm(t);
+  const store = createJobStore(dir);
+  const actor = { kind: 'agent', label: 'Completeness keep refusal check' } as const;
+  const call = (name: string, input: Record<string, unknown> = {}) =>
+    runOperation(store, name, input, actor, () => '2026-12-08T01:00:00.000Z', () => '2026-12-08');
+  const ok = <T>(ans: OperationAnswer): T => {
+    if (!ans.ok) throw new Error(`${ans.operation} failed: ${ans.error.code} ${ans.error.message}`);
+    return ans.result as T;
+  };
+
+  const settings = ok<{ revision: number }>(call('billing.get_settings'));
+  ok(call('billing.update_settings', { baseRevision: settings.revision, requestId: 'req-biz', business: syntheticContractBusiness }));
+  const { terms, defectNotice } = syntheticContractWording;
+  ok(call('documents.load_wording', {
+    baseRevision: 1,
+    requestId: 'req-wording',
+    pack: {
+      schema: 'wording-pack/v1',
+      source: 'synthetic-test',
+      sample: false,
+      papers: {
+        'contract.terms': { body: terms.body },
+        'contract.defect_notice': { title: defectNotice.title, citation: defectNotice.citation, body: defectNotice.body },
+      },
+    },
+  }));
+  ok(call('documents.load_form', { form: 'F625-030-000', bytesBase64: formPin.base64 }));
+
+  const tpl = syntheticOriginalContractTemplate();
+  const templateId = tpl.pin.templateId ?? 'sample-remodel-contract-v1';
+  ok(call('documents.load_contract_template', { templateId, pin: tpl.pin, docxBase64: tpl.docxBase64 }));
+
+  const jobId = 'SYN-KEEP-REFUSAL';
+  ok(call('job.create', { jobId, customerName: 'Jordan & Casey Sample', siteLabel: '742 Evergreen Way, Olympia, WA' }));
+  let rev = ok<{ revision: number }>(call('estimate.start', { jobId, baseRevision: 1, requestId: 'req-start' })).revision;
+  rev = ok<{ revision: number }>(call('estimate.set_tax_rate', { jobId, baseRevision: rev, requestId: 'req-tax', taxRateBps: 850 })).revision;
+  const estimate = ok<{ rows: Array<{ kind: string; lineId?: string }> }>(call('estimate.read', { jobId }));
+  for (const [idx, row] of estimate.rows.filter((r) => r.kind === 'line').entries()) {
+    rev = ok<{ revision: number }>(call('estimate.set_quantity', { jobId, baseRevision: rev, requestId: `req-q-${idx}`, lineId: row.lineId, quantity: 1 })).revision;
+  }
+  const accepted = ok<{ revision: number }>(call('estimate.accept', { jobId, estimateRevision: rev, requestId: 'req-accept' }));
+  const lock = ok<{ packet: { digest: string } }>(call('estimate.lock_status', { jobId }));
+
+  const templateInputs = {
+    ...syntheticExplicitInputs(),
+    'client.name': 'Jordan & Casey Sample',
+    'contractor.legalName': syntheticContractBusiness.name,
+    'site.location': '742 Evergreen Way, Olympia, WA',
+    'allowances.row1.item': 'None',
+    'allowances.row1.scope': 'N/A',
+    'allowances.row1.markup': 'N/A',
+  };
+
+  const preview = ok<{
+    readiness: { customerReady: boolean };
+    originalTemplate: { bindingDigest: string; keepEligible: boolean; pdfVerification: string };
+  }>(call('paper.contract', {
+    jobId,
+    preview: true,
+    templateId,
+    templateInputs,
+    cancellationNoticeApplies: false,
+  }));
+  assert.equal(preview.readiness.customerReady, false);
+  assert.equal(preview.originalTemplate.keepEligible, false);
+
+  const diskBefore = snapshotDirHashes(dir);
+  const manualPdfBase64 = Buffer.from(syntheticRenderedAgreementPdf()).toString('base64');
+  const keepAnswer = call('contract.keep_paper', {
+    requestId: 'req-keep-manual',
+    jobId,
+    baseRevision: accepted.revision,
+    estimateRevision: rev,
+    packetDigest: lock.packet.digest,
+    templateId,
+    templateInputs,
+    cancellationNoticeApplies: false,
+    renderedAgreementPdfBase64: manualPdfBase64,
+    renderedAgreementBindingDigest: preview.originalTemplate.bindingDigest,
+  });
+
+  assert.equal(keepAnswer.ok, false);
+  if (!keepAnswer.ok) {
+    assert.equal(httpStatus(keepAnswer), 422);
+    assert.equal(keepAnswer.error.code, 'rendered_agreement_pdf_unverified');
+    assert.equal(keepAnswer.error.details?.reason, 'untrusted_manual_pdf');
+  }
+  assert.deepEqual(snapshotDirHashes(dir), diskBefore);
+});
