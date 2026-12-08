@@ -446,6 +446,10 @@ export function drawHelperRow(book: DrawBook, drawId: string, lineId: string, ch
   const availability = draw.status === 'draft' ? lineAvailability(book, line, drawId) : null;
   const customerUsedCents = availability?.customerUsedCents ?? 0;
   const availableForDraft = customerUsedCents > 0 ? availability?.remainingCents ?? 0 : (ceiling ?? 0) - prior;
+  // With no draft open, the latest issued Draw is the current view, so its Left is the ledger's: owner purchases and
+  // any tax credited on that Draw are used up too. Earlier Draws keep their own cutoff.
+  const current = draw.status === 'issued' && latestIssuedDraw(book)?.drawId === drawId
+    && !book.draws.some((other) => other.status === 'draft') ? lineAvailability(book, line) : null;
   const suggested = grossTarget == null || ceiling == null ? null : Math.max(0, Math.min(grossTarget - prior, availableForDraft));
   const lineTax = (cents: number) => {
     if (taxable === false) return 0;
@@ -481,7 +485,8 @@ export function drawHelperRow(book: DrawBook, drawId: string, lineId: string, ch
     priorBilledCents: prior,
     actualDrawCents: actual,
     toDateCents: toDate,
-    unusedAllowanceCents: release || ceiling == null ? 0 : availableForDraft - actual,
+    unusedAllowanceCents: release || ceiling == null ? 0
+      : current ? (current.workingCents ?? 0) - current.issuedCents : availableForDraft - actual,
     percentCompleteBps: entry?.percentCompleteBps ?? null,
     note: entry?.note ?? null,
     percentCompleteStale: percentCompleteIsStale(book, drawId, lineId),
