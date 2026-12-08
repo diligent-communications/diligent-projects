@@ -2897,3 +2897,138 @@ test('shared marker: handles repeated table rows (cloned rows, blanked unused ro
       && err.details.token === '[Client Scope Ref]',
   );
 });
+
+test('shared repeat-row plan: filler and verifier agree on scrambled slot order, repeatKeyTemplate overflow keys, keep_token signing blanks, and upward pruned-row shifts', () => {
+  // 1. Scrambled repeating-field order in pin.fields + custom repeatKeyTemplate on cloned overflow row 3
+  //    + signingBlankMode: 'keep_token' keeping a shared signing_blank marker ([KeepSign]) alongside a replaced field.
+  const overflowKeyCtx = buildCustomSyntheticContractContext({
+    allowanceCount: 3,
+    proofOptions: { unusedRowMode: 'remove', zeroAllowanceMode: 'none_row', signingBlankMode: 'keep_token' },
+    transformDocXml: (xml) =>
+      xml
+        .replace('[[K02]]', '[KeepSign]')
+        .replace('[[K31]]', '[KeepSign]')
+        .replace('[[K21]]', '[CustomScope]')
+        .replace('[[K26]]', '[CustomScope]')
+        .replace('[[K35]]', '[CustomScope]'),
+    transformPin: (pin) => {
+      const updated = pin.fields.map((f) => {
+        if (f.loc === 'T0.r1.c1#0' || f.loc === 'T4.r1.c0#0') return { ...f, token: '[KeepSign]' };
+        if (f.loc === 'T3.r1.c1#0' || f.loc === 'T3.r2.c1#0') {
+          return { ...f, token: '[CustomScope]', repeatKeyTemplate: 'custom.alw.{n}.scope' };
+        }
+        if (f.loc === 'T4.r3.c1#0') return { ...f, token: '[CustomScope]' };
+        return f;
+      });
+      // Reverse repeating fields so pin declaration order differs from cell/paragraph/order sort.
+      const repeating = updated.filter((f) => f.repeatGroup !== undefined).reverse();
+      const nonRepeating = updated.filter((f) => f.repeatGroup === undefined);
+      return { ...pin, fields: [...nonRepeating, ...repeating] };
+    },
+    explicitOverrides: {
+      'custom.alw.3.scope': 'Custom keyed appliance suite.',
+    },
+  });
+  assert.deepEqual(overflowKeyCtx.plan.sharedTokens, ['[CustomScope]', '[KeepSign]']);
+  assert.equal(overflowKeyCtx.report.resolvedValues['custom.alw.3.scope'], 'Custom keyed appliance suite.');
+  const overflowKeyClean = layoutPlanAsEvidence(overflowKeyCtx.plan, { addRunningHeaderDecoy: true, addFooterPageNumbers: true });
+  verifyRenderedContractCompleteness({
+    filledDocxBytes: overflowKeyCtx.filled.docxBytes,
+    pin: overflowKeyCtx.pin,
+    report: overflowKeyCtx.report,
+    renderedPdfBytes: overflowKeyClean.pdfBytes,
+    evidence: overflowKeyClean.evidence,
+    codecs,
+    binding: overflowKeyCtx.binding,
+    bindingDigest: overflowKeyCtx.bindingDigest,
+  });
+
+  // Negative: wrong value in cloned overflow row 3 fails closed via the shared custom repeatKeyTemplate key.
+  const wrongOverflowValue = mutateFilledDocxAndRebind(overflowKeyCtx, (xml) =>
+    xml.replace('Custom keyed appliance suite.', 'Unexpected overflow wording.'),
+  );
+  assert.throws(
+    () =>
+      verifyRenderedContractCompleteness({
+        filledDocxBytes: wrongOverflowValue.filledDocxBytes,
+        pin: overflowKeyCtx.pin,
+        report: overflowKeyCtx.report,
+        renderedPdfBytes: overflowKeyClean.pdfBytes,
+        evidence: overflowKeyClean.evidence,
+        codecs,
+        binding: wrongOverflowValue.binding,
+        bindingDigest: wrongOverflowValue.bindingDigest,
+      }),
+    (err: unknown) =>
+      err instanceof RenderedContractCompletenessError
+      && err.code === 'docx_digest_mismatch'
+      && err.reason === 'template_fill_incomplete'
+      && err.details.field === 'custom.alw.3.scope',
+  );
+
+  // 2. Upward row shift: 1 SOV category (< 2 sample rows) under unusedRowMode: 'remove' prunes T2.r2
+  //    and shifts the non-repeating footer row from T2.r3 up to T2.r2.
+  const prunedShiftCtx = buildCustomSyntheticContractContext({
+    allowanceCount: 0,
+    proofOptions: { unusedRowMode: 'remove', zeroAllowanceMode: 'none_row', signingBlankMode: 'ruled_blank' },
+    transformDocXml: (xml) =>
+      xml
+        .replace('[[K02]]', '[UpShiftBlank]')
+        .replace('Total Breakdown', 'Total Breakdown [UpShiftBlank]'),
+    transformPin: (pin) => ({
+      ...pin,
+      places: pin.places + 1,
+      fields: [
+        ...pin.fields.map((f) => (f.loc === 'T0.r1.c1#0' ? { ...f, token: '[UpShiftBlank]' } : f)),
+        {
+          loc: 'T2.r3.c0#0',
+          paragraphInCell: 0,
+          token: '[UpShiftBlank]',
+          dollarPrefixed: false,
+          key: 'breakdown.footerUpShift',
+          cls: 'blank_until_signing',
+          blankBehavior: 'leave_untouched',
+        },
+      ],
+    }),
+  });
+  assert.deepEqual(prunedShiftCtx.plan.sharedTokens, ['[UpShiftBlank]']);
+  const sovTable = prunedShiftCtx.plan.blocks.find((b) => b.kind === 'table' && b.tableIndex === 2);
+  assert.ok(sovTable && sovTable.kind === 'table');
+  assert.equal(sovTable.rows.length, 3);
+  assert.ok(sovTable.rows[2]!.cells[0]!.fields.some((f) => f.key === 'breakdown.footerUpShift'));
+  const prunedShiftClean = layoutPlanAsEvidence(prunedShiftCtx.plan, { addRunningHeaderDecoy: true, addFooterPageNumbers: true });
+  verifyRenderedContractCompleteness({
+    filledDocxBytes: prunedShiftCtx.filled.docxBytes,
+    pin: prunedShiftCtx.pin,
+    report: prunedShiftCtx.report,
+    renderedPdfBytes: prunedShiftClean.pdfBytes,
+    evidence: prunedShiftClean.evidence,
+    codecs,
+    binding: prunedShiftCtx.binding,
+    bindingDigest: prunedShiftCtx.bindingDigest,
+  });
+
+  // Negative: removing the kept shared token from the upward-shifted row fails closed.
+  const missingShiftedBlank = mutateFilledDocxAndRebind(prunedShiftCtx, (xml) =>
+    xml.replace('Total Breakdown [UpShiftBlank]', 'Total Breakdown'),
+  );
+  assert.throws(
+    () =>
+      verifyRenderedContractCompleteness({
+        filledDocxBytes: missingShiftedBlank.filledDocxBytes,
+        pin: prunedShiftCtx.pin,
+        report: prunedShiftCtx.report,
+        renderedPdfBytes: prunedShiftClean.pdfBytes,
+        evidence: prunedShiftClean.evidence,
+        codecs,
+        binding: missingShiftedBlank.binding,
+        bindingDigest: missingShiftedBlank.bindingDigest,
+      }),
+    (err: unknown) =>
+      err instanceof RenderedContractCompletenessError
+      && err.code === 'docx_digest_mismatch'
+      && err.reason === 'template_fill_incomplete'
+      && err.details.field === 'breakdown.footerUpShift',
+  );
+});

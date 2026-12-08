@@ -22,6 +22,8 @@ import {
   originalContractBindingSchema,
   originalTemplateBindingDigest,
   originalTemplatePinDigest,
+  planOriginalTemplateRepeatLayout,
+  resolveOriginalTemplateSigningBlank,
   type OriginalContractTemplatePin,
   type OriginalTemplateBindingIdentity,
   type TemplatePinField,
@@ -68,7 +70,6 @@ const utf8Decode = new TextDecoder('utf-8', { fatal: true });
 const bodyLocRe = /^P(\d+)#(\d+)$/;
 const tableLocRe = /^T(\d+)\.r(\d+)\.c(\d+)#(\d+)$/;
 const pageNumberPlaceholder = '\uE000';
-const defaultRuledBlank = '________________________';
 const pageNumberFieldRe = /^\s*(PAGE|NUMPAGES|SECTIONPAGES)(?:\s+(?:\\[*#@][^\s]*|[A-Za-z0-9_-]+))*\s*$/i;
 const extractorNameRe = /^[a-z0-9][a-z0-9._-]*$/i;
 const serverOwnedEvidenceSeal = Symbol('diligent.projects.serverOwnedPdfEvidence');
@@ -960,42 +961,6 @@ function extractHeaderFooterPart(
   return { partName, lines };
 }
 
-function deriveRepeatingKey(
-  pin: OriginalContractTemplatePin,
-  samples: ReadonlyMap<number, readonly TemplatePinField[]>,
-  group: TemplateRepeatGroup,
-  rowNumber: number,
-  slot: number,
-): string {
-  const exact = samples.get(rowNumber)?.[slot];
-  if (exact) return exact.key;
-  const n = String(rowNumber);
-  const firstRow = samples.get(1);
-  const lastRow = samples.get(samples.size);
-  const first = firstRow?.[slot];
-  const last = lastRow?.[slot] ?? first;
-  if (!last) return `${group}[${n}].slot${slot + 1}`;
-  if (last.repeatKeyTemplate) return last.repeatKeyTemplate.replace(/\{n\}/g, n);
-  if (first?.repeatKeyTemplate) return first.repeatKeyTemplate.replace(/\{n\}/g, n);
-  if (group === 'allowance' && pin.allowanceBasisKeyTemplate && last.cls === 'explicit_input' && (lastRow?.filter((f) => f.cls === 'explicit_input').length ?? 0) === 1) {
-    return pin.allowanceBasisKeyTemplate.replace(/\{n\}/g, n);
-  }
-  if (first && samples.size >= 2) {
-    let pre = 0;
-    while (pre < first.key.length && pre < last.key.length && first.key[pre] === last.key[pre]) pre += 1;
-    let suf = 0;
-    while (suf < first.key.length - pre && suf < last.key.length - pre && first.key[first.key.length - 1 - suf] === last.key[last.key.length - 1 - suf]) suf += 1;
-    if (first.key.slice(pre, first.key.length - suf) === '1' && last.key.slice(pre, last.key.length - suf) === String(samples.size)) {
-      return `${first.key.slice(0, pre)}${n}${first.key.slice(first.key.length - suf)}`;
-    }
-  }
-  if (first?.key.includes('1')) {
-    const idx = first.key.lastIndexOf('1');
-    return `${first.key.slice(0, idx)}${n}${first.key.slice(idx + 1)}`;
-  }
-  return `${last.key}[${n}]`;
-}
-
 type ConcretePinnedPlace = {
   loc: string;
   key: string;
@@ -1005,42 +970,32 @@ type ConcretePinnedPlace = {
   cls: TemplatePinField['cls'];
   dollarPrefixed: boolean;
   keepToken: boolean;
+  signingBlankText?: string;
   isBlankedUnusedRow: boolean;
   repeatGroup?: TemplateRepeatGroup;
   repeatRowNumber?: number;
 };
 
-function isKeptSigningBlankField(
-  field: TemplatePinField,
-  proofOptions: TemplateReadinessReport['proofOptions'],
-): boolean {
-  return field.cls === 'blank_until_signing'
-    && (field.blankBehavior === 'leave_untouched' || proofOptions.signingBlankMode === 'keep_token');
-}
-
 function buildFieldLookup(pin: OriginalContractTemplatePin, report: TemplateReadinessReport) {
+  const repeatPlan = planOriginalTemplateRepeatLayout(pin, report);
   const bodyFields = new Map<number, ExpectedFieldMeta[]>();
   const bodyPlaces = new Map<number, ConcretePinnedPlace[]>();
-  const nonRepeatTable = new Map<string, ExpectedFieldMeta[]>();
-  const nonRepeatTablePlaces = new Map<string, ConcretePinnedPlace[]>();
+  const tableCellFields = new Map<string, ExpectedFieldMeta[]>();
+  const tableCellPlaces = new Map<string, ConcretePinnedPlace[]>();
   const nonKeptPinTokens = new Set<string>();
   const concreteKeptTokens = new Set<string>();
-  type RowSpec = { table: number; rowIndex: number; seq: number; fields: TemplatePinField[] };
-  const groups: Record<TemplateRepeatGroup, Map<number, RowSpec>> = { sov: new Map(), allowance: new Map() };
 
   for (const field of pin.fields) {
-    const keepToken = isKeptSigningBlankField(field, report.proofOptions);
+    const signingBlank = resolveOriginalTemplateSigningBlank(field, report.proofOptions);
+    const keepToken = signingBlank?.preserveToken ?? false;
+    const signingBlankText = signingBlank && !signingBlank.preserveToken
+      ? normalizeLegalText(signingBlank.value)
+      : undefined;
     const normalizedToken = normalizeLegalText(field.token);
     if (!keepToken && normalizedToken) nonKeptPinTokens.add(normalizedToken);
 
-    const tMatch = tableLocRe.exec(field.loc);
-    if (field.repeatGroup && field.repeatIndex !== undefined && tMatch) {
-      const map = groups[field.repeatGroup];
-      const spec = map.get(field.repeatIndex) ?? { table: Number(tMatch[1]), rowIndex: Number(tMatch[2]), seq: field.repeatIndex, fields: [] };
-      spec.fields.push(field);
-      map.set(field.repeatIndex, spec);
-      continue;
-    }
+    if (repeatPlan.repeatingLocs.has(field.loc)) continue;
+
     const meta: ExpectedFieldMeta = {
       loc: field.loc,
       key: field.key,
@@ -1049,6 +1004,7 @@ function buildFieldLookup(pin: OriginalContractTemplatePin, report: TemplateRead
       dollarPrefixed: field.dollarPrefixed,
     };
     const bMatch = bodyLocRe.exec(field.loc);
+    const tMatch = !bMatch ? tableLocRe.exec(field.loc) : null;
     if (bMatch) {
       const pIdx = Number(bMatch[1]);
       const list = bodyFields.get(pIdx) ?? [];
@@ -1064,21 +1020,22 @@ function buildFieldLookup(pin: OriginalContractTemplatePin, report: TemplateRead
         cls: field.cls,
         dollarPrefixed: field.dollarPrefixed,
         keepToken,
+        ...(signingBlankText !== undefined ? { signingBlankText } : {}),
         isBlankedUnusedRow: false,
       });
       bodyPlaces.set(pIdx, placeList);
       if (keepToken && normalizedToken) concreteKeptTokens.add(normalizedToken);
     } else if (tMatch) {
       const t = Number(tMatch[1]);
-      const r = Number(tMatch[2]);
+      const r = repeatPlan.mapTableRowIndex(t, Number(tMatch[2]));
       const c = Number(tMatch[3]);
       const order = Number(tMatch[4]);
-      const key = `${t}:${r}:${c}`;
-      const list = nonRepeatTable.get(key) ?? [];
+      const cellKey = `${t}:${r}:${c}`;
+      const list = tableCellFields.get(cellKey) ?? [];
       list.push(meta);
-      nonRepeatTable.set(key, list);
+      tableCellFields.set(cellKey, list);
       const placeKey = `${t}:${r}:${c}:${field.paragraphInCell}`;
-      const placeList = nonRepeatTablePlaces.get(placeKey) ?? [];
+      const placeList = tableCellPlaces.get(placeKey) ?? [];
       placeList.push({
         loc: field.loc,
         key: field.key,
@@ -1088,68 +1045,28 @@ function buildFieldLookup(pin: OriginalContractTemplatePin, report: TemplateRead
         cls: field.cls,
         dollarPrefixed: field.dollarPrefixed,
         keepToken,
+        ...(signingBlankText !== undefined ? { signingBlankText } : {}),
         isBlankedUnusedRow: false,
       });
-      nonRepeatTablePlaces.set(placeKey, placeList);
+      tableCellPlaces.set(placeKey, placeList);
       if (keepToken && normalizedToken) concreteKeptTokens.add(normalizedToken);
     } else {
       fail('docx_digest_mismatch', 'template_fill_incomplete', `Pinned field "${field.key}" has unsupported address "${field.loc}".`, { loc: field.loc, field: field.key });
     }
   }
 
-  const tableCellFields = new Map<string, ExpectedFieldMeta[]>();
-  const tableCellPlaces = new Map<string, ConcretePinnedPlace[]>();
-  const rowDeltas = new Map<number, { afterRow: number; delta: number }[]>();
-
-  const repeatConfigs: { group: TemplateRepeatGroup; actualCount: number; specs: RowSpec[] }[] = [
-    { group: 'sov' as const, actualCount: report.reconciliation.scheduleOfValues.length, specs: [...groups.sov.values()].sort((a, b) => a.seq - b.seq) },
-    { group: 'allowance' as const, actualCount: report.reconciliation.allowances.length, specs: [...groups.allowance.values()].sort((a, b) => a.seq - b.seq) },
-  ]
-    .filter((cfg) => cfg.specs.length > 0)
-    .sort((a, b) => a.specs[0]!.table - b.specs[0]!.table || a.specs[0]!.rowIndex - b.specs[0]!.rowIndex);
-
-  for (const { group, actualCount, specs } of repeatConfigs) {
-    const tableIdx = specs[0]!.table;
-    const sampleCount = specs.length;
-    const bySeq = new Map<number, readonly TemplatePinField[]>(specs.map((s) => {
-      s.fields.sort((a, b) => {
-        const am = tableLocRe.exec(a.loc);
-        const bm = tableLocRe.exec(b.loc);
-        return (am ? Number(am[3]) : 0) - (bm ? Number(bm[3]) : 0)
-          || a.paragraphInCell - b.paragraphInCell
-          || (am ? Number(am[4]) : 0) - (bm ? Number(bm[4]) : 0);
-      });
-      return [s.seq, s.fields] as const;
-    }));
-
-    const priorShift = (origRow: number) => {
-      let shifted = origRow;
-      for (const s of rowDeltas.get(tableIdx) ?? []) if (origRow > s.afterRow) shifted += s.delta;
-      return shifted;
-    };
-
-    const active = group === 'allowance' && actualCount === 0
-      ? (report.proofOptions.zeroAllowanceMode === 'none_row' ? 1 : 0)
-      : actualCount;
-    const removeUnused = report.proofOptions.unusedRowMode === 'remove'
-      || (group === 'allowance' && actualCount === 0 && report.proofOptions.zeroAllowanceMode === 'remove');
-    const finalCount = active > sampleCount ? active : removeUnused ? active : sampleCount;
-    const delta = finalCount - sampleCount;
-
-    const addRepeatRowPlaces = (i: number, isBlankedUnusedRow: boolean) => {
-      const spec = specs[Math.min(i, sampleCount - 1)]!;
-      const rowIdx = i < sampleCount
-        ? priorShift(spec.rowIndex)
-        : priorShift(specs[sampleCount - 1]!.rowIndex) + (i - sampleCount + 1);
-      spec.fields.forEach((field, slot) => {
-        const m = tableLocRe.exec(field.loc);
-        if (!m) return;
-        const cellIdx = Number(m[3]);
-        const order = Number(m[4]);
-        const derivedKey = deriveRepeatingKey(pin, bySeq, group, i + 1, slot);
-        const keepToken = isKeptSigningBlankField(field, report.proofOptions);
+  for (const groupPlan of repeatPlan.groups) {
+    for (const plannedRow of groupPlan.rows) {
+      if (plannedRow.kind === 'remove') continue;
+      const { tableIndex: tableIdx, outputRowIndex: rowIdx, group, rowNumber, kind } = plannedRow;
+      for (const slot of plannedRow.slots) {
+        const { field, cellIndex: cellIdx, paragraphInCell, order, key: derivedKey, signingBlank, blanked } = slot;
+        const keepToken = signingBlank?.preserveToken ?? false;
+        const signingBlankText = signingBlank && !signingBlank.preserveToken
+          ? normalizeLegalText(signingBlank.value)
+          : undefined;
         const normalizedToken = normalizeLegalText(field.token);
-        if (!isBlankedUnusedRow) {
+        if (kind !== 'blank') {
           const cellKey = `${tableIdx}:${rowIdx}:${cellIdx}`;
           const list = tableCellFields.get(cellKey) ?? [];
           list.push({
@@ -1159,57 +1076,30 @@ function buildFieldLookup(pin: OriginalContractTemplatePin, report: TemplateRead
             cls: field.cls,
             dollarPrefixed: field.dollarPrefixed,
             repeatGroup: group,
-            repeatRowNumber: i + 1,
+            repeatRowNumber: rowNumber,
           });
           tableCellFields.set(cellKey, list);
         }
-        const placeKey = `${tableIdx}:${rowIdx}:${cellIdx}:${field.paragraphInCell}`;
+        const placeKey = `${tableIdx}:${rowIdx}:${cellIdx}:${paragraphInCell}`;
         const placeList = tableCellPlaces.get(placeKey) ?? [];
         placeList.push({
           loc: `T${tableIdx}.r${rowIdx}.c${cellIdx}#${order}`,
           key: derivedKey,
           order,
-          paragraphInCell: field.paragraphInCell,
+          paragraphInCell,
           normalizedToken,
           cls: field.cls,
           dollarPrefixed: field.dollarPrefixed,
           keepToken,
-          isBlankedUnusedRow: isBlankedUnusedRow && !keepToken && field.cls !== 'blank_until_signing',
+          ...(signingBlankText !== undefined ? { signingBlankText } : {}),
+          isBlankedUnusedRow: blanked,
           repeatGroup: group,
-          repeatRowNumber: i + 1,
+          repeatRowNumber: rowNumber,
         });
         tableCellPlaces.set(placeKey, placeList);
         if (keepToken && normalizedToken) concreteKeptTokens.add(normalizedToken);
-      });
-    };
-
-    for (let i = 0; i < active; i += 1) addRepeatRowPlaces(i, false);
-    if (!removeUnused && active < sampleCount) {
-      for (let i = active; i < sampleCount; i += 1) addRepeatRowPlaces(i, true);
+      }
     }
-
-    if (delta !== 0) {
-      const list = rowDeltas.get(tableIdx) ?? [];
-      list.push({ afterRow: specs[sampleCount - 1]!.rowIndex, delta });
-      rowDeltas.set(tableIdx, list);
-    }
-  }
-
-  for (const [key, metas] of nonRepeatTable) {
-    const [t, rOrig, c] = key.split(':').map(Number) as [number, number, number];
-    let r = rOrig;
-    for (const s of rowDeltas.get(t) ?? []) if (rOrig > s.afterRow) r += s.delta;
-    const next = tableCellFields.get(`${t}:${r}:${c}`) ?? [];
-    next.push(...metas);
-    tableCellFields.set(`${t}:${r}:${c}`, next);
-  }
-  for (const [key, places] of nonRepeatTablePlaces) {
-    const [t, rOrig, c, pInCell] = key.split(':').map(Number) as [number, number, number, number];
-    let r = rOrig;
-    for (const s of rowDeltas.get(t) ?? []) if (rOrig > s.afterRow) r += s.delta;
-    const next = tableCellPlaces.get(`${t}:${r}:${c}:${pInCell}`) ?? [];
-    next.push(...places);
-    tableCellPlaces.set(`${t}:${r}:${c}:${pInCell}`, next);
   }
   for (const list of bodyPlaces.values()) list.sort((a, b) => a.order - b.order);
   for (const list of tableCellPlaces.values()) list.sort((a, b) => a.order - b.order);
@@ -1266,9 +1156,10 @@ function verifyParagraphSharedTokens(
       !place.keepToken
       && !place.isBlankedUnusedRow
       && place.cls === 'blank_until_signing'
-      && docScanTokens.some((tok) => tok.length < defaultRuledBlank.length && defaultRuledBlank.includes(tok))
+      && place.signingBlankText
+      && docScanTokens.some((tok) => tok.length < place.signingBlankText!.length && place.signingBlankText!.includes(tok))
     ) {
-      maskBudgets.set(defaultRuledBlank, (maskBudgets.get(defaultRuledBlank) ?? 0) + 1);
+      maskBudgets.set(place.signingBlankText, (maskBudgets.get(place.signingBlankText) ?? 0) + 1);
     }
   }
   const maskEntries = [...maskBudgets.entries()].sort((a, b) => b[0].length - a[0].length);
@@ -1350,8 +1241,9 @@ function verifyParagraphSharedTokens(
     }
     if (place.isBlankedUnusedRow) continue;
     if (place.cls === 'blank_until_signing') {
-      const expectedBlank = place.dollarPrefixed ? `$${defaultRuledBlank}` : defaultRuledBlank;
-      if (!advanceMatch(expectedBlank, false)) {
+      const blankText = place.signingBlankText ?? '';
+      const expectedBlank = place.dollarPrefixed ? `$${blankText}` : blankText;
+      if (!blankText || !advanceMatch(expectedBlank, false)) {
         fail(
           'docx_digest_mismatch',
           'template_fill_incomplete',

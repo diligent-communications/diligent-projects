@@ -707,6 +707,300 @@ function deriveRepeatingFieldKey(
   );
 }
 
+export type OriginalTemplateSigningBlankRender = {
+  preserveToken: boolean;
+  value: string;
+};
+
+/**
+ * Authoritative signing-blank rendering decision for a pinned field.
+ * Returns `null` for non-signing fields; otherwise decides whether the original token stays
+ * untouched (`leave_untouched` or `signingBlankMode: 'keep_token'`) or is replaced with the ruled blank.
+ */
+export function resolveOriginalTemplateSigningBlank(
+  field: Pick<TemplatePinField, 'cls' | 'token' | 'blankBehavior'>,
+  proofOptions: Pick<Required<OriginalTemplateProofOptions>, 'signingBlankMode'>,
+): OriginalTemplateSigningBlankRender | null {
+  if (field.cls !== 'blank_until_signing') return null;
+  if (field.blankBehavior === 'leave_untouched' || proofOptions.signingBlankMode === 'keep_token') {
+    return { preserveToken: true, value: field.token };
+  }
+  return { preserveToken: false, value: defaultRuledBlank };
+}
+
+export type OriginalTemplatePlannedRepeatSlot = {
+  slotIndex: number;
+  field: TemplatePinField;
+  cellIndex: number;
+  paragraphInCell: number;
+  order: number;
+  key: string;
+  signingBlank: OriginalTemplateSigningBlankRender | null;
+  blanked: boolean;
+};
+
+export type OriginalTemplatePlannedRepeatRow =
+  | {
+      kind: 'remove';
+      group: TemplateRepeatGroup;
+      tableIndex: number;
+      templateRowIndex: number;
+      sampleSeq: number;
+      rowNumber: number;
+      outputRowIndex: null;
+      slots: readonly OriginalTemplatePlannedRepeatSlot[];
+    }
+  | {
+      kind: 'fill' | 'clone' | 'blank';
+      group: TemplateRepeatGroup;
+      tableIndex: number;
+      templateRowIndex: number;
+      sampleSeq: number;
+      rowNumber: number;
+      outputRowIndex: number;
+      slots: readonly OriginalTemplatePlannedRepeatSlot[];
+    };
+
+export type OriginalTemplatePlannedRepeatGroup = {
+  group: TemplateRepeatGroup;
+  tableIndex: number;
+  sampleRowCount: number;
+  actualRowCount: number;
+  activeRowCount: number;
+  clonedRowCount: number;
+  removedRowCount: number;
+  sampleRowsByIndex: ReadonlyMap<number, readonly TemplatePinField[]>;
+  rows: readonly OriginalTemplatePlannedRepeatRow[];
+};
+
+export type OriginalTemplateRepeatLayoutPlan = {
+  groups: readonly OriginalTemplatePlannedRepeatGroup[];
+  byGroup: Readonly<Partial<Record<TemplateRepeatGroup, OriginalTemplatePlannedRepeatGroup>>>;
+  repeatingLocs: ReadonlySet<string>;
+  mapTableRowIndex: (tableIndex: number, originalRowIndex: number) => number;
+};
+
+/**
+ * Authoritative repeating-row layout plan shared by the DOCX filler and the rendered-PDF verifier:
+ * computes slot ordering, effective sample/overflow keys, signing-blank rendering, active/cloned/blanked/removed
+ * row dispositions, and exact post-fill table row indices (including shifted non-repeating rows).
+ */
+export function planOriginalTemplateRepeatLayout(
+  pin: Pick<OriginalContractTemplatePin, 'fields' | 'allowanceBasisKeyTemplate'>,
+  report: {
+    reconciliation: Pick<OriginalTemplateReconciliation, 'scheduleOfValues' | 'allowances'>;
+    proofOptions: Required<OriginalTemplateProofOptions>;
+  },
+): OriginalTemplateRepeatLayoutPlan {
+  type SampleRowSpec = {
+    table: number;
+    rowIndex: number;
+    seq: number;
+    fields: TemplatePinField[];
+  };
+  const groupedSamples: Record<TemplateRepeatGroup, Map<number, SampleRowSpec>> = {
+    sov: new Map(),
+    allowance: new Map(),
+  };
+  const repeatingLocs = new Set<string>();
+
+  for (const field of pin.fields) {
+    if (!field.repeatGroup || field.repeatIndex === undefined) continue;
+    const tMatch = tableLocPattern.exec(field.loc);
+    if (!tMatch) continue;
+    repeatingLocs.add(field.loc);
+    const table = Number(tMatch[1]);
+    const rowIndex = Number(tMatch[2]);
+    const map = groupedSamples[field.repeatGroup];
+    const spec = map.get(field.repeatIndex) ?? { table, rowIndex, seq: field.repeatIndex, fields: [] };
+    spec.fields.push(field);
+    map.set(field.repeatIndex, spec);
+  }
+
+  const { reconciliation, proofOptions } = report;
+  const groupOrder: { group: TemplateRepeatGroup; actualRowCount: number; specs: SampleRowSpec[] }[] = [
+    {
+      group: 'sov' as const,
+      actualRowCount: reconciliation.scheduleOfValues.length,
+      specs: [...groupedSamples.sov.values()].sort((a, b) => a.seq - b.seq),
+    },
+    {
+      group: 'allowance' as const,
+      actualRowCount: reconciliation.allowances.length,
+      specs: [...groupedSamples.allowance.values()].sort((a, b) => a.seq - b.seq),
+    },
+  ]
+    .filter((entry) => entry.specs.length > 0)
+    .sort((a, b) => a.specs[0]!.table - b.specs[0]!.table || a.specs[0]!.rowIndex - b.specs[0]!.rowIndex);
+
+  const tableRowDeltas = new Map<number, { templateRowIndex: number; delta: number }[]>();
+  const preparedGroups = groupOrder.map(({ group, actualRowCount, specs }) => {
+    const tableIndex = specs[0]!.table;
+    const sampleRowCount = specs.length;
+    const sampleRowsByIndex = new Map<number, readonly TemplatePinField[]>(
+      specs.map((spec) => {
+        spec.fields = sortRepeatingFields(spec.fields);
+        return [spec.seq, spec.fields] as const;
+      }),
+    );
+
+    const activeRowCount = group === 'allowance' && actualRowCount === 0
+      ? (proofOptions.zeroAllowanceMode === 'none_row' ? 1 : 0)
+      : actualRowCount;
+    const removeUnused = proofOptions.unusedRowMode === 'remove'
+      || (group === 'allowance' && actualRowCount === 0 && proofOptions.zeroAllowanceMode === 'remove');
+    const clonedRowCount = Math.max(0, activeRowCount - sampleRowCount);
+    let removedRowCount = 0;
+
+    const deltas = tableRowDeltas.get(tableIndex) ?? [];
+    for (let i = 0; i < sampleRowCount; i += 1) {
+      const spec = specs[i]!;
+      if (i < activeRowCount) {
+        if (i === sampleRowCount - 1 && clonedRowCount > 0) {
+          deltas.push({ templateRowIndex: spec.rowIndex, delta: clonedRowCount });
+        }
+      } else if (removeUnused) {
+        removedRowCount += 1;
+        deltas.push({ templateRowIndex: spec.rowIndex, delta: -1 });
+      }
+    }
+    if (deltas.length > 0) tableRowDeltas.set(tableIndex, deltas);
+
+    return {
+      group,
+      tableIndex,
+      specs,
+      sampleRowCount,
+      actualRowCount,
+      activeRowCount,
+      clonedRowCount,
+      removedRowCount,
+      removeUnused,
+      sampleRowsByIndex,
+    };
+  });
+
+  const mapTableRowIndex = (tableIndex: number, originalRowIndex: number): number => {
+    const deltas = tableRowDeltas.get(tableIndex);
+    if (!deltas) return originalRowIndex;
+    let shifted = originalRowIndex;
+    for (const entry of deltas) {
+      if (entry.templateRowIndex < originalRowIndex) shifted += entry.delta;
+    }
+    return shifted;
+  };
+
+  const groups: OriginalTemplatePlannedRepeatGroup[] = [];
+  const byGroup: Partial<Record<TemplateRepeatGroup, OriginalTemplatePlannedRepeatGroup>> = {};
+
+  for (const prepared of preparedGroups) {
+    const {
+      group,
+      tableIndex,
+      specs,
+      sampleRowCount,
+      actualRowCount,
+      activeRowCount,
+      clonedRowCount,
+      removedRowCount,
+      removeUnused,
+      sampleRowsByIndex,
+    } = prepared;
+
+    const buildSlots = (
+      spec: SampleRowSpec,
+      rowNumber: number,
+      isBlankedRow: boolean,
+    ): OriginalTemplatePlannedRepeatSlot[] =>
+      spec.fields.map((field, slotIndex) => {
+        const tMatch = tableLocPattern.exec(field.loc)!;
+        const signingBlank = resolveOriginalTemplateSigningBlank(field, proofOptions);
+        return {
+          slotIndex,
+          field,
+          cellIndex: Number(tMatch[3]),
+          paragraphInCell: field.paragraphInCell,
+          order: Number(tMatch[4]),
+          key: deriveRepeatingFieldKey(pin, sampleRowsByIndex, group, rowNumber, slotIndex),
+          signingBlank,
+          blanked: isBlankedRow && signingBlank === null,
+        };
+      });
+
+    const rows: OriginalTemplatePlannedRepeatRow[] = [];
+    for (let i = 0; i < sampleRowCount; i += 1) {
+      const spec = specs[i]!;
+      const rowNumber = i + 1;
+      if (i < activeRowCount) {
+        const baseOutputRowIndex = mapTableRowIndex(tableIndex, spec.rowIndex);
+        rows.push({
+          kind: 'fill',
+          group,
+          tableIndex,
+          templateRowIndex: spec.rowIndex,
+          sampleSeq: spec.seq,
+          rowNumber,
+          outputRowIndex: baseOutputRowIndex,
+          slots: buildSlots(spec, rowNumber, false),
+        });
+        if (i === sampleRowCount - 1 && clonedRowCount > 0) {
+          for (let extraOffset = 1; extraOffset <= clonedRowCount; extraOffset += 1) {
+            const extraRowNumber = sampleRowCount + extraOffset;
+            rows.push({
+              kind: 'clone',
+              group,
+              tableIndex,
+              templateRowIndex: spec.rowIndex,
+              sampleSeq: spec.seq,
+              rowNumber: extraRowNumber,
+              outputRowIndex: baseOutputRowIndex + extraOffset,
+              slots: buildSlots(spec, extraRowNumber, false),
+            });
+          }
+        }
+      } else if (removeUnused) {
+        rows.push({
+          kind: 'remove',
+          group,
+          tableIndex,
+          templateRowIndex: spec.rowIndex,
+          sampleSeq: spec.seq,
+          rowNumber,
+          outputRowIndex: null,
+          slots: buildSlots(spec, rowNumber, false),
+        });
+      } else {
+        rows.push({
+          kind: 'blank',
+          group,
+          tableIndex,
+          templateRowIndex: spec.rowIndex,
+          sampleSeq: spec.seq,
+          rowNumber,
+          outputRowIndex: mapTableRowIndex(tableIndex, spec.rowIndex),
+          slots: buildSlots(spec, rowNumber, true),
+        });
+      }
+    }
+
+    const plannedGroup: OriginalTemplatePlannedRepeatGroup = {
+      group,
+      tableIndex,
+      sampleRowCount,
+      actualRowCount,
+      activeRowCount,
+      clonedRowCount,
+      removedRowCount,
+      sampleRowsByIndex,
+      rows,
+    };
+    groups.push(plannedGroup);
+    byGroup[group] = plannedGroup;
+  }
+
+  return { groups, byGroup, repeatingLocs, mapTableRowIndex };
+}
+
 /**
  * Verify that every non-signing repeating key across all sample rows, active overflow rows, slots, and groups
  * is globally unique and disjoint from non-repeating field keys before any values are resolved or used.
@@ -2248,37 +2542,19 @@ export function resolveOriginalTemplatePlaces(input: ResolveOriginalTemplateInpu
   }
 
   const fieldByKey = new Map<string, TemplatePinField[]>();
-  const rawSovByIndex = new Map<number, TemplatePinField[]>();
-  const rawAllowanceByIndex = new Map<number, TemplatePinField[]>();
-
   for (const field of pin.fields) {
     const list = fieldByKey.get(field.key);
     if (list) list.push(field);
     else fieldByKey.set(field.key, [field]);
-
-    if (field.repeatGroup === 'sov' && field.repeatIndex !== undefined) {
-      const groupList = rawSovByIndex.get(field.repeatIndex) ?? [];
-      groupList.push(field);
-      rawSovByIndex.set(field.repeatIndex, groupList);
-    } else if (field.repeatGroup === 'allowance' && field.repeatIndex !== undefined) {
-      const groupList = rawAllowanceByIndex.get(field.repeatIndex) ?? [];
-      groupList.push(field);
-      rawAllowanceByIndex.set(field.repeatIndex, groupList);
-    }
   }
 
-  const sampleSovByIndex = new Map<number, readonly TemplatePinField[]>(
-    [...rawSovByIndex.entries()].map(([idx, list]) => [idx, sortRepeatingFields(list)] as const),
-  );
-  const sampleAllowanceByIndex = new Map<number, readonly TemplatePinField[]>(
-    [...rawAllowanceByIndex.entries()].map(([idx, list]) => [idx, sortRepeatingFields(list)] as const),
-  );
+  const repeatPlan = planOriginalTemplateRepeatLayout(pin, { reconciliation, proofOptions });
+  const sampleSovByIndex = repeatPlan.byGroup.sov?.sampleRowsByIndex ?? new Map<number, readonly TemplatePinField[]>();
+  const sampleAllowanceByIndex = repeatPlan.byGroup.allowance?.sampleRowsByIndex ?? new Map<number, readonly TemplatePinField[]>();
 
   const firstSovSample = sampleSovByIndex.get(1) ?? [];
   const firstAllowanceSample = sampleAllowanceByIndex.get(1) ?? [];
-  const activeAllowanceRowCount = reconciliation.allowances.length > 0
-    ? reconciliation.allowances.length
-    : (proofOptions.zeroAllowanceMode === 'none_row' && firstAllowanceSample.length > 0 ? 1 : 0);
+  const activeAllowanceRowCount = repeatPlan.byGroup.allowance?.activeRowCount ?? 0;
 
   // Fail closed before any locked-key check, explicit-input lookup, or value assignment if any repeating
   // sample or derived overflow key collides across slots, rows, groups, or non-repeating fields.
@@ -3161,58 +3437,20 @@ export function fillOriginalContractDocx(
   const verified = verifyOriginalTemplateDocx(docxBytes, pin, codecs, options?.limits);
   const { xml } = verified;
   const parsed = parseDocumentXml(xml);
-  const { proofOptions, resolvedValues, reconciliation } = report;
+  const { proofOptions, resolvedValues } = report;
 
-  type SampleRowSpec = {
-    table: number;
-    rowIndex: number;
-    seq: number;
-    fields: TemplatePinField[];
-  };
-  const sovSampleRows = new Map<number, SampleRowSpec>();
-  const allowanceSampleRows = new Map<number, SampleRowSpec>();
-  const repeatingLocs = new Set<string>();
+  const repeatPlan = planOriginalTemplateRepeatLayout(pin, report);
+  const sovGroup = repeatPlan.byGroup.sov;
+  const allowanceGroup = repeatPlan.byGroup.allowance;
+  const sampleSovByIndex = sovGroup?.sampleRowsByIndex ?? new Map<number, readonly TemplatePinField[]>();
+  const sampleAllowanceByIndex = allowanceGroup?.sampleRowsByIndex ?? new Map<number, readonly TemplatePinField[]>();
 
-  for (const field of pin.fields) {
-    if (!field.repeatGroup || field.repeatIndex === undefined) continue;
-    const tMatch = tableLocPattern.exec(field.loc);
-    if (!tMatch) continue;
-    const table = Number(tMatch[1]);
-    const rowIndex = Number(tMatch[2]);
-    repeatingLocs.add(field.loc);
-    if (field.repeatGroup === 'sov') {
-      const spec = sovSampleRows.get(field.repeatIndex) ?? { table, rowIndex, seq: field.repeatIndex, fields: [] };
-      spec.fields.push(field);
-      sovSampleRows.set(field.repeatIndex, spec);
-    } else if (field.repeatGroup === 'allowance') {
-      const spec = allowanceSampleRows.get(field.repeatIndex) ?? { table, rowIndex, seq: field.repeatIndex, fields: [] };
-      spec.fields.push(field);
-      allowanceSampleRows.set(field.repeatIndex, spec);
-    }
-  }
-
-  const sampleSovByIndex = new Map<number, readonly TemplatePinField[]>(
-    [...sovSampleRows.entries()].map(([idx, spec]) => {
-      spec.fields = sortRepeatingFields(spec.fields);
-      return [idx, spec.fields] as const;
-    }),
-  );
-  const sampleAllowanceByIndex = new Map<number, readonly TemplatePinField[]>(
-    [...allowanceSampleRows.entries()].map(([idx, spec]) => {
-      spec.fields = sortRepeatingFields(spec.fields);
-      return [idx, spec.fields] as const;
-    }),
-  );
-
-  const activeAllowanceRowCount = reconciliation.allowances.length > 0
-    ? reconciliation.allowances.length
-    : (proofOptions.zeroAllowanceMode === 'none_row' && sampleAllowanceByIndex.size > 0 ? 1 : 0);
   assertUniqueRepeatingFieldKeys(
     pin,
     sampleSovByIndex,
     sampleAllowanceByIndex,
-    reconciliation.scheduleOfValues.length,
-    activeAllowanceRowCount,
+    sovGroup?.activeRowCount ?? 0,
+    allowanceGroup?.activeRowCount ?? 0,
   );
 
   let replacedPlaces = 0;
@@ -3221,15 +3459,10 @@ export function fillOriginalContractDocx(
   const removedRows: { table: number; removed: number }[] = [];
 
   function resolveFieldSubstitution(field: TemplatePinField): { value: string; preserveToken: boolean } {
-    if (field.cls === 'blank_until_signing') {
+    const signingBlank = resolveOriginalTemplateSigningBlank(field, proofOptions);
+    if (signingBlank) {
       signingBlanksPreserved += 1;
-      if (field.blankBehavior === 'leave_untouched') {
-        return { value: field.token, preserveToken: true };
-      }
-      if (proofOptions.signingBlankMode === 'keep_token') {
-        return { value: field.token, preserveToken: true };
-      }
-      return { value: defaultRuledBlank, preserveToken: false };
+      return signingBlank;
     }
     const found = Object.hasOwn(resolvedValues, field.key) ? resolvedValues[field.key] : undefined;
     if (found === undefined || found.trim().length === 0) {
@@ -3275,7 +3508,7 @@ export function fillOriginalContractDocx(
   // 2. Table replacements (including repeating row cloning/pruning driven by pin repeatGroup).
   const nonRepeatingByTable = new Map<number, Map<number, Map<string, { cellIndex: number; paraIndex: number; items: { order: number; field: TemplatePinField }[] }>>>();
   for (const field of pin.fields) {
-    if (repeatingLocs.has(field.loc)) continue;
+    if (repeatPlan.repeatingLocs.has(field.loc)) continue;
     const match = tableLocPattern.exec(field.loc);
     if (!match) continue;
     const table = Number(match[1]);
@@ -3298,86 +3531,57 @@ export function fillOriginalContractDocx(
     byCell.set(cellKey, entry);
   }
 
-  const sovList = [...sovSampleRows.values()].sort((a, b) => a.seq - b.seq);
-  const sovTableIndex = sovList[0]?.table;
-  const allowanceList = [...allowanceSampleRows.values()].sort((a, b) => a.seq - b.seq);
-  const allowanceTableIndex = allowanceList[0]?.table;
-
   const affectedTables = new Set<number>([
     ...nonRepeatingByTable.keys(),
-    ...(sovTableIndex !== undefined ? [sovTableIndex] : []),
-    ...(allowanceTableIndex !== undefined ? [allowanceTableIndex] : []),
+    ...(sovGroup ? [sovGroup.tableIndex] : []),
+    ...(allowanceGroup ? [allowanceGroup.tableIndex] : []),
   ]);
 
-  function fillSampleRowXml(
+  function fillPlannedRepeatRowXml(
     templateRowXml: string,
-    templateSpec: SampleRowSpec,
-    resolveSlot: (field: TemplatePinField, slotIndex: number) => { value: string; allowBlank?: boolean },
+    plannedRow: Extract<OriginalTemplatePlannedRepeatRow, { kind: 'fill' | 'clone' | 'blank' }>,
   ): string {
     const byCell = new Map<string, { cellIndex: number; paraIndex: number; items: { order: number; loc: string; token: string; value: string; dollarPrefixed: boolean; preserveToken: boolean }[] }>();
-    templateSpec.fields.forEach((field, slotIndex) => {
-      const tMatch = tableLocPattern.exec(field.loc)!;
-      const cellIndex = Number(tMatch[3]);
-      const order = Number(tMatch[4]);
+    for (const slot of plannedRow.slots) {
       let value: string;
       let preserveToken = false;
-      if (field.cls === 'blank_until_signing') {
+      if (slot.signingBlank) {
         signingBlanksPreserved += 1;
-        if (field.blankBehavior === 'leave_untouched' || proofOptions.signingBlankMode === 'keep_token') {
-          value = field.token;
-          preserveToken = true;
-        } else {
-          value = defaultRuledBlank;
-        }
+        value = slot.signingBlank.value;
+        preserveToken = slot.signingBlank.preserveToken;
+      } else if (slot.blanked) {
+        value = '';
+        replacedPlaces += 1;
       } else {
-        const resolved = resolveSlot(field, slotIndex);
-        if (!resolved.allowBlank && resolved.value.trim().length === 0) {
+        const val = Object.hasOwn(resolvedValues, slot.key) ? resolvedValues[slot.key] : undefined;
+        if (val === undefined || val.trim().length === 0) {
           throw new OriginalTemplateError(
             'template_fill_incomplete',
-            `Required repeating place "${field.key}" at ${field.loc} has no resolved value.`,
-            { loc: field.loc, key: field.key, slotIndex },
+            `Required repeating non-signing place "${slot.key}" (${plannedRow.group} row ${plannedRow.rowNumber}, ${slot.field.loc}) has no resolved value.`,
+            { group: plannedRow.group, rowNumber: plannedRow.rowNumber, key: slot.key, loc: slot.field.loc },
           );
         }
-        value = resolved.value;
+        value = val;
         replacedPlaces += 1;
       }
-      const cellKey = `${cellIndex}:${field.paragraphInCell}`;
-      const bucket = byCell.get(cellKey) ?? { cellIndex, paraIndex: field.paragraphInCell, items: [] };
+      const cellKey = `${slot.cellIndex}:${slot.paragraphInCell}`;
+      const bucket = byCell.get(cellKey) ?? { cellIndex: slot.cellIndex, paraIndex: slot.paragraphInCell, items: [] };
       bucket.items.push({
-        order,
-        loc: field.loc,
-        token: field.token,
+        order: slot.order,
+        loc: slot.field.loc,
+        token: slot.field.token,
         value,
-        dollarPrefixed: field.dollarPrefixed,
+        dollarPrefixed: slot.field.dollarPrefixed,
         preserveToken,
       });
       byCell.set(cellKey, bucket);
-    });
+    }
     const cellEdits = [...byCell.values()].map((bucket) => ({
       cellIndex: bucket.cellIndex,
       paraIndex: bucket.paraIndex,
       items: bucket.items.sort((a, b) => a.order - b.order),
     }));
     return replaceInRowXml(templateRowXml, cellEdits);
-  }
-
-  function resolveRepeatingSlotValue(
-    sampleByIndex: ReadonlyMap<number, readonly TemplatePinField[]>,
-    group: TemplateRepeatGroup,
-    rowNumber: number,
-    field: TemplatePinField,
-    slotIndex: number,
-  ): { value: string } {
-    const key = deriveRepeatingFieldKey(pin, sampleByIndex, group, rowNumber, slotIndex);
-    const val = Object.hasOwn(resolvedValues, key) ? resolvedValues[key] : undefined;
-    if (val === undefined || val.trim().length === 0) {
-      throw new OriginalTemplateError(
-        'template_fill_incomplete',
-        `Required repeating non-signing place "${key}" (${group} row ${rowNumber}, ${field.loc}) has no resolved value.`,
-        { group, rowNumber, key, loc: field.loc },
-      );
-    }
-    return { value: val };
   }
 
   for (const tableIndex of affectedTables) {
@@ -3409,104 +3613,27 @@ export function fillOriginalContractDocx(
       }
     }
 
-    // Repeating Schedule of Values rows.
-    if (tableIndex === sovTableIndex && sovList.length > 0) {
-      const sampleCount = sovList.length;
-      const actualCount = reconciliation.scheduleOfValues.length;
-      const lastSpec = sovList[sampleCount - 1]!;
-      const lastRowSpan = rowElements[lastSpec.rowIndex]!.span;
-      const lastRowTemplateXml = tableXml.slice(lastRowSpan.start, lastRowSpan.end);
-      let removed = 0;
-
-      for (let i = 0; i < sampleCount; i += 1) {
-        const spec = sovList[i]!;
-        const span = rowElements[spec.rowIndex]!.span;
+    // Repeating Schedule of Values and Allowance rows from the shared repeat layout plan.
+    for (const groupPlan of [sovGroup, allowanceGroup]) {
+      if (!groupPlan || groupPlan.tableIndex !== tableIndex) continue;
+      const replacementsByTemplateRow = new Map<number, string[]>();
+      for (const plannedRow of groupPlan.rows) {
+        const span = rowElements[plannedRow.templateRowIndex]!.span;
         const origRow = tableXml.slice(span.start, span.end);
-        if (i < actualCount) {
-          const filled = fillSampleRowXml(origRow, spec, (field, slot) =>
-            resolveRepeatingSlotValue(sampleSovByIndex, 'sov', i + 1, field, slot),
-          );
-          if (i === sampleCount - 1 && actualCount > sampleCount) {
-            const extras: string[] = [filled];
-            for (let extraIdx = sampleCount; extraIdx < actualCount; extraIdx += 1) {
-              extras.push(fillSampleRowXml(lastRowTemplateXml, lastSpec, (field, slot) =>
-                resolveRepeatingSlotValue(sampleSovByIndex, 'sov', extraIdx + 1, field, slot),
-              ));
-            }
-            clonedRows.push({ table: tableIndex, added: actualCount - sampleCount });
-            rowEdits.push({ start: span.start, end: span.end, replacement: extras.join('') });
-          } else {
-            rowEdits.push({ start: span.start, end: span.end, replacement: filled });
-          }
-        } else if (proofOptions.unusedRowMode === 'remove') {
-          removed += 1;
-          rowEdits.push({ start: span.start, end: span.end, replacement: '' });
+        const bucket = replacementsByTemplateRow.get(plannedRow.templateRowIndex) ?? [];
+        if (plannedRow.kind === 'remove') {
+          bucket.push('');
         } else {
-          const blanked = fillSampleRowXml(origRow, spec, () => ({ value: '', allowBlank: true }));
-          rowEdits.push({ start: span.start, end: span.end, replacement: blanked });
+          bucket.push(fillPlannedRepeatRowXml(origRow, plannedRow));
         }
+        replacementsByTemplateRow.set(plannedRow.templateRowIndex, bucket);
       }
-      if (removed > 0) removedRows.push({ table: tableIndex, removed });
-    }
-
-    // Repeating Allowance rows.
-    if (tableIndex === allowanceTableIndex && allowanceList.length > 0) {
-      const sampleCount = allowanceList.length;
-      const actualCount = reconciliation.allowances.length;
-      const lastSpec = allowanceList[sampleCount - 1]!;
-      const lastRowSpan = rowElements[lastSpec.rowIndex]!.span;
-      const lastRowTemplateXml = tableXml.slice(lastRowSpan.start, lastRowSpan.end);
-      let removed = 0;
-
-      if (actualCount === 0) {
-        for (let i = 0; i < sampleCount; i += 1) {
-          const spec = allowanceList[i]!;
-          const span = rowElements[spec.rowIndex]!.span;
-          const origRow = tableXml.slice(span.start, span.end);
-          if (i === 0 && proofOptions.zeroAllowanceMode === 'none_row') {
-            const filled = fillSampleRowXml(origRow, spec, (field, slot) =>
-              resolveRepeatingSlotValue(sampleAllowanceByIndex, 'allowance', 1, field, slot),
-            );
-            rowEdits.push({ start: span.start, end: span.end, replacement: filled });
-          } else if (proofOptions.unusedRowMode === 'remove' || proofOptions.zeroAllowanceMode === 'remove') {
-            removed += 1;
-            rowEdits.push({ start: span.start, end: span.end, replacement: '' });
-          } else {
-            const blanked = fillSampleRowXml(origRow, spec, () => ({ value: '', allowBlank: true }));
-            rowEdits.push({ start: span.start, end: span.end, replacement: blanked });
-          }
-        }
-      } else {
-        for (let i = 0; i < sampleCount; i += 1) {
-          const spec = allowanceList[i]!;
-          const span = rowElements[spec.rowIndex]!.span;
-          const origRow = tableXml.slice(span.start, span.end);
-          if (i < actualCount) {
-            const filled = fillSampleRowXml(origRow, spec, (field, slot) =>
-              resolveRepeatingSlotValue(sampleAllowanceByIndex, 'allowance', i + 1, field, slot),
-            );
-            if (i === sampleCount - 1 && actualCount > sampleCount) {
-              const extras: string[] = [filled];
-              for (let extraIdx = sampleCount; extraIdx < actualCount; extraIdx += 1) {
-                extras.push(fillSampleRowXml(lastRowTemplateXml, lastSpec, (field, slot) =>
-                  resolveRepeatingSlotValue(sampleAllowanceByIndex, 'allowance', extraIdx + 1, field, slot),
-                ));
-              }
-              clonedRows.push({ table: tableIndex, added: actualCount - sampleCount });
-              rowEdits.push({ start: span.start, end: span.end, replacement: extras.join('') });
-            } else {
-              rowEdits.push({ start: span.start, end: span.end, replacement: filled });
-            }
-          } else if (proofOptions.unusedRowMode === 'remove') {
-            removed += 1;
-            rowEdits.push({ start: span.start, end: span.end, replacement: '' });
-          } else {
-            const blanked = fillSampleRowXml(origRow, spec, () => ({ value: '', allowBlank: true }));
-            rowEdits.push({ start: span.start, end: span.end, replacement: blanked });
-          }
-        }
+      for (const [templateRowIndex, replacements] of replacementsByTemplateRow) {
+        const span = rowElements[templateRowIndex]!.span;
+        rowEdits.push({ start: span.start, end: span.end, replacement: replacements.join('') });
       }
-      if (removed > 0) removedRows.push({ table: tableIndex, removed });
+      if (groupPlan.clonedRowCount > 0) clonedRows.push({ table: tableIndex, added: groupPlan.clonedRowCount });
+      if (groupPlan.removedRowCount > 0) removedRows.push({ table: tableIndex, removed: groupPlan.removedRowCount });
     }
 
     if (rowEdits.length > 0) {
