@@ -94,6 +94,20 @@ export function AppShell({ route, jobId, customer, stage, jobCount, title, meta,
       activeDrag.current?.();
     };
   }, []);
+  const [sessionAlert, setSessionAlert] = useState<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
+    const shell = frame.current;
+    if (!shell || !sessionAlert) return;
+    const measure = () => shell.style.setProperty('--session-alert-bottom', `${Math.ceil(sessionAlert.getBoundingClientRect().bottom + shell.scrollTop)}px`);
+    measure();
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure);
+    // The alert moves when a line above it grows, not only when its own words do.
+    for (const element of [sessionAlert, ...shell.querySelectorAll('.bar, .view-head, .job-tabs')]) observer?.observe(element);
+    return () => {
+      observer?.disconnect();
+      shell.style.removeProperty('--session-alert-bottom');
+    };
+  }, [sessionAlert, route, showJobTabs]);
   useEffect(() => setPaneOverride(null), [route, jobId]);
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -221,7 +235,7 @@ export function AppShell({ route, jobId, customer, stage, jobCount, title, meta,
             ) : null}
             <div className="app-content" ref={content}>
               {hostedRuntime.kind === 'auth_required' ? (
-                <div className="alert-strip is-attention no-print" role="status" data-hosted-session-alert="auth_required">
+                <div className="alert-strip is-attention no-print" role="status" data-hosted-session-alert="auth_required" ref={setSessionAlert}>
                   <span>{hostedRuntime.message} Your device drafts are kept on this device.</span>
                   <button type="button" className="button button-main" onClick={() => void hostedActions.reenter()}>
                     Sign in with Cloudflare Access
@@ -231,7 +245,7 @@ export function AppShell({ route, jobId, customer, stage, jobCount, title, meta,
                   </button>
                 </div>
               ) : hostedRuntime.kind === 'forbidden' || hostedRuntime.kind === 'workspace_mismatch' ? (
-                <div className="alert-strip is-danger no-print" role="alert" data-hosted-session-alert={hostedRuntime.kind}>
+                <div className="alert-strip is-danger no-print" role="alert" data-hosted-session-alert={hostedRuntime.kind} ref={setSessionAlert}>
                   <span>{hostedRuntime.message}</span>
                   <button type="button" className="button" onClick={() => void hostedActions.recheck()}>
                     Check session

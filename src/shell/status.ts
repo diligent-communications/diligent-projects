@@ -167,6 +167,7 @@ export function estimateStatus(
   retry?: () => void,
   jobPage = false,
   hostedAuthAction?: StatusItem['action'],
+  awaitingConnection = false,
 ): StatusItem {
   const detail = `${draftStatusText(record)}. ${screenStatusText(record, unsavedEdit, onEstimateScreen)}`;
   const state = unsavedEdit ? 'unsaved' : record.saveState;
@@ -188,6 +189,16 @@ export function estimateStatus(
       detail: `${draftStatusText(record)}. Saved in this browser. Sign in with Cloudflare Access to sync your changes.`,
       tone: 'attention',
       action: hostedAuthAction,
+    };
+  }
+  // A draft already on this device, with no connection to send it over, is not being saved anywhere right now.
+  if (awaitingConnection && record.stored && record.syncError !== 'rejected' && (record.saveState === 'local' || record.saveState === 'offline' || record.pending)) {
+    return {
+      ...base,
+      short: 'Waiting to send',
+      detail: `${draftStatusText(record)}. Saved in this browser. Waiting for a connection to sync your changes.`,
+      tone: 'attention',
+      action,
     };
   }
   if (record.saveState === 'offline') return { ...base, short: 'Waiting to send', tone: 'attention', action };

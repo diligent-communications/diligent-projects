@@ -1596,3 +1596,21 @@ body:has(.shell-resize-overlay) { user-select: none; }
     box-shadow: var(--shadow-large);
   }
 }
+
+/* The session alert's buttons stay clear of an open pane: it stops at the pane's edge, and on a phone the sheet
+   opens no higher than the alert's foot (--session-alert-bottom, measured by the shell). */
+@media (min-width: 601px) and (max-width: 999px) {
+  .app-shell[data-helper="open"] [data-hosted-session-alert] { margin-right: var(--helper-width); }
+}
+
+@media (min-width: 1000px) {
+  .app-shell[data-helper="open"]:not([data-helper-placement="beside"]) [data-hosted-session-alert] {
+    margin-right: var(--helper-panel-width, var(--helper-width));
+  }
+}
+
+@media (max-width: 600px) {
+  .app-shell:has([data-hosted-session-alert]) .helper-pane {
+    max-height: min(75dvh, max(var(--shell-header-room), calc(100dvh - var(--status-room) - var(--session-alert-bottom, 0px))));
+  }
+}
