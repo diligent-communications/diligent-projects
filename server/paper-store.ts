@@ -84,6 +84,10 @@ export function describesKeptContract(
   if (!keepsPreview(metadata, reference) || !isContractPreviewShape(metadata.preview)) {
     return false;
   }
+  // Fail closed: unverified original-template working previews are never valid kept contracts.
+  if (metadata.preview.originalTemplate !== undefined) {
+    return false;
+  }
   if (!binding) return true;
   const { acceptance, proposal } = metadata.preview;
   if (

@@ -1,8 +1,19 @@
 import { callDrawsOperation } from '../draws/http-transport.ts';
 import { contractPacketLayout, type ContractPacketDocument } from '../documents/contract-packet.ts';
 import type { ContractPaperReadiness } from '../documents/contract-paper.ts';
+import type {
+  OriginalTemplateBindingIdentity,
+  OriginalTemplateProofOptions,
+  TemplateReadinessReport,
+} from '../documents/original-contract-template.ts';
 import type { PaperFile } from '../documents/paper.ts';
-import { proposalPaper, proposalPaperLayout, type ProposalPaperDocument } from '../documents/proposal-paper.ts';
+import {
+  proposalPaper,
+  proposalPaperLayout,
+  validateProposalAllowanceDisclosure,
+  type ProposalAllowanceDisclosureInput,
+  type ProposalPaperDocument,
+} from '../documents/proposal-paper.ts';
 import type { Packet } from '../jobs/packet.ts';
 import { canonicalJson, type JobSnapshot } from '../jobs/revision.ts';
 import type { ShownPaper } from './record-signed-state.ts';
@@ -20,6 +31,27 @@ export type WorkingProposalPaperResult =
   | { ok: true; file: EstimatePaperPreviewFile }
   | { ok: false; code: string; message: string };
 
+export type OriginalTemplatePreviewPayload = {
+  templateId: string;
+  title: string;
+  templateSha256: string;
+  pinDigest: string;
+  bindingDigest: string | null;
+  binding: OriginalTemplateBindingIdentity | null;
+  pdfVerification: 'none' | 'unverified_working_preview';
+  keepEligible: false;
+  filledDocx: {
+    fileName: string;
+    mediaType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+    byteLength: number;
+    sha256: string;
+    bytesBase64: string;
+  } | null;
+  renderedPdfSha256: string | null;
+  renderedPageCount: number;
+  report: TemplateReadinessReport;
+};
+
 export type ContractPaperPreviewFile = PaperFile & {
   preview: ContractPacketDocument;
   kept: boolean;
@@ -31,6 +63,7 @@ export type ContractPaperPreviewFile = PaperFile & {
   accepted: boolean;
   currentAcceptance: boolean;
   readiness: ContractPaperReadiness;
+  originalTemplate?: OriginalTemplatePreviewPayload;
 };
 
 export type ContractPaperResult =
@@ -95,7 +128,18 @@ export async function readAcceptedProposalPaperByDigest(
 
 /** Read a verified kept contract PDF + preview, or an unkept draft preview with setup readiness, from `paper.contract`. */
 export async function readContractPaper(
-  input: { jobId: string; revision?: number; packetDigest?: string; projectName?: string },
+  input: {
+    jobId: string;
+    revision?: number;
+    packetDigest?: string;
+    projectName?: string;
+    templateId?: string;
+    templateInputs?: Record<string, string>;
+    cancellationNoticeApplies?: boolean;
+    proofOptions?: OriginalTemplateProofOptions;
+    renderedAgreementPdfBase64?: string;
+    renderedAgreementBindingDigest?: string;
+  },
   fetcher?: typeof fetch,
 ): Promise<ContractPaperResult> {
   const answer = await callDrawsOperation('paper.contract', { ...input, preview: true }, fetcher);
@@ -150,12 +194,20 @@ export async function readKeptContractPaperByDigest(
 /** Verify that a working Condensed proposal preview matches the exact canonical packet read for this visit. */
 export function proposalPaperMatchesPacket(paper: ProposalPaperDocument, packet: Packet): boolean {
   try {
+    let allowanceDisclosure: ProposalAllowanceDisclosureInput | undefined;
+    if (paper.model.allowances?.disclosure !== undefined) {
+      allowanceDisclosure = validateProposalAllowanceDisclosure(
+        paper.model.allowances.note,
+        paper.model.allowances.disclosure,
+      );
+    }
     const expected = proposalPaper({
       packet,
       business: paper.letterhead,
       logo: paper.letterhead.logo,
       date: paper.model.date,
       mode: 'working',
+      ...(allowanceDisclosure ? { allowanceDisclosure } : {}),
     });
     return (
       expected.preliminary === paper.preliminary &&

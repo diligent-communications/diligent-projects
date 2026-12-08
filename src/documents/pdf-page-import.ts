@@ -29,7 +29,15 @@ export class PdfImportError extends Error {
   }
 }
 
-export type Inflate = (bytes: Uint8Array) => Uint8Array;
+export const maxPdfStreamUncompressedBytes = 16 * 1024 * 1024;
+export const maxPdfTotalUncompressedBytes = 32 * 1024 * 1024;
+
+export type PdfExpansionLimits = {
+  maxStreamUncompressedBytes?: number;
+  maxTotalUncompressedBytes?: number;
+};
+
+export type Inflate = (bytes: Uint8Array, maxOutputLength?: number) => Uint8Array;
 
 export type PdfFormField = {
   /** Fully qualified field name (parent names joined by '.'). */
@@ -42,6 +50,8 @@ export type PdfFormField = {
   flags: number;
   /** Default appearance string (/DA), inherited from the field or AcroForm. */
   appearance: string;
+  /** 0-based page index for multi-page imports when resolvable via /P or page /Annots. */
+  pageIndex?: number;
 };
 
 export type CopiedObject = { num: number; value: PdfValue; stream?: Uint8Array };
@@ -53,7 +63,24 @@ export type ImportedPdfPage = {
   resources: PdfValue;
   /** Page content: the single original encoded stream (raw bytes plus its filter keys) or decoded concatenation. */
   content: { bytes: Uint8Array; filter?: PdfValue; decodeParms?: PdfValue };
-  /** Objects reachable from the page resources, in ascending original object number. */
+  /** Optional page transparency group carried verbatim onto the Form XObject when enabled. */
+  group?: PdfValue;
+  /** Objects reachable from the page resources (and group), in ascending original object number. */
+  objects: CopiedObject[];
+  fields: PdfFormField[];
+};
+
+export type ImportedPdfDocumentPage = Omit<ImportedPdfPage, 'objects' | 'fields'> & {
+  /** 0-based page index in the source PDF. */
+  pageIndex: number;
+};
+
+/**
+ * Multi-page lossless PDF import: every page carries its verbatim content stream, resources, and optional transparency
+ * group, while all reachable indirect objects (embedded fonts, images, ExtGStates) are deduplicated once across pages.
+ */
+export type ImportedPdfDocument = {
+  pages: ImportedPdfDocumentPage[];
   objects: CopiedObject[];
   fields: PdfFormField[];
 };
@@ -269,10 +296,15 @@ export class PdfFile {
   readonly trailer: PdfDict;
   readonly bytes: Uint8Array;
   private readonly inflate: Inflate;
+  private readonly maxStreamUncompressedBytes: number;
+  private readonly maxTotalUncompressedBytes: number;
+  private totalDecodedBytes = 0;
 
-  constructor(bytes: Uint8Array, inflate: Inflate) {
+  constructor(bytes: Uint8Array, inflate: Inflate, limits?: PdfExpansionLimits) {
     this.bytes = bytes;
     this.inflate = inflate;
+    this.maxStreamUncompressedBytes = limits?.maxStreamUncompressedBytes ?? maxPdfStreamUncompressedBytes;
+    this.maxTotalUncompressedBytes = limits?.maxTotalUncompressedBytes ?? maxPdfTotalUncompressedBytes;
     if (ascii(bytes, 0, 5) !== '%PDF-') throw new PdfImportError('The file is not a PDF.');
     const marker = lastIndexOf(bytes, 'startxref');
     if (marker < 0) throw new PdfImportError('The PDF has no startxref.');
@@ -374,10 +406,36 @@ export class PdfFile {
     const parmsValue = get(dict, 'DecodeParms');
     const parms = parmsValue?.kind === 'array' ? parmsValue.items : [parmsValue];
     let data = raw;
+    if (filters.length === 0) {
+      if (data.length > this.maxStreamUncompressedBytes || this.totalDecodedBytes + data.length > this.maxTotalUncompressedBytes) {
+        throw new PdfImportError('PDF stream exceeds the decoded size limit.');
+      }
+      this.totalDecodedBytes += data.length;
+      return data;
+    }
     filters.forEach((item, index) => {
       if (nameOf(item) !== 'FlateDecode') throw new PdfImportError(`PDF filter ${nameOf(item) ?? '?'} cannot be decoded here.`);
-      data = unpredict(this.inflate(data), parms[index]?.kind === 'null' ? undefined : parms[index]);
+      const remaining = this.maxTotalUncompressedBytes - this.totalDecodedBytes;
+      const cap = Math.min(this.maxStreamUncompressedBytes, remaining);
+      if (cap < 0) throw new PdfImportError('PDF decoded streams exceed the total expansion limit.');
+      let inflated: Uint8Array;
+      try {
+        inflated = this.inflate(data, cap);
+      } catch {
+        throw new PdfImportError('PDF stream could not be decoded within expansion limits.');
+      }
+      if (inflated.length > cap) {
+        throw new PdfImportError('PDF decoded stream exceeds the expansion limit.');
+      }
+      data = unpredict(inflated, parms[index]?.kind === 'null' ? undefined : parms[index]);
+      if (data.length > cap) {
+        throw new PdfImportError('PDF predicted stream exceeds the expansion limit.');
+      }
     });
+    this.totalDecodedBytes += data.length;
+    if (this.totalDecodedBytes > this.maxTotalUncompressedBytes) {
+      throw new PdfImportError('PDF decoded streams exceed the total expansion limit.');
+    }
     return data;
   }
 
@@ -453,16 +511,24 @@ const pageKeysAllowed = new Set([
 ]);
 
 /**
- * Read the one page of a single-page PDF, refusing anything the import cannot carry exactly: more than one page,
- * a rotated or scaled page, a page group, or a page box that does not start at the origin.
+ * Read all pages of an unencrypted PDF into a shared-object document, refusing anything the import cannot carry
+ * exactly: zero pages, rotated or cropped pages, non-origin boxes, disallowed page entries, or (unless `allowGroup`
+ * is true) page transparency groups.
  */
-export function importPdfPage(bytes: Uint8Array, inflate: Inflate): ImportedPdfPage {
-  const file = new PdfFile(bytes, inflate);
+export function importPdfDocument(
+  bytes: Uint8Array,
+  inflate: Inflate,
+  options: { allowGroup?: boolean; maxPages?: number } & PdfExpansionLimits = {},
+): ImportedPdfDocument {
+  const allowGroup = options.allowGroup ?? true;
+  const maxPages = options.maxPages ?? 100;
+  const maxStreamBytes = options.maxStreamUncompressedBytes ?? maxPdfStreamUncompressedBytes;
+  const file = new PdfFile(bytes, inflate, options);
   const catalog = file.dict(get(file.trailer, 'Root'), 'Catalog');
-  const pages: PdfDict[] = [];
-  const inherited = new Map<PdfDict, Map<string, PdfValue>>();
+  const pages: { dict: PdfDict; objectNum?: number; inherited: Map<string, PdfValue> }[] = [];
   const walk = (node: PdfValue | undefined, carried: Map<string, PdfValue>, depth: number) => {
     if (depth > 16) throw new PdfImportError('PDF page tree is too deep.');
+    const objectNum = node?.kind === 'ref' ? node.num : undefined;
     const dict = file.dict(node, 'Page tree node');
     const next = new Map(carried);
     for (const key of ['Resources', 'MediaBox', 'CropBox', 'Rotate']) {
@@ -470,8 +536,7 @@ export function importPdfPage(bytes: Uint8Array, inflate: Inflate): ImportedPdfP
       if (own !== undefined) next.set(key, own);
     }
     if (nameOf(dict.entries.get('Type')) === 'Page') {
-      pages.push(dict);
-      inherited.set(dict, next);
+      pages.push({ dict, ...(objectNum !== undefined ? { objectNum } : {}), inherited: next });
       return;
     }
     const kids = file.resolve(dict.entries.get('Kids'));
@@ -479,58 +544,9 @@ export function importPdfPage(bytes: Uint8Array, inflate: Inflate): ImportedPdfP
     for (const kid of kids.items) walk(kid, next, depth + 1);
   };
   walk(get(catalog, 'Pages'), new Map(), 0);
-  if (pages.length !== 1) throw new PdfImportError(`Expected exactly one page, found ${pages.length}.`);
-  const page = pages[0]!;
-  const attributes = inherited.get(page)!;
-  for (const key of page.entries.keys()) {
-    if (!pageKeysAllowed.has(key)) throw new PdfImportError(`Page entry /${key} cannot be carried by the import.`);
-  }
-  if (page.entries.has('Group')) throw new PdfImportError('A page transparency group cannot be carried by the import.');
-  const rotate = attributes.get('Rotate');
-  if (rotate && file.resolve(rotate)?.kind === 'number' && (file.resolve(rotate) as { value: number }).value % 360 !== 0) {
-    throw new PdfImportError('A rotated page cannot be carried by the import.');
-  }
-  const box = numbers(file, attributes.get('MediaBox'), 'MediaBox');
-  if (box.length !== 4 || box[0] !== 0 || box[1] !== 0) throw new PdfImportError('The page box must start at the origin.');
-  const crop = attributes.get('CropBox');
-  if (crop && numbers(file, crop, 'CropBox').some((value, index) => value !== box[index])) {
-    throw new PdfImportError('A cropped page cannot be carried by the import.');
-  }
+  if (pages.length < 1) throw new PdfImportError('The PDF has no pages.');
+  if (pages.length > maxPages) throw new PdfImportError(`The PDF has ${pages.length} pages, exceeding the ${maxPages}-page import limit.`);
 
-  // Content: copy the single stream's encoded bytes verbatim; decode and join several streams.
-  const contentsValue = page.entries.get('Contents');
-  const contentRefs = contentsValue?.kind === 'array' ? contentsValue.items : contentsValue ? [contentsValue] : [];
-  const resolvedContents = contentsValue?.kind === 'ref' ? file.resolve(contentsValue) : undefined;
-  const streams = resolvedContents?.kind === 'array' ? resolvedContents.items : contentRefs;
-  const parts = streams.map((item) => {
-    if (item.kind !== 'ref') throw new PdfImportError('Page content must be an indirect stream.');
-    const object = file.object(item.num);
-    if (!object.stream) throw new PdfImportError('Page content is not a stream.');
-    return object;
-  });
-  let content: ImportedPdfPage['content'];
-  if (parts.length === 1) {
-    const only = parts[0]!;
-    const filter = get(only.value, 'Filter');
-    const decodeParms = get(only.value, 'DecodeParms');
-    if (filter?.kind === 'ref' || decodeParms?.kind === 'ref') throw new PdfImportError('Indirect content filters are not supported.');
-    content = { bytes: only.stream!, ...(filter ? { filter } : {}), ...(decodeParms ? { decodeParms } : {}) };
-  } else {
-    const decoded = parts.map((part) => file.decode(part.value, part.stream!));
-    const total = decoded.reduce((sum, part) => sum + part.length + 1, 0);
-    const joined = new Uint8Array(total);
-    let at = 0;
-    for (const part of decoded) {
-      joined.set(part, at);
-      at += part.length;
-      joined[at++] = 10;
-    }
-    content = { bytes: joined };
-  }
-
-  // Resources and every object they reach.
-  const resources = attributes.get('Resources');
-  if (!resources) throw new PdfImportError('The page has no resources.');
   const objects = new Map<number, CopiedObject>();
   const visit = (value: PdfValue | undefined, depth: number) => {
     if (!value) return;
@@ -551,15 +567,95 @@ export function importPdfPage(bytes: Uint8Array, inflate: Inflate): ImportedPdfP
       for (const [key, item] of value.entries) if (key !== 'Length') visit(item, depth + 1);
     }
   };
-  visit(resources, 0);
-  for (const item of [content.filter, content.decodeParms]) visit(item, 0);
 
-  // Form fields (widgets on this page).
+  const pageNumToIndex = new Map<number, number>();
+  const annotNumToPageIndex = new Map<number, number>();
+  const importedPages: ImportedPdfDocumentPage[] = pages.map(({ dict: page, objectNum, inherited: attributes }, pageIndex) => {
+    if (objectNum !== undefined) pageNumToIndex.set(objectNum, pageIndex);
+    for (const key of page.entries.keys()) {
+      if (!pageKeysAllowed.has(key)) throw new PdfImportError(`Page entry /${key} cannot be carried by the import.`);
+    }
+    const group = page.entries.get('Group');
+    if (group && !allowGroup) throw new PdfImportError('A page transparency group cannot be carried by the import.');
+    const rotate = attributes.get('Rotate');
+    if (rotate && file.resolve(rotate)?.kind === 'number' && (file.resolve(rotate) as { value: number }).value % 360 !== 0) {
+      throw new PdfImportError('A rotated page cannot be carried by the import.');
+    }
+    const box = numbers(file, attributes.get('MediaBox'), 'MediaBox');
+    if (box.length !== 4 || box[0] !== 0 || box[1] !== 0) throw new PdfImportError('The page box must start at the origin.');
+    const crop = attributes.get('CropBox');
+    if (crop && numbers(file, crop, 'CropBox').some((value, index) => value !== box[index])) {
+      throw new PdfImportError('A cropped page cannot be carried by the import.');
+    }
+
+    const annots = file.resolve(page.entries.get('Annots'));
+    if (annots?.kind === 'array') {
+      for (const annot of annots.items) {
+        if (annot.kind === 'ref') annotNumToPageIndex.set(annot.num, pageIndex);
+      }
+    }
+
+    // Content: copy the single stream's encoded bytes verbatim; decode and join several streams.
+    const contentsValue = page.entries.get('Contents');
+    const contentRefs = contentsValue?.kind === 'array' ? contentsValue.items : contentsValue ? [contentsValue] : [];
+    const resolvedContents = contentsValue?.kind === 'ref' ? file.resolve(contentsValue) : undefined;
+    const streams = resolvedContents?.kind === 'array' ? resolvedContents.items : contentRefs;
+    const parts = streams.map((item) => {
+      if (item.kind !== 'ref') throw new PdfImportError('Page content must be an indirect stream.');
+      const object = file.object(item.num);
+      if (!object.stream) throw new PdfImportError('Page content is not a stream.');
+      return object;
+    });
+    let content: ImportedPdfPage['content'];
+    if (parts.length === 1) {
+      const only = parts[0]!;
+      const filter = get(only.value, 'Filter');
+      const decodeParms = get(only.value, 'DecodeParms');
+      if (filter?.kind === 'ref' || decodeParms?.kind === 'ref') throw new PdfImportError('Indirect content filters are not supported.');
+      // Verify single FlateDecode page stream fits inside expansion limits while still preserving encoded bytes verbatim.
+      const singleFilters = filter === undefined ? [] : filter.kind === 'array' ? filter.items : [filter];
+      if (singleFilters.length > 0 && singleFilters.every((item) => nameOf(item) === 'FlateDecode')) {
+        file.decode(only.value, only.stream!);
+      }
+      content = { bytes: only.stream!, ...(filter ? { filter } : {}), ...(decodeParms ? { decodeParms } : {}) };
+    } else {
+      const decoded = parts.map((part) => file.decode(part.value, part.stream!));
+      const total = decoded.reduce((sum, part) => sum + part.length + 1, 0);
+      if (total > maxStreamBytes) {
+        throw new PdfImportError('Combined PDF page content exceeds the decoded size limit.');
+      }
+      const joined = new Uint8Array(total);
+      let at = 0;
+      for (const part of decoded) {
+        joined.set(part, at);
+        at += part.length;
+        joined[at++] = 10;
+      }
+      content = { bytes: joined };
+    }
+
+    const resources = attributes.get('Resources');
+    if (!resources) throw new PdfImportError('The page has no resources.');
+    visit(resources, 0);
+    if (group) visit(group, 0);
+    for (const item of [content.filter, content.decodeParms]) visit(item, 0);
+
+    return {
+      pageIndex,
+      box: box as ImportedPdfPage['box'],
+      resources,
+      content,
+      ...(group ? { group } : {}),
+    };
+  });
+
+  // Form fields (widgets across pages).
   const fields: PdfFormField[] = [];
   const acroForm = file.resolve(get(catalog, 'AcroForm'));
   const formAppearance = text(file.resolve(get(acroForm, 'DA'))) ?? '';
   const collect = (node: PdfValue | undefined, prefix: string, inheritedType: string | undefined, inheritedDa: string, depth: number) => {
     if (depth > 16) throw new PdfImportError('Form field tree is too deep.');
+    const widgetNum = node?.kind === 'ref' ? node.num : undefined;
     const dict = file.dict(node, 'Form field');
     const partial = text(file.resolve(dict.entries.get('T')));
     const name = partial === undefined ? prefix : prefix ? `${prefix}.${partial}` : partial;
@@ -573,23 +669,45 @@ export function importPdfPage(bytes: Uint8Array, inflate: Inflate): ImportedPdfP
     const rect = numbers(file, dict.entries.get('Rect'), `Rect of field ${name}`);
     if (rect.length !== 4) throw new PdfImportError(`Field ${name} has an invalid Rect.`);
     const flagsValue = file.resolve(dict.entries.get('F'));
+    const pRef = dict.entries.get('P');
+    const pageIndex = pRef?.kind === 'ref'
+      ? pageNumToIndex.get(pRef.num)
+      : widgetNum !== undefined
+        ? annotNumToPageIndex.get(widgetNum)
+        : undefined;
     fields.push({
       name,
       type: type ?? '',
       rect: [Math.min(rect[0]!, rect[2]!), Math.min(rect[1]!, rect[3]!), Math.max(rect[0]!, rect[2]!), Math.max(rect[1]!, rect[3]!)],
       flags: flagsValue?.kind === 'number' ? flagsValue.value : 0,
       appearance: da,
+      ...(pageIndex !== undefined ? { pageIndex } : {}),
     });
   };
   const fieldList = file.resolve(get(acroForm, 'Fields'));
   if (fieldList?.kind === 'array') for (const field of fieldList.items) collect(field, '', undefined, formAppearance, 0);
 
   return {
-    box: box as ImportedPdfPage['box'],
-    resources,
-    content,
+    pages: importedPages,
     objects: [...objects.values()].sort((a, b) => a.num - b.num),
     fields,
+  };
+}
+
+/**
+ * Read the one page of a single-page PDF, refusing anything the import cannot carry exactly: more than one page,
+ * a rotated or scaled page, a page group, or a page box that does not start at the origin.
+ */
+export function importPdfPage(bytes: Uint8Array, inflate: Inflate): ImportedPdfPage {
+  const doc = importPdfDocument(bytes, inflate, { allowGroup: false });
+  if (doc.pages.length !== 1) throw new PdfImportError(`Expected exactly one page, found ${doc.pages.length}.`);
+  const only = doc.pages[0]!;
+  return {
+    box: only.box,
+    resources: only.resources,
+    content: only.content,
+    objects: doc.objects,
+    fields: doc.fields.map(({ pageIndex: _pageIndex, ...field }) => field),
   };
 }
 

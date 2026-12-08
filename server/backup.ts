@@ -3,6 +3,7 @@ import { closeSync, fstatSync, lstatSync, openSync, readFileSync, readSync, read
 import { join } from 'node:path';
 import { billingBackupFiles } from './billing-store.ts';
 import { invalid, OperationFailure } from './catalog.ts';
+import { contractTemplateBackupFiles } from './contract-template-store.ts';
 import { wordingBackupFiles } from './documents-store.ts';
 import { drawsBackupFiles } from './draws-store.ts';
 import { jobBackupFiles } from './job-store.ts';
@@ -27,7 +28,7 @@ export type BackupManifest = {
 type InventoryEntry = { sourcePath: string; path: string; unclaimed: boolean };
 type KeptEntry = InventoryEntry & { byteLength: number; sha256: string; crc: number; bytes?: Buffer };
 const stores: readonly { record?: string; files?: RegExp }[] = [
-  jobBackupFiles, scheduleBackupFiles, drawsBackupFiles, billingBackupFiles, wordingBackupFiles, themeBackupFiles, paperBackupFiles,
+  jobBackupFiles, scheduleBackupFiles, drawsBackupFiles, billingBackupFiles, wordingBackupFiles, contractTemplateBackupFiles, themeBackupFiles, paperBackupFiles,
 ];
 export const backupRangeLimit = 8_388_608;
 const chunkSize = 64 * 1024;

@@ -42,6 +42,22 @@ export type RecordSignedRequest = SignedCopy & {
   signedOn: string;
 };
 
+import type { OriginalTemplateProofOptions } from '../documents/original-contract-template.ts';
+
+export type InstalledContractTemplate = {
+  templateId: string;
+  title: string;
+  templateSha256: string;
+  pinDigest: string;
+  templateByteLength: number;
+  bodyParagraphs: number;
+  tables: number;
+  places: number;
+  state: 'verified' | 'unverified' | 'unreadable';
+  verificationScope: 'installed_pin';
+  reason?: string;
+};
+
 export type KeepContractRequest = {
   jobId: string;
   baseRevision: number;
@@ -49,6 +65,12 @@ export type KeepContractRequest = {
   estimateRevision: number;
   packetDigest: string;
   projectName?: string;
+  templateId?: string;
+  templateInputs?: Record<string, string>;
+  cancellationNoticeApplies?: boolean;
+  proofOptions?: OriginalTemplateProofOptions;
+  renderedAgreementPdfBase64?: string;
+  renderedAgreementBindingDigest?: string;
 };
 
 export type KeptContractResult = {
@@ -69,6 +91,31 @@ function refused(code: string, message: string): Outcome<never> {
 
 function fromAnswer(answer: { ok: false; error: { code: string; message: string } }): Outcome<never> {
   return refused(answer.error.code, answer.error.message);
+}
+
+export async function readContractTemplates(fetcher?: typeof fetch): Promise<Outcome<InstalledContractTemplate[]>> {
+  const answer = await callDrawsOperation('documents.template_status', {}, fetcher);
+  if (!answer.ok) return fromAnswer(answer);
+  const result = answer.result as { templates?: unknown } | null;
+  if (!Array.isArray(result?.templates)) {
+    return refused('contract_templates_unreadable', 'Installed contract templates could not be read.');
+  }
+  const templates: InstalledContractTemplate[] = [];
+  for (const item of result.templates) {
+    if (
+      !item
+      || typeof item !== 'object'
+      || typeof (item as InstalledContractTemplate).templateId !== 'string'
+      || typeof (item as InstalledContractTemplate).title !== 'string'
+      || ((item as InstalledContractTemplate).state !== 'verified'
+        && (item as InstalledContractTemplate).state !== 'unverified'
+        && (item as InstalledContractTemplate).state !== 'unreadable')
+    ) {
+      return refused('contract_templates_unreadable', 'Installed contract template status could not be read.');
+    }
+    templates.push(item as InstalledContractTemplate);
+  }
+  return { ok: true, value: templates };
 }
 
 export async function readContractStanding(jobId: string, fetcher?: typeof fetch): Promise<Outcome<ContractStanding>> {

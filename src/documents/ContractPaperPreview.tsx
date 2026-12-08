@@ -13,6 +13,17 @@ export function downloadContractPdf(file: Pick<PaperFile, 'bytesBase64' | 'fileN
   downloadProposalPdf(file);
 }
 
+/** Save a binary contract file (such as the lossless filled DOCX) returned by `paper.contract`. */
+export function downloadContractDocument(file: { bytesBase64: string; fileName: string; mediaType: string }) {
+  const bytes = Uint8Array.from(atob(file.bytesBase64), (char) => char.charCodeAt(0));
+  const url = URL.createObjectURL(new Blob([bytes], { type: file.mediaType }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = file.fileName;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 /** Render the composed construction agreement, statutory notices, and appended proposal pages through the shared vector framing. */
 export function ContractPaperPreview({
   paper,

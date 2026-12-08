@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { inflateSync } from 'node:zlib';
 import { approvedFormName, checkApprovedFormShape, type ApprovedForm, type ApprovedFormState } from '../src/documents/notice-form.ts';
-import { importPdfPage, PdfImportError, type ImportedPdfPage } from '../src/documents/pdf-page-import.ts';
+import { importPdfPage, maxPdfStreamUncompressedBytes, PdfImportError, type ImportedPdfPage } from '../src/documents/pdf-page-import.ts';
 import { writeStage } from './billing-logo.ts';
 import { OperationFailure } from './catalog.ts';
 import { isSharingError, renameStoreFile } from './rename-store-file.ts';
@@ -16,7 +16,8 @@ import { isSharingError, renameStoreFile } from './rename-store-file.ts';
 export const approvedFormFolder = 'approved-forms';
 export const maxApprovedFormBytes = 4 * 1024 * 1024;
 
-const inflate = (bytes: Uint8Array) => new Uint8Array(inflateSync(bytes));
+const inflate = (bytes: Uint8Array, maxOutputLength = maxPdfStreamUncompressedBytes) =>
+  new Uint8Array(inflateSync(bytes, { maxOutputLength }));
 const digest = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 const imported = new Map<string, ImportedPdfPage>();
 
