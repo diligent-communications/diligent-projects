@@ -60,6 +60,8 @@ import { DrawsRefusal, DrawSummary } from './DrawSummary.tsx';
 import { DrawsSheetPrint } from './DrawsSheetPrint.tsx';
 import { VendorBillPanel } from './VendorBills.tsx';
 import { InvoiceTab, PacketView } from './PacketView.tsx';
+import { customerDrawSheet } from './draws-workbook.ts';
+import { downloadDrawsWorkbook } from './draws-xlsx.ts';
 import { type ApplyOptions, type Apply, localId, type PaneKey, DraftContext, type DraftStore } from './draws-screen-shared.ts';
 import { useDrawsDeviceChoice } from './useDraft.ts';
 import './draws.css';
@@ -236,6 +238,8 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
   const [commandError, setError] = useState<string | null>(null);
   // `stale`: a stale revision. `refresh`: the screen's own check refused a change, and its copy may be out of date.
   const [commandReloadOffer, setReloadOffer] = useState<'stale' | 'refresh' | null>(null);
+  // A refused download belongs to the figures and unsaved edits it was asked with, so it goes once either changes.
+  const [downloadRefusal, setDownloadRefusal] = useState<{ book: DrawBook; waiting: string | null; message: string } | null>(null);
   const [fieldReload, setFieldReload] = useState<{ key: string; offer: 'stale' | 'refresh' | null } | null>(null);
   const [view, setView] = useState<'sheet' | 'packet'>('sheet');
   const [inFlight, setInFlight] = useState(0);
@@ -405,6 +409,16 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
         : { drawId: confirm.drawId, message: outcome.error ?? messageForCode(outcome.code ?? 'command_invalid') },
     );
     afterIssue(outcome, confirm.drawId);
+  }
+
+  const downloadWaiting = issueDisabledReason
+    ?? (Object.keys(draftPending).length ? 'Apply or revert the edits not yet saved, then download again.' : null);
+
+  /** The customer's copy of this sheet as a file. Reads only: nothing is saved, sent or issued. */
+  function downloadWorkbook() {
+    const result = downloadWaiting ? { ok: false as const, reason: downloadWaiting } : customerDrawSheet(book, invoices);
+    if (result.ok) downloadDrawsWorkbook(result.sheet);
+    setDownloadRefusal(result.ok ? null : { book, waiting: downloadWaiting, message: result.reason });
   }
 
   const refusedField = Object.keys(draftPending).find((key) => drafts[key]?.error);
@@ -801,6 +815,11 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
                 {locked && !draw.issue?.original && (!draw.issue?.paper ||draw.issue.preparedInvoice?.invoicePaper || draw.issue.preparedInvoice?.invoiceLayout) ? 'Invoice' : 'Packet'}
               </button>
             ) : null}
+            {draw ? (
+              <button type="button" className="button" disabled={busy} onClick={downloadWorkbook}>
+                Download Excel
+              </button>
+            ) : null}
             {draw && !locked && !activeConfirm ? (
               <button
                 type="button"
@@ -865,6 +884,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
           </p>
         ) : null}
         {bannerError && <DrawsRefusal message={bannerError} offer={reloadOffer} reload={onReload && serverMode ? reloadNow : undefined} busy={busy} />}
+        {downloadRefusal?.book === book && downloadRefusal.waiting === downloadWaiting ? <p className="draws-error is-banner alert-strip is-danger" role="alert">{downloadRefusal.message}</p> : null}
         {addRefusals.map(({ key, message, offer }) => (
           <DrawsRefusal key={key} message={message} offer={offer} reload={onReload && serverMode ? reloadNow : undefined} busy={busy} />
         ))}
