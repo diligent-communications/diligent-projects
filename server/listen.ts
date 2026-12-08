@@ -5,6 +5,7 @@ import { committedPaperDigests } from './backup.ts';
 import { recoverBillDocumentStages, type BillStageRecovery } from './bill-document-stage.ts';
 import { recoverLogoStages, type LogoStageRecovery } from './billing-logo.ts';
 import { billingStoreFor } from './billing-store.ts';
+import { createContainerContractConverter } from './contract-converter-container.ts';
 import { createLocalContractConverter } from './contract-converter-local.ts';
 import { catchUpDrawInvoices } from './draw-invoices.ts';
 import { drawsStoreFor } from './draws-store.ts';
@@ -25,9 +26,13 @@ const options = listenerOptions(process.argv.slice(2), process.cwd());
 const origin = `http://127.0.0.1:${options.port}`;
 const appFiles = options.webRoot ? createAppFiles(options.webRoot, origin) : null;
 const store = createJobStore(options.directory);
-// The verified original-template working preview is opt-in: only an operator-named loopback converter turns it on, and
-// with none the API is handled exactly as before. Building it opens no connection (server/contract-converter-local.ts).
-const apiOptions = options.contractConverter ? { contractConverter: createLocalContractConverter(options.contractConverter) } : {};
+// The verified original-template working preview is opt-in: only an operator-named converter, a loopback port or a
+// provisioned container, turns it on, and with none the API is handled exactly as before. Building either opens no
+// connection and runs nothing (server/contract-converter-local.ts, server/contract-converter-container.ts).
+const contractConverter = options.contractConverter ? createLocalContractConverter(options.contractConverter)
+  : options.contractConverterContainer ? createContainerContractConverter(options.contractConverterContainer)
+  : null;
+const apiOptions = contractConverter ? { contractConverter } : {};
 /** Set once this process holds the data folder's claim and has recovered it. Nothing is served before then. */
 let serving = false;
 /** How often the idle listener retries the attachment, logo, bill-document, paper keep and JSON save stages Windows held. */
@@ -187,7 +192,8 @@ function ownStore() {
   }
   const named = options.configured ? ` data ${store.directory}` : '';
   const app = options.webRoot ? ` app ${options.webRoot}` : '';
-  const converter = options.contractConverter ? ` contract-converter ${options.contractConverter}` : '';
+  const converter = options.contractConverter ? ` contract-converter ${options.contractConverter}`
+    : options.contractConverterContainer ? ' contract-converter container' : '';
   serving = true;
   process.stdout.write(`local api pid ${process.pid} ${origin}${named}${app}${converter}\n`);
 }
