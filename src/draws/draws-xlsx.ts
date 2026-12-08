@@ -12,7 +12,8 @@
  *                              and only while no Draw cell or Owner paid is against them)
  *             Projected final = the larger of Approved and every Draw cell
  *             Over (under)   = Projected final − Approved
- *   pool      the same three against the Contingency charge rows, which carry no totals of their own
+ *   pool      the same three against the Contingency charge rows, which carry no totals of their own. With no amount
+ *             entered its Left is blank, and the whole job's Left still takes off what it has spent and paid
  *   subtotal  the sum of its own rows; the whole job sums every line, charge and the pool once, never a subtotal
  * An unknown Approved leaves its line's Left, Final and Over blank, and any total that needs it blank.
  */
@@ -141,6 +142,8 @@ const add = (values: readonly (number | null)[]) => values.reduce<number>((total
 type Figures = {
   approved: number | null; draws: (number | null)[]; billed: number | null; paid: number | null;
   left: number | null; final: number | null; change: number | null;
+  /** What the row adds to a total's Left, and the formula term that keeps an unfunded pool in it. */
+  jobLeft: number | null; unfundedTerm?: string;
 };
 
 export function drawsWorksheet(sheet: CustomerDrawSheet) {
@@ -211,7 +214,7 @@ export function drawsWorksheet(sheet: CustomerDrawSheet) {
     }
     if (row.kind === 'charge') {
       const billed = billedCell(at, row.draws);
-      figures[index] = { approved: null, draws: row.draws, billed: billed.cents, paid: null, left: null, final: null, change: null };
+      figures[index] = { approved: null, draws: row.draws, billed: billed.cents, paid: null, left: null, final: null, change: null, jobLeft: null };
       write(index, [
         textCell(`${codeColumn}${at}`, row.code, style.text),
         textCell(`${labelColumn}${at}`, row.label, row.indented ? style.indent : style.text),
@@ -236,9 +239,10 @@ export function drawsWorksheet(sheet: CustomerDrawSheet) {
     const approvedText = isPool ? `N(${approvedAt})` : approvedAt;
     const guard = (formula: string) => (isPool ? formula : `IF(COUNT(${approvedAt})=0,"",${formula})`);
     const limit = row.kind === 'line' && row.left === 'limit';
-    const unused = `ROUND(${spentText}${paidColumn ? `+N(${paidColumn}${at})` : ''},2)=0`;
+    const usedText = `${spentText}${paidColumn ? `+N(${paidColumn}${at})` : ''}`;
     const left: Worked | null = held ? null : {
-      formula: guard(limit ? `IF(${unused},${approvedAt},"")` : `ROUND(${approvedText}-${spentText}${paidText},2)`),
+      // The pool is guarded here too: with no amount entered it has no balance to state.
+      formula: `IF(COUNT(${approvedAt})=0,"",${limit ? `IF(ROUND(${usedText},2)=0,${approvedAt},"")` : `ROUND(${approvedAt}-${spentText}${paidText},2)`})`,
       cents: figure.left,
     };
     const final: Worked | null = held ? null : {
@@ -254,6 +258,8 @@ export function drawsWorksheet(sheet: CustomerDrawSheet) {
     figures[index] = {
       approved: row.approvedCents, draws, billed: billed?.cents ?? null, paid: row.ownerPaidCents,
       left: left?.cents ?? null, final: final?.cents ?? null, change: change?.cents ?? null,
+      jobLeft: held ? null : figure.jobLeft,
+      ...(isPool ? { unfundedTerm: `-IF(COUNT(${approvedAt})=0,${usedText},0)` } : {}),
     };
     const result = (column: string, worked: Worked | null, id: number) =>
       (worked ? formulaCell(`${column}${at}`, worked, id) : amountCell(`${column}${at}`, null, id));
@@ -277,17 +283,17 @@ export function drawsWorksheet(sheet: CustomerDrawSheet) {
     if (row.kind !== 'total') return;
     const at = rowNumber(index);
     const members = row.members.map((member) => ({ member, row: rows[member]!, figures: figures[member]!, at: rowNumber(member) }));
-    const sum = (column: string, of: typeof members, value: (figures: Figures) => number | null): Worked => ({
-      formula: of.length ? `ROUND(${over('SUM', ranges(column, of.map((member) => member.at), blank))},2)` : '0',
+    const sum = (column: string, of: typeof members, value: (figures: Figures) => number | null, term = ''): Worked => ({
+      formula: of.length ? `ROUND(${over('SUM', ranges(column, of.map((member) => member.at), blank))}${term},2)` : '0',
       cents: add(of.map((member) => value(member.figures))),
     });
     const moneyRows = members.filter((member) => member.row.kind === 'line' || member.row.kind === 'charge');
     const valued = members.filter((member) => member.row.kind === 'line' || member.row.kind === 'pool');
     const lines = members.filter((member) => member.row.kind === 'line');
     /** Blank while any line it covers is unknown, as on the sheet. */
-    const known = (column: string, value: (figures: Figures) => number | null): Worked | null => {
+    const known = (column: string, value: (figures: Figures) => number | null, term = ''): Worked | null => {
       if (held) return null;
-      const total = sum(column, valued, value);
+      const total = sum(column, valued, value, term);
       if (!lines.length) return total;
       const covered = ranges(column, lines.map((member) => member.at), blank);
       return {
@@ -304,7 +310,7 @@ export function drawsWorksheet(sheet: CustomerDrawSheet) {
       ...drawColumns.map((column, draw) => formulaCell(`${column}${at}`, sum(column, moneyRows, (value) => value.draws[draw] ?? null), style.totalMoney)),
       formulaCell(`${billedColumn}${at}`, sum(billedColumn, moneyRows, (value) => value.billed), style.totalMoney),
       ...(paidColumn ? [formulaCell(`${paidColumn}${at}`, sum(paidColumn, valued, (value) => value.paid), style.totalMoney)] : []),
-      result(leftColumn, known(leftColumn, (value) => value.left), style.totalMoney),
+      result(leftColumn, known(leftColumn, (value) => value.jobLeft, valued.map((member) => member.figures.unfundedTerm ?? '').join('')), style.totalMoney),
       result(finalColumn, known(finalColumn, (value) => value.final), style.totalMoney),
       result(changeColumn, known(changeColumn, (value) => value.change), style.totalChange),
     ];

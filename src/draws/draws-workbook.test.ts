@@ -598,3 +598,35 @@ test('a finished line carries no release note to the customer, and its release s
     assert.equal(cents(book.cells.get(at('Total, whole job', start))!.value), cents(was.cells.get(layout(was).at('Total, whole job', start))!.value), start);
   }
 });
+
+test('an unfunded Contingency amount starts with no Left of its own, while the whole job still counts its charges and owner purchases', async () => {
+  const funded = paperCommands(syntheticDrawBook(0), [
+    { type: 'create_draft', drawId: 'one' }, bill('one', 'ln-walls', 600_000),
+    { type: 'add_contingency_row', drawId: 'one', row: { rowId: 'reserve', description: 'Extra footing', amountCents: 20_000, taxable: true, attributedLineId: null, costCode: null } },
+  ], authorization);
+  funded.customerDraws = [ownerPurchase(null, 3_000)];
+  // The commands refuse a charge on an unfunded pool, but a saved draft can carry one; it only blocks issuing.
+  const source = structuredClone(funded);
+  source.contingency.fundedCents = null;
+  const book = await open(project(source));
+  assertCachedValuesHold(book);
+  assertMatchesSheet(source, book);
+  const pool = 'Contingency amount';
+  const whole = 'Total, whole job';
+  const approved = layout(book).at(pool, 'Approved');
+  assert.deepEqual(written(book, pool), [null, 20_000, 20_000]);
+  assert.deepEqual(written(book, whole), [3_677_000, 4_320_000, 20_000]);
+
+  // Entering an amount in the file, zero included, gives the pool the balance that amount would leave.
+  const zero = recalculate(book, { [approved]: 0 });
+  assert.deepEqual(written(book, pool, zero), [-23_000, 20_000, 20_000]);
+  assert.deepEqual(written(book, whole, zero), [3_677_000, 4_320_000, 20_000]);
+  const entered = recalculate(book, { [approved]: 5000 });
+  const was = await open(project(funded));
+  for (const label of [pool, whole]) assert.deepEqual(written(book, label, entered), written(was, label), label);
+  assert.deepEqual(written(was, pool), [477_000, 500_000, 0]);
+
+  // A pool funded at zero is a known amount, so its balance shows.
+  source.contingency.fundedCents = 0;
+  assert.deepEqual(written(await open(project(source)), pool), [-23_000, 20_000, 20_000]);
+});

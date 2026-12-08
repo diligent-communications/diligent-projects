@@ -60,17 +60,19 @@ export type CustomerDrawSheetResult = { ok: true; sheet: CustomerDrawSheet } | {
 /**
  * The Left, Projected final and Over (under) a line or the Contingency amount starts at, in cents. The writer's cached
  * values and the check against the ledger both use this. `chargeCents` is every Contingency charge row, which is what
- * spends the pool. Null is a blank cell.
+ * spends the pool. Null is a blank cell. `jobLeft` is what the row adds to the whole job's Left.
  */
 export function rowFigures(row: Extract<CustomerDrawRow, { kind: 'line' | 'pool' }>, chargeCents: number) {
   // An unfunded pool counts as nothing; an unknown line amount stays unknown.
   const approved = row.kind === 'pool' ? row.approvedCents ?? 0 : row.approvedCents;
-  if (approved === null) return { left: null, final: null, change: null };
+  if (approved === null) return { left: null, jobLeft: null, final: null, change: null };
   const spent = row.kind === 'pool' ? chargeCents : checkedSum(row.draws.map((cents) => cents ?? 0));
   const used = spent + (row.ownerPaidCents ?? 0);
   const final = Math.max(approved, spent);
-  const left = row.kind === 'line' && row.left === 'limit' ? (used === 0 ? approved : null) : approved - used;
-  return { left, final, change: final - approved };
+  const jobLeft = row.kind === 'line' && row.left === 'limit' ? (used === 0 ? approved : null) : approved - used;
+  // An unfunded pool has no balance of its own to show, but what it has spent still comes off the whole job.
+  const left = row.kind === 'pool' && row.approvedCents === null ? null : jobLeft;
+  return { left, jobLeft, final, change: final - approved };
 }
 
 export const mismatchReason = 'The Draw figures could not be matched line for line, so no workbook was made.';
@@ -273,6 +275,6 @@ function reconcileBalances(
   if (!sameScope) return;
   const whole = wholeJobFigures(book, lines);
   match(sumKnown(worked.map(({ final }) => final)), whole.finalCents);
-  const left = sumKnown(worked.map((figures) => figures.left));
+  const left = sumKnown(worked.map((figures) => figures.jobLeft));
   if (left !== null) match(left, whole.leftCents);
 }
