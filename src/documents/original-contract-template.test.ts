@@ -1017,3 +1017,463 @@ test('composeContractPacket validates v1 legacy and v2 versioned allowance discl
     (error: unknown) => error instanceof ContractCompositionError && error.code === 'proposal_mismatch',
   );
 });
+
+/** Strict XML 1.0 well-formedness check for DOCX ZIP parts (catches unescaped &, <, bad nesting, duplicate attrs). */
+function assertWellFormedXml(xml: string, partName: string): void {
+  const entityPattern = /^&(amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);/;
+  let pos = 0;
+  if (xml.startsWith('<?xml')) {
+    const endDecl = xml.indexOf('?>');
+    assert.ok(endDecl > 0, `${partName}: unterminated XML declaration`);
+    pos = endDecl + 2;
+  }
+  const stack: string[] = [];
+  let rootCount = 0;
+  const checkText = (text: string, inAttr: boolean) => {
+    for (let i = 0; i < text.length; i += 1) {
+      const ch = text[i]!;
+      const code = text.charCodeAt(i);
+      assert.ok(
+        code === 0x09 || code === 0x0a || code === 0x0d || code >= 0x20,
+        `${partName}: forbidden XML 1.0 control character U+${code.toString(16)}`,
+      );
+      if (ch === '<') assert.fail(`${partName}: unescaped "<" in ${inAttr ? 'attribute' : 'text'}`);
+      if (ch === '&') {
+        assert.ok(entityPattern.test(text.slice(i)), `${partName}: unescaped "&" near ${JSON.stringify(text.slice(i, i + 24))}`);
+      }
+    }
+  };
+  while (pos < xml.length) {
+    const lt = xml.indexOf('<', pos);
+    if (lt < 0) {
+      const trailing = xml.slice(pos);
+      if (stack.length === 0) assert.equal(trailing.trim(), '', `${partName}: unexpected trailing text outside root`);
+      else checkText(trailing, false);
+      break;
+    }
+    if (lt > pos) {
+      const text = xml.slice(pos, lt);
+      if (stack.length === 0) assert.equal(text.trim(), '', `${partName}: unexpected character data outside root`);
+      else checkText(text, false);
+    }
+    if (xml.startsWith('<!--', lt)) {
+      const end = xml.indexOf('-->', lt + 4);
+      assert.ok(end > 0, `${partName}: unterminated comment`);
+      assert.equal(xml.slice(lt + 4, end).includes('--'), false, `${partName}: "--" forbidden inside comment`);
+      pos = end + 3;
+      continue;
+    }
+    if (xml.startsWith('<?', lt)) {
+      const end = xml.indexOf('?>', lt + 2);
+      assert.ok(end > 0, `${partName}: unterminated processing instruction`);
+      pos = end + 2;
+      continue;
+    }
+    if (xml[lt + 1] === '/') {
+      const gt = xml.indexOf('>', lt + 2);
+      assert.ok(gt > 0, `${partName}: unterminated closing tag`);
+      const name = xml.slice(lt + 2, gt).trim();
+      const expected = stack.pop();
+      assert.equal(name, expected, `${partName}: mismatched closing tag </${name}> (expected </${expected ?? 'none'}>)`);
+      pos = gt + 1;
+      continue;
+    }
+    const nameMatch = /^<([A-Za-z_][A-Za-z0-9_.:-]*)/.exec(xml.slice(lt));
+    assert.ok(nameMatch, `${partName}: invalid start tag near ${JSON.stringify(xml.slice(lt, lt + 24))}`);
+    const tagName = nameMatch[1]!;
+    if (stack.length === 0) rootCount += 1;
+    let cur = lt + 1 + tagName.length;
+    const seenAttrs = new Set<string>();
+    let selfClosing = false;
+    while (cur < xml.length) {
+      while (cur < xml.length && /\s/.test(xml[cur]!)) cur += 1;
+      if (xml[cur] === '>') {
+        cur += 1;
+        break;
+      }
+      if (xml[cur] === '/' && xml[cur + 1] === '>') {
+        selfClosing = true;
+        cur += 2;
+        break;
+      }
+      const attrMatch = /^([A-Za-z_][A-Za-z0-9_.:-]*)\s*=\s*(["'])/.exec(xml.slice(cur));
+      assert.ok(attrMatch, `${partName}: malformed attribute on <${tagName}> near ${JSON.stringify(xml.slice(cur, cur + 24))}`);
+      const attrName = attrMatch[1]!;
+      const quote = attrMatch[2]!;
+      assert.equal(seenAttrs.has(attrName), false, `${partName}: duplicate attribute "${attrName}" on <${tagName}>`);
+      seenAttrs.add(attrName);
+      const valStart = cur + attrMatch[0]!.length;
+      const valEnd = xml.indexOf(quote, valStart);
+      assert.ok(valEnd >= valStart, `${partName}: unterminated attribute "${attrName}" on <${tagName}>`);
+      checkText(xml.slice(valStart, valEnd), true);
+      cur = valEnd + 1;
+    }
+    if (!selfClosing) stack.push(tagName);
+    pos = cur;
+  }
+  assert.equal(stack.length, 0, `${partName}: unclosed elements ${stack.join(', ')}`);
+  assert.equal(rootCount, 1, `${partName}: expected exactly 1 root element, got ${rootCount}`);
+}
+
+function assertDocxXmlWellFormed(docxBytes: Uint8Array): string[] {
+  const parts = readDocxZip(docxBytes);
+  const names: string[] = [];
+  for (const part of parts) {
+    const content = new TextDecoder('utf-8', { fatal: true }).decode(extractZipPart(part, docxCodecs));
+    assertWellFormedXml(content, part.name);
+    names.push(part.name);
+  }
+  return names;
+}
+
+test('repeating-row derived key collisions fail closed before any values are used across slots, sample rows, overflow rows, and non-repeating keys', () => {
+  const buildMinimalDocx = (rows: readonly string[]) => {
+    const docXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+<w:p><w:r><w:t>Revision [[R1]]</w:t></w:r></w:p>
+<w:tbl>
+  <w:tr><w:tc><w:p><w:r><w:t>Col 1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Col 2</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Direct</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Markup</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Pretax</w:t></w:r></w:p></w:tc></w:tr>
+  ${rows.join('\n  ')}
+</w:tbl>
+</w:body></w:document>`;
+    return createDocxZip([
+      { name: '[Content_Types].xml', content: '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>' },
+      { name: 'word/document.xml', content: docXml },
+    ], docxCodecs);
+  };
+
+  const singleRowDocx = buildMinimalDocx([
+    '<w:tr><w:tc><w:p><w:r><w:t>[[T1]]</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>[[T2]]</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>$[[T3]]</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>[[T4]]</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>$[[T5]]</w:t></w:r></w:p></w:tc></w:tr>',
+  ]);
+  const singleSha = createHash('sha256').update(singleRowDocx).digest('hex');
+
+  // 1. Reviewer Note 1 exact pattern: 1 sample row without repeatKeyTemplate with keys a1.c1 and a1.c2.
+  //    Row 2 slot 0 would derive "a1.c2", colliding with row 1 slot 1 ("a1.c2").
+  const collidingAllowancePinRaw: OriginalContractTemplatePin = {
+    schema: originalContractPinSchema,
+    templateId: 'colliding-explicit-pin',
+    templateSha256: singleSha,
+    templateByteLength: singleRowDocx.byteLength,
+    bodyParagraphs: 1,
+    tables: 1,
+    places: 6,
+    fields: [
+      { loc: 'P0#0', paragraphInCell: 0, token: '[[R1]]', dollarPrefixed: false, key: 'meta.rev', cls: 'calculated', source: 'acceptance.revision' },
+      { loc: 'T0.r1.c0#0', paragraphInCell: 0, token: '[[T1]]', dollarPrefixed: false, key: 'a1.c1', cls: 'explicit_input', source: 'allowance.row.label', repeatGroup: 'allowance', repeatIndex: 1 },
+      { loc: 'T0.r1.c1#0', paragraphInCell: 0, token: '[[T2]]', dollarPrefixed: false, key: 'a1.c2', cls: 'explicit_input', source: 'allowance.row.basis', repeatGroup: 'allowance', repeatIndex: 1 },
+      { loc: 'T0.r1.c2#0', paragraphInCell: 0, token: '[[T3]]', dollarPrefixed: true, key: 'a1.direct', cls: 'calculated', source: 'allowance.row.directCost', repeatGroup: 'allowance', repeatIndex: 1 },
+      { loc: 'T0.r1.c3#0', paragraphInCell: 0, token: '[[T4]]', dollarPrefixed: false, key: 'a1.markup', cls: 'explicit_input', source: 'allowance.row.markup', repeatGroup: 'allowance', repeatIndex: 1 },
+      { loc: 'T0.r1.c4#0', paragraphInCell: 0, token: '[[T5]]', dollarPrefixed: true, key: 'a1.pretax', cls: 'calculated', source: 'allowance.row.pretax', repeatGroup: 'allowance', repeatIndex: 1 },
+    ],
+  };
+  assert.throws(
+    () => validateOriginalTemplatePin(collidingAllowancePinRaw),
+    (error: unknown) => error instanceof OriginalTemplateError && error.code === 'template_pin_invalid' && /a1\.c2/.test(error.message),
+  );
+
+  // Even if validateOriginalTemplatePin is bypassed, resolveOriginalTemplatePlaces fails closed with
+  // template_pin_invalid BEFORE checking lockedSourceKeys or resolving any values.
+  const twoAllowances = buildSyntheticEstimate({ categoriesCount: 1, allowancesCount: 2 });
+  assert.throws(
+    () => resolveOriginalTemplatePlaces({
+      pin: collidingAllowancePinRaw,
+      accepted: twoAllowances.accepted,
+      acceptedSnapshot: twoAllowances.snapshot,
+      proposal: twoAllowances.proposal,
+      business: syntheticContractBusiness,
+      acceptedDate: '2026-12-05',
+      generationDate: '2026-12-05',
+      explicitInputs: { 'meta.rev': '999', 'a1.c1': 'R1S0', 'a1.c2': 'R1S1', 'a1.markup': '20%', 'a2.c2': 'R2S1', 'a2.markup': '15%' },
+      cancellationNoticeApplies: false,
+    }),
+    (error: unknown) => error instanceof OriginalTemplateError && error.code === 'template_pin_invalid',
+  );
+
+  // 2. Calculated SOV collision (s1.c1 / s1.c2, 1 sample row, no repeatKeyTemplate) fails closed at both layers.
+  const sovDocXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+<w:p><w:r><w:t>Revision [[R1]]</w:t></w:r></w:p>
+<w:tbl>
+  <w:tr><w:tc><w:p><w:r><w:t>Cat</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Amt</w:t></w:r></w:p></w:tc></w:tr>
+  <w:tr><w:tc><w:p><w:r><w:t>[[S1]]</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>$[[S2]]</w:t></w:r></w:p></w:tc></w:tr>
+</w:tbl>
+</w:body></w:document>`;
+  const sovDocx = createDocxZip([
+    { name: '[Content_Types].xml', content: '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>' },
+    { name: 'word/document.xml', content: sovDocXml },
+  ], docxCodecs);
+  const collidingSovPinRaw: OriginalContractTemplatePin = {
+    schema: originalContractPinSchema,
+    templateId: 'colliding-sov-pin',
+    templateSha256: createHash('sha256').update(sovDocx).digest('hex'),
+    templateByteLength: sovDocx.byteLength,
+    bodyParagraphs: 1,
+    tables: 1,
+    places: 3,
+    fields: [
+      { loc: 'P0#0', paragraphInCell: 0, token: '[[R1]]', dollarPrefixed: false, key: 'meta.rev', cls: 'calculated', source: 'acceptance.revision' },
+      { loc: 'T0.r1.c0#0', paragraphInCell: 0, token: '[[S1]]', dollarPrefixed: false, key: 's1.c1', cls: 'calculated', source: 'sov.row.label', repeatGroup: 'sov', repeatIndex: 1 },
+      { loc: 'T0.r1.c1#0', paragraphInCell: 0, token: '[[S2]]', dollarPrefixed: true, key: 's1.c2', cls: 'calculated', source: 'sov.row.pretax', repeatGroup: 'sov', repeatIndex: 1 },
+    ],
+  };
+  assert.throws(
+    () => validateOriginalTemplatePin(collidingSovPinRaw),
+    (error: unknown) => error instanceof OriginalTemplateError && error.code === 'template_pin_invalid' && /s1\.c2/.test(error.message),
+  );
+  const twoCats = buildSyntheticEstimate({ categoriesCount: 2, allowancesCount: 0 });
+  assert.throws(
+    () => resolveOriginalTemplatePlaces({
+      pin: collidingSovPinRaw,
+      accepted: twoCats.accepted,
+      acceptedSnapshot: twoCats.snapshot,
+      proposal: twoCats.proposal,
+      business: syntheticContractBusiness,
+      acceptedDate: '2026-12-05',
+      generationDate: '2026-12-05',
+      cancellationNoticeApplies: false,
+    }),
+    (error: unknown) => error instanceof OriginalTemplateError && error.code === 'template_pin_invalid',
+  );
+
+  // 3. Cross-sample-row duplicate keys (sample row 1 and row 2 reusing a key), duplicate repeatKeyTemplate across slots,
+  //    higher-row sample collision (a1.c1 / a1.c3), and repeating-vs-non-repeating key collision all fail closed.
+  const twoRowDocx = buildMinimalDocx([
+    '<w:tr><w:tc><w:p><w:r><w:t>[[T1]]</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>[[T2]]</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>$[[T3]]</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>[[T4]]</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>$[[T5]]</w:t></w:r></w:p></w:tc></w:tr>',
+    '<w:tr><w:tc><w:p><w:r><w:t>[[U1]]</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>[[U2]]</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>$[[U3]]</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>[[U4]]</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>$[[U5]]</w:t></w:r></w:p></w:tc></w:tr>',
+  ]);
+  const twoRowSha = createHash('sha256').update(twoRowDocx).digest('hex');
+  assert.throws(
+    () => validateOriginalTemplatePin({
+      schema: originalContractPinSchema,
+      templateSha256: twoRowSha,
+      bodyParagraphs: 1,
+      tables: 1,
+      places: 5,
+      fields: [
+        { loc: 'P0#0', paragraphInCell: 0, token: '[[R1]]', dollarPrefixed: false, key: 'meta.rev', cls: 'calculated', source: 'acceptance.revision' },
+        { loc: 'T0.r1.c0#0', paragraphInCell: 0, token: '[[T1]]', dollarPrefixed: false, key: 'dup.item', cls: 'explicit_input', source: 'allowance.row.label', repeatGroup: 'allowance', repeatIndex: 1 },
+        { loc: 'T0.r1.c4#0', paragraphInCell: 0, token: '[[T5]]', dollarPrefixed: true, key: 'alw.1.pretax', cls: 'calculated', source: 'allowance.row.pretax', repeatGroup: 'allowance', repeatIndex: 1 },
+        { loc: 'T0.r2.c0#0', paragraphInCell: 0, token: '[[U1]]', dollarPrefixed: false, key: 'dup.item', cls: 'explicit_input', source: 'allowance.row.label', repeatGroup: 'allowance', repeatIndex: 2 },
+        { loc: 'T0.r2.c4#0', paragraphInCell: 0, token: '[[U5]]', dollarPrefixed: true, key: 'alw.2.pretax', cls: 'calculated', source: 'allowance.row.pretax', repeatGroup: 'allowance', repeatIndex: 2 },
+      ],
+    }),
+    (error: unknown) => error instanceof OriginalTemplateError && error.code === 'template_pin_invalid' && /dup\.item/.test(error.message),
+  );
+
+  // Duplicate repeatKeyTemplate across two slots on the same row.
+  assert.throws(
+    () => validateOriginalTemplatePin({
+      ...collidingAllowancePinRaw,
+      fields: collidingAllowancePinRaw.fields.map((field) => (
+        field.key === 'a1.c1' || field.key === 'a1.c2'
+          ? { ...field, repeatKeyTemplate: 'alw.{n}.shared' }
+          : field
+      )),
+    }),
+    (error: unknown) => error instanceof OriginalTemplateError && error.code === 'template_pin_invalid' && /alw\.2\.shared/.test(error.message),
+  );
+
+  // Higher-row collision against sample row (a1.c1 vs a1.c3 collides at row 3).
+  assert.throws(
+    () => validateOriginalTemplatePin({
+      ...collidingAllowancePinRaw,
+      fields: collidingAllowancePinRaw.fields.map((field) => (
+        field.key === 'a1.c2' ? { ...field, key: 'a1.c3' } : field
+      )),
+    }),
+    (error: unknown) => error instanceof OriginalTemplateError && error.code === 'template_pin_invalid' && /a1\.c3/.test(error.message),
+  );
+
+  // Repeating overflow key colliding with a non-repeating field key.
+  assert.throws(
+    () => validateOriginalTemplatePin({
+      ...collidingSovPinRaw,
+      fields: [
+        { loc: 'P0#0', paragraphInCell: 0, token: '[[R1]]', dollarPrefixed: false, key: 'sov.2.label', cls: 'calculated', source: 'acceptance.revision' },
+        { loc: 'T0.r1.c0#0', paragraphInCell: 0, token: '[[S1]]', dollarPrefixed: false, key: 'sov.1.label', cls: 'calculated', source: 'sov.row.label', repeatGroup: 'sov', repeatIndex: 1 },
+        { loc: 'T0.r1.c1#0', paragraphInCell: 0, token: '[[S2]]', dollarPrefixed: true, key: 'sov.1.pretax', cls: 'calculated', source: 'sov.row.pretax', repeatGroup: 'sov', repeatIndex: 1 },
+      ],
+    }),
+    (error: unknown) => error instanceof OriginalTemplateError && error.code === 'template_pin_invalid' && /sov\.2\.label/.test(error.message),
+  );
+
+  // High-row runtime-only collision between distinct templates (`a{n}1` at row 11 === `a1{n}` at row 11 => `a111`).
+  const highRowPin = validateOriginalTemplatePin({
+    ...collidingSovPinRaw,
+    fields: [
+      { loc: 'P0#0', paragraphInCell: 0, token: '[[R1]]', dollarPrefixed: false, key: 'meta.rev', cls: 'calculated', source: 'acceptance.revision' },
+      { loc: 'T0.r1.c0#0', paragraphInCell: 0, token: '[[S1]]', dollarPrefixed: false, key: 'k0', cls: 'calculated', source: 'sov.row.label', repeatGroup: 'sov', repeatIndex: 1, repeatKeyTemplate: 'a{n}1' },
+      { loc: 'T0.r1.c1#0', paragraphInCell: 0, token: '[[S2]]', dollarPrefixed: true, key: 'k1', cls: 'calculated', source: 'sov.row.pretax', repeatGroup: 'sov', repeatIndex: 1, repeatKeyTemplate: 'a1{n}' },
+    ],
+  });
+  const elevenCats = buildSyntheticEstimate({ categoriesCount: 11, allowancesCount: 0 });
+  assert.throws(
+    () => resolveOriginalTemplatePlaces({
+      pin: highRowPin,
+      accepted: elevenCats.accepted,
+      acceptedSnapshot: elevenCats.snapshot,
+      proposal: elevenCats.proposal,
+      business: syntheticContractBusiness,
+      acceptedDate: '2026-12-05',
+      generationDate: '2026-12-05',
+      cancellationNoticeApplies: false,
+    }),
+    (error: unknown) => error instanceof OriginalTemplateError && error.code === 'template_pin_invalid' && /a111/.test(error.message),
+  );
+
+  // 4. Positive controls: legitimate explicit repeatKeyTemplate, legacy allowanceBasisKeyTemplate, and non-colliding
+  //    legacy/manual templates WITHOUT repeatKeyTemplate continue working cleanly across sample and overflow rows.
+  const fixedWithTemplates = validateOriginalTemplatePin({
+    ...collidingAllowancePinRaw,
+    fields: collidingAllowancePinRaw.fields.map((field) => {
+      if (field.key === 'a1.c1') return { ...field, repeatKeyTemplate: 'a{n}.c1' };
+      if (field.key === 'a1.c2') return { ...field, repeatKeyTemplate: 'a{n}.c2' };
+      return field;
+    }),
+  });
+  const explicitOk = resolveOriginalTemplatePlaces({
+    pin: fixedWithTemplates,
+    accepted: twoAllowances.accepted,
+    acceptedSnapshot: twoAllowances.snapshot,
+    proposal: twoAllowances.proposal,
+    business: syntheticContractBusiness,
+    acceptedDate: '2026-12-05',
+    generationDate: '2026-12-05',
+    explicitInputs: {
+      'a1.c1': 'Row 1 Label',
+      'a1.c2': 'Row 1 Basis',
+      'a1.markup': '20%',
+      'a2.c1': 'Row 2 Label',
+      'a2.c2': 'Row 2 Basis',
+      'a2.markup': '15%',
+    },
+    cancellationNoticeApplies: false,
+  });
+  assert.equal(explicitOk.customerReady, true, explicitOk.issues.join('; '));
+  assert.equal(explicitOk.prefills.length, 6, 'All 6 typed entries across 2 rows x 3 explicit slots stay distinct');
+  const explicitFilled = fillOriginalContractDocx(singleRowDocx, fixedWithTemplates, explicitOk, docxCodecs);
+  assertDocxXmlWellFormed(explicitFilled.docxBytes);
+  const explicitXml = readDocumentXml(explicitFilled.docxBytes);
+  assert.match(explicitXml, /Row 1 Label<\/w:t><\/w:r><\/w:p><\/w:tc><w:tc><w:p><w:r><w:t>Row 1 Basis/);
+  assert.match(explicitXml, /Row 2 Label<\/w:t><\/w:r><\/w:p><\/w:tc><w:tc><w:p><w:r><w:t>Row 2 Basis/);
+
+  // Legacy allowanceBasisKeyTemplate (single explicit_input per allowance row + calculated directCost/pretax without repeatKeyTemplate).
+  const legacyBasisDocXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+<w:p><w:r><w:t>Revision [[R1]]</w:t></w:r></w:p>
+<w:tbl>
+  <w:tr><w:tc><w:p><w:r><w:t>Basis</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Direct</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Pretax</w:t></w:r></w:p></w:tc></w:tr>
+  <w:tr><w:tc><w:p><w:r><w:t>[[B1]]</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>$[[D1]]</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>$[[P1]]</w:t></w:r></w:p></w:tc></w:tr>
+</w:tbl>
+</w:body></w:document>`;
+  const legacyBasisDocx = createDocxZip([
+    { name: '[Content_Types].xml', content: '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>' },
+    { name: 'word/document.xml', content: legacyBasisDocXml },
+  ], docxCodecs);
+  const legacyBasisPin = validateOriginalTemplatePin({
+    schema: originalContractPinSchema,
+    templateId: 'legacy-basis-pin',
+    templateSha256: createHash('sha256').update(legacyBasisDocx).digest('hex'),
+    templateByteLength: legacyBasisDocx.byteLength,
+    bodyParagraphs: 1,
+    tables: 1,
+    places: 4,
+    allowanceBasisKeyTemplate: 'allowances.{n}.description',
+    fields: [
+      { loc: 'P0#0', paragraphInCell: 0, token: '[[R1]]', dollarPrefixed: false, key: 'meta.rev', cls: 'calculated', source: 'acceptance.revision' },
+      { loc: 'T0.r1.c0#0', paragraphInCell: 0, token: '[[B1]]', dollarPrefixed: false, key: 'allowances.1.description', cls: 'explicit_input', source: 'allowance.row.basis', repeatGroup: 'allowance', repeatIndex: 1 },
+      { loc: 'T0.r1.c1#0', paragraphInCell: 0, token: '[[D1]]', dollarPrefixed: true, key: 'allowances.direct', cls: 'calculated', source: 'allowance.row.directCost', repeatGroup: 'allowance', repeatIndex: 1 },
+      { loc: 'T0.r1.c2#0', paragraphInCell: 0, token: '[[P1]]', dollarPrefixed: true, key: 'allowances.pretax', cls: 'calculated', source: 'allowance.row.pretax', repeatGroup: 'allowance', repeatIndex: 1 },
+    ],
+  });
+  const legacyBasisReport = resolveOriginalTemplatePlaces({
+    pin: legacyBasisPin,
+    accepted: twoAllowances.accepted,
+    acceptedSnapshot: twoAllowances.snapshot,
+    proposal: twoAllowances.proposal,
+    business: syntheticContractBusiness,
+    acceptedDate: '2026-12-05',
+    generationDate: '2026-12-05',
+    explicitInputs: {
+      'allowances.1.description': 'Tile supply & delivery',
+      'allowances.2.description': 'Lighting fixtures supply',
+    },
+    cancellationNoticeApplies: false,
+  });
+  assert.equal(legacyBasisReport.customerReady, true, legacyBasisReport.issues.join('; '));
+  const legacyBasisFilled = fillOriginalContractDocx(legacyBasisDocx, legacyBasisPin, legacyBasisReport, docxCodecs);
+  assertDocxXmlWellFormed(legacyBasisFilled.docxBytes);
+  const legacyBasisXml = readDocumentXml(legacyBasisFilled.docxBytes);
+  assert.match(legacyBasisXml, /Tile supply &amp; delivery/);
+  assert.match(legacyBasisXml, /Lighting fixtures supply/);
+
+  // Non-colliding manual 1-sample-row SOV pin without repeatKeyTemplate (`sov.label` / `sov.pretax` fallback `[n]`).
+  const manualSovPin = validateOriginalTemplatePin({
+    ...collidingSovPinRaw,
+    fields: [
+      { loc: 'P0#0', paragraphInCell: 0, token: '[[R1]]', dollarPrefixed: false, key: 'meta.rev', cls: 'calculated', source: 'acceptance.revision' },
+      { loc: 'T0.r1.c0#0', paragraphInCell: 0, token: '[[S1]]', dollarPrefixed: false, key: 'sov.label', cls: 'calculated', source: 'sov.row.label', repeatGroup: 'sov', repeatIndex: 1 },
+      { loc: 'T0.r1.c1#0', paragraphInCell: 0, token: '[[S2]]', dollarPrefixed: true, key: 'sov.pretax', cls: 'calculated', source: 'sov.row.pretax', repeatGroup: 'sov', repeatIndex: 1 },
+    ],
+  });
+  const manualSovReport = resolveOriginalTemplatePlaces({
+    pin: manualSovPin,
+    accepted: twoCats.accepted,
+    acceptedSnapshot: twoCats.snapshot,
+    proposal: twoCats.proposal,
+    business: syntheticContractBusiness,
+    acceptedDate: '2026-12-05',
+    generationDate: '2026-12-05',
+    cancellationNoticeApplies: false,
+  });
+  assert.equal(manualSovReport.customerReady, true, manualSovReport.issues.join('; '));
+  const manualSovFilled = fillOriginalContractDocx(sovDocx, manualSovPin, manualSovReport, docxCodecs);
+  assertDocxXmlWellFormed(manualSovFilled.docxBytes);
+});
+
+test('in-repo synthetic fixture DOCX and filled DOCX outputs are well-formed XML across all ZIP parts', () => {
+  // Confirm the strict XML parser itself catches the exact unescaped-& defect that broke the original fixture.
+  assert.throws(
+    () => assertWellFormedXml('<w:t>Scope & Responsibility</w:t>', 'unescaped-amp-check'),
+    /unescaped "&"/,
+  );
+
+  const { docxBytes, pin } = syntheticOriginalContractTemplate();
+  const rawParts = assertDocxXmlWellFormed(docxBytes);
+  assert.deepEqual(rawParts, [
+    '[Content_Types].xml',
+    '_rels/.rels',
+    'word/_rels/document.xml.rels',
+    'word/styles.xml',
+    'word/footer1.xml',
+    'word/document.xml',
+  ]);
+
+  const { snapshot, accepted, proposal } = buildSyntheticEstimate({ categoriesCount: 3, allowancesCount: 3 });
+  const report = resolveOriginalTemplatePlaces({
+    pin,
+    accepted,
+    acceptedSnapshot: snapshot,
+    proposal,
+    business: syntheticContractBusiness,
+    acceptedDate: '2026-12-05',
+    generationDate: '2026-12-05',
+    explicitInputs: syntheticExplicitInputs({
+      'client.name': 'Alder & Creek <Sample>',
+      'allowances.row1.item': '900.1 Tile & Stone',
+      'allowances.row1.scope': 'Materials & delivery (<200 sqft)',
+      'allowances.row1.markup': '20%',
+      'allowances.row2.item': '900.2 Fixtures > Lighting',
+      'allowances.row2.scope': 'Supply & install',
+      'allowances.row2.markup': '15%',
+      'allowances.row3.item': '900.3 Hardware & Trim',
+      'allowances.row3.scope': 'Overflow row: pulls & hinges',
+      'allowances.row3.markup': '20%',
+    }),
+    cancellationNoticeApplies: false,
+  });
+  assert.equal(report.customerReady, true, report.issues.join('; '));
+  const filled = fillOriginalContractDocx(docxBytes, pin, report, docxCodecs);
+  const filledParts = assertDocxXmlWellFormed(filled.docxBytes);
+  assert.deepEqual(filledParts, rawParts);
+});

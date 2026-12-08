@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { inflateRawSync, inflateSync } from 'node:zlib';
+import { deflateRawSync, inflateRawSync, inflateSync } from 'node:zlib';
 import { pinSyntheticNoticeForm } from '../checks/approved-form-fixture.ts';
 import { syntheticContractBusiness, syntheticContractWording } from '../checks/contract-paper-fixture.ts';
 import {
@@ -15,7 +15,8 @@ import {
   syntheticZeroAllowanceInputs,
 } from '../checks/contract-template-fixture.ts';
 import type { ContractPacketDocument } from '../src/documents/contract-packet.ts';
-import { extractZipPart, readDocxZip } from '../src/documents/docx-zip.ts';
+import { createDocxZip, extractZipPart, readDocxZip } from '../src/documents/docx-zip.ts';
+import { originalContractPinSchema } from '../src/documents/original-contract-template.ts';
 import type { PaperFile } from '../src/documents/paper.ts';
 import { PdfFile, type PdfValue } from '../src/documents/pdf-page-import.ts';
 import {
@@ -792,4 +793,169 @@ test('versioned allowance disclosure preserves legacy accepted v1 proposals whil
   writeFileSync(metaPathE, `${JSON.stringify(rawMetaE)}\n`);
   // Even before provenance check, previewDigest mismatch catches tampering in paper-store; also verify direct composeContractPacket provenance check!
   refused(call('paper.contract', { jobId: 'JOB-TAMPER-V2', preview: true }), 'paper_file_damaged', 500);
+});
+
+test('runtime template load and paper.contract fail closed on repeating-row derived key collisions with zero disk writes', (t) => {
+  const { call, directory } = setupJob(t, { loadTerms: true });
+  const docxCodecs = {
+    deflateRaw: (bytes: Uint8Array) => new Uint8Array(deflateRawSync(bytes)),
+  };
+  const docXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    + '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>'
+    + '<w:p><w:r><w:t>Revision [[R1]]</w:t></w:r></w:p>'
+    + '<w:tbl>'
+    + '<w:tr><w:tc><w:p><w:r><w:t>Slot 1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Slot 2</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Direct</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Markup</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Pretax</w:t></w:r></w:p></w:tc></w:tr>'
+    + '<w:tr><w:tc><w:p><w:r><w:t>[[T1]]</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>[[T2]]</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>$[[T3]]</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>[[T4]]</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>$[[T5]]</w:t></w:r></w:p></w:tc></w:tr>'
+    + '</w:tbl></w:body></w:document>';
+  const docxBytes = createDocxZip([
+    { name: '[Content_Types].xml', content: '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>' },
+    { name: 'word/document.xml', content: docXml },
+  ], docxCodecs);
+  const docxBase64 = Buffer.from(docxBytes).toString('base64');
+
+  // 1. Colliding single-sample-row pin (a1.c1 / a1.c2 without repeatKeyTemplate) is refused at load time with zero disk writes.
+  const collidingPin = {
+    schema: originalContractPinSchema,
+    templateId: 'colliding-runtime-pin',
+    templateSha256: sha(docxBytes),
+    templateByteLength: docxBytes.byteLength,
+    bodyParagraphs: 1,
+    tables: 1,
+    places: 6,
+    fields: [
+      { loc: 'P0#0', paragraphInCell: 0, token: '[[R1]]', dollarPrefixed: false, key: 'meta.rev', cls: 'calculated', source: 'acceptance.revision' },
+      { loc: 'T0.r1.c0#0', paragraphInCell: 0, token: '[[T1]]', dollarPrefixed: false, key: 'a1.c1', cls: 'explicit_input', source: 'allowance.row.label', repeatGroup: 'allowance', repeatIndex: 1 },
+      { loc: 'T0.r1.c1#0', paragraphInCell: 0, token: '[[T2]]', dollarPrefixed: false, key: 'a1.c2', cls: 'explicit_input', source: 'allowance.row.basis', repeatGroup: 'allowance', repeatIndex: 1 },
+      { loc: 'T0.r1.c2#0', paragraphInCell: 0, token: '[[T3]]', dollarPrefixed: true, key: 'a1.direct', cls: 'calculated', source: 'allowance.row.directCost', repeatGroup: 'allowance', repeatIndex: 1 },
+      { loc: 'T0.r1.c3#0', paragraphInCell: 0, token: '[[T4]]', dollarPrefixed: false, key: 'a1.markup', cls: 'explicit_input', source: 'allowance.row.markup', repeatGroup: 'allowance', repeatIndex: 1 },
+      { loc: 'T0.r1.c4#0', paragraphInCell: 0, token: '[[T5]]', dollarPrefixed: true, key: 'a1.pretax', cls: 'calculated', source: 'allowance.row.pretax', repeatGroup: 'allowance', repeatIndex: 1 },
+    ],
+  };
+  const diskBefore = snapshotDataDir(directory);
+  const loadErr = refused(
+    call('documents.load_contract_template', { templateId: 'colliding-runtime-pin', pin: collidingPin, docxBase64 }),
+    'contract_template_unverified',
+    422,
+  );
+  assert.equal(loadErr.details?.reason, 'template_pin_invalid');
+  assert.deepEqual(snapshotDataDir(directory), diskBefore, 'Refused colliding pin writes nothing to disk');
+
+  // 2. Same sample keys with explicit repeatKeyTemplate load cleanly and fill overflow rows with distinct typed entries.
+  const safePin = {
+    ...collidingPin,
+    templateId: 'explicit-template-runtime-pin',
+    fields: collidingPin.fields.map((field) => {
+      if (field.key === 'a1.c1') return { ...field, repeatKeyTemplate: 'a{n}.c1' };
+      if (field.key === 'a1.c2') return { ...field, repeatKeyTemplate: 'a{n}.c2' };
+      return field;
+    }),
+  };
+  ok(call('documents.load_contract_template', { templateId: 'explicit-template-runtime-pin', pin: safePin, docxBase64 }));
+
+  // Import and accept a 2-allowance job to exercise overflow row derivation through paper.contract.
+  ok(call('estimate.import', {
+    jobId: 'JOB-OVERFLOW-KEYS',
+    customerName: 'Alder Creek Sample Household',
+    siteLabel: '118 Maple Court, Sampleburg, WA',
+    estimate: {
+      defaultMarkupBps: 2000,
+      taxRateBps: 850,
+      categories: [{ categoryId: 'cat-1', code: '100', name: 'General' }],
+      items: [
+        { itemId: 'i-base', categoryId: 'cat-1', code: '100.1', name: 'Base Scope' },
+        { itemId: 'i-alw-1', categoryId: 'cat-1', code: '900.1', name: 'Tile Allowance', allowance: true },
+        { itemId: 'i-alw-2', categoryId: 'cat-1', code: '900.2', name: 'Lighting Allowance', allowance: true },
+      ],
+      lines: [
+        { lineId: 'l-base', itemId: 'i-base', name: 'Labor', unit: 'ls', quantityThousandths: 1000, unitCostCents: 100_000, markupBps: null, taxable: true },
+        { lineId: 'l-alw-1', itemId: 'i-alw-1', name: 'Tile material', unit: 'ls', quantityThousandths: 1000, unitCostCents: 50_000, markupBps: 2000, taxable: true, allowance: true },
+        { lineId: 'l-alw-2', itemId: 'i-alw-2', name: 'Light fixtures', unit: 'ls', quantityThousandths: 1000, unitCostCents: 70_000, markupBps: 1500, taxable: true, allowance: true },
+      ],
+    },
+  }));
+  ok(call('estimate.accept', { jobId: 'JOB-OVERFLOW-KEYS', estimateRevision: 1, requestId: 'acc-overflow' }));
+
+  const preview = ok<{
+    originalTemplate: {
+      filledDocx: { bytesBase64: string } | null;
+      report: { customerReady: boolean; prefills: { key: string }[] };
+    };
+  }>(call('paper.contract', {
+    jobId: 'JOB-OVERFLOW-KEYS',
+    preview: true,
+    templateId: 'explicit-template-runtime-pin',
+    templateInputs: {
+      'a1.c1': 'Row 1 Item',
+      'a1.c2': 'Row 1 Basis',
+      'a1.markup': '20%',
+      'a2.c1': 'Row 2 Item',
+      'a2.c2': 'Row 2 Basis',
+      'a2.markup': '15%',
+    },
+    cancellationNoticeApplies: false,
+  }));
+  assert.equal(preview.originalTemplate.report.customerReady, true);
+  assert.deepEqual(
+    preview.originalTemplate.report.prefills.map((p) => p.key),
+    ['a1.c1', 'a1.c2', 'a1.markup', 'a2.c1', 'a2.c2', 'a2.markup'],
+  );
+  assert.ok(preview.originalTemplate.filledDocx);
+
+  // 3. A pin whose distinct repeatKeyTemplate patterns only collide at a high overflow row (row 11: a{n}1 vs a1{n} => a111)
+  //    still fails closed in paper.contract with template_pin_invalid (HTTP 422) before any values are used.
+  const highCollisionPin = {
+    ...collidingPin,
+    templateId: 'high-row-collision-pin',
+    fields: collidingPin.fields.map((field) => {
+      if (field.key === 'a1.c1') return { ...field, key: 'k0', repeatKeyTemplate: 'a{n}1' };
+      if (field.key === 'a1.c2') return { ...field, key: 'k1', repeatKeyTemplate: 'a1{n}' };
+      return field;
+    }),
+  };
+  ok(call('documents.load_contract_template', { templateId: 'high-row-collision-pin', pin: highCollisionPin, docxBase64 }));
+  ok(call('estimate.import', {
+    jobId: 'JOB-HIGH-OVERFLOW',
+    customerName: 'Alder Creek Sample Household',
+    siteLabel: '118 Maple Court, Sampleburg, WA',
+    estimate: {
+      defaultMarkupBps: 2000,
+      taxRateBps: 850,
+      categories: [{ categoryId: 'cat-1', code: '100', name: 'General' }],
+      items: [
+        { itemId: 'i-base', categoryId: 'cat-1', code: '100.1', name: 'Base Scope' },
+        ...Array.from({ length: 11 }, (_, idx) => ({
+          itemId: `i-alw-${idx + 1}`,
+          categoryId: 'cat-1',
+          code: `900.${idx + 1}`,
+          name: `Allowance ${idx + 1}`,
+          allowance: true,
+        })),
+      ],
+      lines: [
+        { lineId: 'l-base', itemId: 'i-base', name: 'Labor', unit: 'ls', quantityThousandths: 1000, unitCostCents: 100_000, markupBps: null, taxable: true },
+        ...Array.from({ length: 11 }, (_, idx) => ({
+          lineId: `l-alw-${idx + 1}`,
+          itemId: `i-alw-${idx + 1}`,
+          name: `Material ${idx + 1}`,
+          unit: 'ls',
+          quantityThousandths: 1000,
+          unitCostCents: 10_000 * (idx + 1),
+          markupBps: 2000,
+          taxable: true,
+          allowance: true,
+        })),
+      ],
+    },
+  }));
+  ok(call('estimate.accept', { jobId: 'JOB-HIGH-OVERFLOW', estimateRevision: 1, requestId: 'acc-high' }));
+  refused(
+    call('paper.contract', {
+      jobId: 'JOB-HIGH-OVERFLOW',
+      preview: true,
+      templateId: 'high-row-collision-pin',
+      cancellationNoticeApplies: false,
+    }),
+    'template_pin_invalid',
+    422,
+  );
 });

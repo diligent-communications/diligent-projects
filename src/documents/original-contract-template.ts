@@ -425,28 +425,28 @@ function sortRepeatingFields(fields: readonly TemplatePinField[]): TemplatePinFi
   });
 }
 
-function deriveRepeatingFieldKey(
-  pin: OriginalContractTemplatePin,
+type RepeatingKeyPattern =
+  | { kind: 'template'; template: string }
+  | { kind: 'splice'; prefix: string; suffix: string };
+
+function repeatingFieldKeyPattern(
+  pin: Pick<OriginalContractTemplatePin, 'allowanceBasisKeyTemplate'>,
   sampleRowsByIndex: ReadonlyMap<number, readonly TemplatePinField[]>,
   group: TemplateRepeatGroup,
-  rowNumber: number,
   slotIndex: number,
-): string {
-  const exactRow = sampleRowsByIndex.get(rowNumber);
-  if (exactRow?.[slotIndex]) return exactRow[slotIndex]!.key;
-
+): RepeatingKeyPattern {
   const sampleCount = sampleRowsByIndex.size;
   const firstRow = sampleRowsByIndex.get(1);
   const lastRow = sampleRowsByIndex.get(sampleCount);
   const firstField = firstRow?.[slotIndex];
   const lastField = lastRow?.[slotIndex] ?? firstField;
-  if (!lastField) return `${group}[${rowNumber}].slot${slotIndex + 1}`;
+  if (!lastField) return { kind: 'splice', prefix: `${group}[`, suffix: `].slot${slotIndex + 1}` };
 
   if (lastField.repeatKeyTemplate) {
-    return lastField.repeatKeyTemplate.replace(/\{n\}/g, String(rowNumber));
+    return { kind: 'template', template: lastField.repeatKeyTemplate };
   }
   if (firstField?.repeatKeyTemplate) {
-    return firstField.repeatKeyTemplate.replace(/\{n\}/g, String(rowNumber));
+    return { kind: 'template', template: firstField.repeatKeyTemplate };
   }
   if (
     group === 'allowance'
@@ -454,7 +454,7 @@ function deriveRepeatingFieldKey(
     && lastField.cls === 'explicit_input'
     && (lastRow?.filter((f) => f.cls === 'explicit_input').length ?? 0) === 1
   ) {
-    return pin.allowanceBasisKeyTemplate.replace(/\{n\}/g, String(rowNumber));
+    return { kind: 'template', template: pin.allowanceBasisKeyTemplate };
   }
   if (firstField && sampleCount >= 2) {
     const a = firstField.key;
@@ -474,14 +474,155 @@ function deriveRepeatingFieldKey(
     const aMid = a.slice(prefixLen, a.length - suffixLen);
     const bMid = b.slice(prefixLen, b.length - suffixLen);
     if (aMid === '1' && bMid === String(sampleCount)) {
-      return `${a.slice(0, prefixLen)}${rowNumber}${a.slice(a.length - suffixLen)}`;
+      return { kind: 'splice', prefix: a.slice(0, prefixLen), suffix: a.slice(a.length - suffixLen) };
     }
   }
   if (firstField && firstField.key.includes('1')) {
     const idx = firstField.key.lastIndexOf('1');
-    return `${firstField.key.slice(0, idx)}${rowNumber}${firstField.key.slice(idx + 1)}`;
+    return { kind: 'splice', prefix: firstField.key.slice(0, idx), suffix: firstField.key.slice(idx + 1) };
   }
-  return `${lastField.key}[${rowNumber}]`;
+  return { kind: 'splice', prefix: `${lastField.key}[`, suffix: ']' };
+}
+
+function applyRepeatingKeyPattern(pattern: RepeatingKeyPattern, rowNumber: number): string {
+  const n = String(rowNumber);
+  return pattern.kind === 'template'
+    ? pattern.template.replace(/\{n\}/g, n)
+    : `${pattern.prefix}${n}${pattern.suffix}`;
+}
+
+function findPatternMatchAbove(
+  pattern: RepeatingKeyPattern,
+  minExclusive: number,
+  targetKey: string,
+): number | null {
+  if (pattern.kind === 'splice') {
+    const { prefix, suffix } = pattern;
+    if (
+      targetKey.length <= prefix.length + suffix.length
+      || !targetKey.startsWith(prefix)
+      || !targetKey.endsWith(suffix)
+    ) {
+      return null;
+    }
+    const mid = targetKey.slice(prefix.length, targetKey.length - suffix.length);
+    if (!/^[1-9]\d*$/.test(mid)) return null;
+    const n = Number(mid);
+    return Number.isSafeInteger(n) && n > minExclusive ? n : null;
+  }
+
+  const parts = pattern.template.split('{n}');
+  const first = parts[0]!;
+  const last = parts[parts.length - 1]!;
+  if (
+    targetKey.length <= first.length + last.length
+    || !targetKey.startsWith(first)
+    || !targetKey.endsWith(last)
+  ) {
+    return null;
+  }
+  if (parts.length === 2) {
+    const mid = targetKey.slice(first.length, targetKey.length - last.length);
+    if (!/^[1-9]\d*$/.test(mid)) return null;
+    const n = Number(mid);
+    return Number.isSafeInteger(n) && n > minExclusive ? n : null;
+  }
+  const rest = targetKey.slice(first.length);
+  const digitsMatch = /^[1-9]\d*/.exec(rest);
+  if (!digitsMatch) return null;
+  const maxDigits = digitsMatch[0]!;
+  for (let len = 1; len <= maxDigits.length; len += 1) {
+    const candidate = maxDigits.slice(0, len);
+    const n = Number(candidate);
+    if (!Number.isSafeInteger(n) || n <= minExclusive) continue;
+    if (pattern.template.replace(/\{n\}/g, candidate) === targetKey) return n;
+  }
+  return null;
+}
+
+function deriveRepeatingFieldKey(
+  pin: Pick<OriginalContractTemplatePin, 'allowanceBasisKeyTemplate'>,
+  sampleRowsByIndex: ReadonlyMap<number, readonly TemplatePinField[]>,
+  group: TemplateRepeatGroup,
+  rowNumber: number,
+  slotIndex: number,
+): string {
+  const exactRow = sampleRowsByIndex.get(rowNumber);
+  if (exactRow?.[slotIndex]) return exactRow[slotIndex]!.key;
+  return applyRepeatingKeyPattern(
+    repeatingFieldKeyPattern(pin, sampleRowsByIndex, group, slotIndex),
+    rowNumber,
+  );
+}
+
+/**
+ * Verify that every non-signing repeating key across all sample rows, active overflow rows, slots, and groups
+ * is globally unique and disjoint from non-repeating field keys before any values are resolved or used.
+ */
+function assertUniqueRepeatingFieldKeys(
+  pin: OriginalContractTemplatePin,
+  sampleSovByIndex: ReadonlyMap<number, readonly TemplatePinField[]>,
+  sampleAllowanceByIndex: ReadonlyMap<number, readonly TemplatePinField[]>,
+  sovRowCount: number,
+  allowanceRowCount: number,
+): void {
+  const nonRepeatingKeys = new Map<string, string>();
+  for (const field of pin.fields) {
+    if (field.repeatGroup !== undefined || field.cls === 'blank_until_signing') continue;
+    if (!nonRepeatingKeys.has(field.key)) nonRepeatingKeys.set(field.key, field.loc);
+  }
+
+  const seenRepeating = new Map<string, { group: TemplateRepeatGroup; rowNumber: number; slot: number; loc: string }>();
+  const groups: readonly {
+    group: TemplateRepeatGroup;
+    sampleByIndex: ReadonlyMap<number, readonly TemplatePinField[]>;
+    activeCount: number;
+  }[] = [
+    { group: 'sov', sampleByIndex: sampleSovByIndex, activeCount: sovRowCount },
+    { group: 'allowance', sampleByIndex: sampleAllowanceByIndex, activeCount: allowanceRowCount },
+  ];
+
+  for (const { group, sampleByIndex, activeCount } of groups) {
+    const sampleCount = sampleByIndex.size;
+    if (sampleCount === 0) continue;
+    const totalRows = Math.max(sampleCount, activeCount);
+    const lastSampleRow = sampleByIndex.get(sampleCount) ?? sampleByIndex.get(1) ?? [];
+    for (let rowNumber = 1; rowNumber <= totalRows; rowNumber += 1) {
+      const rowFields = sampleByIndex.get(rowNumber) ?? lastSampleRow;
+      for (let slot = 0; slot < rowFields.length; slot += 1) {
+        const field = rowFields[slot]!;
+        if (field.cls === 'blank_until_signing') continue;
+        const key = deriveRepeatingFieldKey(pin, sampleByIndex, group, rowNumber, slot);
+        const nonRepLoc = nonRepeatingKeys.get(key);
+        if (nonRepLoc !== undefined) {
+          throw new OriginalTemplateError(
+            'template_pin_invalid',
+            `Repeating group "${group}" row ${rowNumber} slot ${slot + 1} derives key "${key}", which collides with non-repeating field at ${nonRepLoc}. Specify a distinct repeatKeyTemplate.`,
+            { group, rowNumber, slot, key, loc: field.loc, collidesWithLoc: nonRepLoc },
+          );
+        }
+        const prev = seenRepeating.get(key);
+        if (prev !== undefined) {
+          throw new OriginalTemplateError(
+            'template_pin_invalid',
+            `Repeating group "${group}" row ${rowNumber} slot ${slot + 1} derives duplicate key "${key}", colliding with ${prev.group} row ${prev.rowNumber} slot ${prev.slot + 1} (${prev.loc}). Specify distinct keys or repeatKeyTemplate values.`,
+            {
+              group,
+              rowNumber,
+              slot,
+              key,
+              loc: field.loc,
+              collidesWithGroup: prev.group,
+              collidesWithRowNumber: prev.rowNumber,
+              collidesWithSlot: prev.slot,
+              collidesWithLoc: prev.loc,
+            },
+          );
+        }
+        seenRepeating.set(key, { group, rowNumber, slot, loc: field.loc });
+      }
+    }
+  }
 }
 
 export type AllowanceMarkupVerification =
@@ -787,62 +928,6 @@ export function validateOriginalTemplatePin(value: unknown): OriginalContractTem
     };
   });
 
-  // Verify repeating sample rows are contiguous (1..K), have distinct per-row non-signing keys,
-  // and match slot structure across sample rows so cloned overflow rows have exact per-field placement.
-  for (const group of validRepeatGroups) {
-    const byIndex = new Map<number, TemplatePinField[]>();
-    for (const field of fields) {
-      if (field.repeatGroup !== group || field.repeatIndex === undefined) continue;
-      const list = byIndex.get(field.repeatIndex) ?? [];
-      list.push(field);
-      byIndex.set(field.repeatIndex, list);
-    }
-    if (byIndex.size === 0) continue;
-    const indices = [...byIndex.keys()].sort((a, b) => a - b);
-    for (let i = 0; i < indices.length; i += 1) {
-      if (indices[i] !== i + 1) {
-        throw new OriginalTemplateError(
-          'template_pin_invalid',
-          `Repeating group "${group}" must number sample rows contiguously starting at 1.`,
-        );
-      }
-    }
-    const firstSorted = sortRepeatingFields(byIndex.get(1)!);
-    for (const idx of indices) {
-      const rowSorted = sortRepeatingFields(byIndex.get(idx)!);
-      const seenRowKeys = new Set<string>();
-      for (const field of rowSorted) {
-        if (field.cls !== 'blank_until_signing') {
-          if (seenRowKeys.has(field.key)) {
-            throw new OriginalTemplateError(
-              'template_pin_invalid',
-              `Repeating group "${group}" row ${idx} reuses key "${field.key}" across multiple places; each repeating field needs a distinct key.`,
-              { group, repeatIndex: idx, key: field.key, loc: field.loc },
-            );
-          }
-          seenRowKeys.add(field.key);
-        }
-      }
-      if (rowSorted.length !== firstSorted.length) {
-        throw new OriginalTemplateError(
-          'template_pin_invalid',
-          `Repeating group "${group}" row ${idx} has ${rowSorted.length} fields, expected ${firstSorted.length} matching row 1.`,
-        );
-      }
-      for (let slot = 0; slot < firstSorted.length; slot += 1) {
-        const ref = firstSorted[slot]!;
-        const cur = rowSorted[slot]!;
-        if (cur.cls !== ref.cls || cur.source !== ref.source) {
-          throw new OriginalTemplateError(
-            'template_pin_invalid',
-            `Repeating group "${group}" row ${idx} slot ${slot + 1} (${cur.cls}/${cur.source ?? 'none'}) does not match row 1 (${ref.cls}/${ref.source ?? 'none'}).`,
-            { group, repeatIndex: idx, slot, loc: cur.loc },
-          );
-        }
-      }
-    }
-  }
-
   let pricingMethodLabels: OriginalContractTemplatePin['pricingMethodLabels'];
   if (value.pricingMethodLabels !== undefined) {
     if (!isRecord(value.pricingMethodLabels) || typeof value.pricingMethodLabels.fixedPrice !== 'string' || !value.pricingMethodLabels.fixedPrice.trim()) {
@@ -874,6 +959,208 @@ export function validateOriginalTemplatePin(value: unknown): OriginalContractTem
       throw new OriginalTemplateError('template_pin_invalid', 'explicitAmbiguities must be an array of strings up to 400 characters.');
     }
     explicitAmbiguities = [...value.explicitAmbiguities];
+  }
+
+  // Verify repeating sample rows are contiguous (1..K), match slot structure across sample rows,
+  // have globally distinct non-signing keys across all slots/rows/groups and non-repeating fields,
+  // and never derive colliding overflow keys for cloned rows.
+  const nonRepeatingKeys = new Map<string, string>();
+  for (const field of fields) {
+    if (field.repeatGroup !== undefined || field.cls === 'blank_until_signing') continue;
+    if (!nonRepeatingKeys.has(field.key)) nonRepeatingKeys.set(field.key, field.loc);
+  }
+  const seenSampleKeys = new Map<string, { group: TemplateRepeatGroup; repeatIndex: number; slot: number; loc: string }>();
+  const derivedSlotPatterns: {
+    group: TemplateRepeatGroup;
+    sampleCount: number;
+    slot: number;
+    loc: string;
+    pattern: RepeatingKeyPattern;
+  }[] = [];
+
+  for (const group of validRepeatGroups) {
+    const byIndex = new Map<number, TemplatePinField[]>();
+    for (const field of fields) {
+      if (field.repeatGroup !== group || field.repeatIndex === undefined) continue;
+      const list = byIndex.get(field.repeatIndex) ?? [];
+      list.push(field);
+      byIndex.set(field.repeatIndex, list);
+    }
+    if (byIndex.size === 0) continue;
+    const indices = [...byIndex.keys()].sort((a, b) => a - b);
+    for (let i = 0; i < indices.length; i += 1) {
+      if (indices[i] !== i + 1) {
+        throw new OriginalTemplateError(
+          'template_pin_invalid',
+          `Repeating group "${group}" must number sample rows contiguously starting at 1.`,
+        );
+      }
+    }
+    const sortedByIndex = new Map<number, readonly TemplatePinField[]>();
+    for (const idx of indices) {
+      sortedByIndex.set(idx, sortRepeatingFields(byIndex.get(idx)!));
+    }
+    const firstSorted = sortedByIndex.get(1)!;
+    for (const idx of indices) {
+      const rowSorted = sortedByIndex.get(idx)!;
+      if (rowSorted.length !== firstSorted.length) {
+        throw new OriginalTemplateError(
+          'template_pin_invalid',
+          `Repeating group "${group}" row ${idx} has ${rowSorted.length} fields, expected ${firstSorted.length} matching row 1.`,
+        );
+      }
+      for (let slot = 0; slot < firstSorted.length; slot += 1) {
+        const ref = firstSorted[slot]!;
+        const cur = rowSorted[slot]!;
+        if (cur.cls !== ref.cls || cur.source !== ref.source) {
+          throw new OriginalTemplateError(
+            'template_pin_invalid',
+            `Repeating group "${group}" row ${idx} slot ${slot + 1} (${cur.cls}/${cur.source ?? 'none'}) does not match row 1 (${ref.cls}/${ref.source ?? 'none'}).`,
+            { group, repeatIndex: idx, slot, loc: cur.loc },
+          );
+        }
+        if (cur.cls !== 'blank_until_signing') {
+          const nonRepLoc = nonRepeatingKeys.get(cur.key);
+          if (nonRepLoc !== undefined) {
+            throw new OriginalTemplateError(
+              'template_pin_invalid',
+              `Repeating group "${group}" row ${idx} reuses non-repeating field key "${cur.key}" (${nonRepLoc}); each repeating field needs a distinct key.`,
+              { group, repeatIndex: idx, slot, key: cur.key, loc: cur.loc, collidesWithLoc: nonRepLoc },
+            );
+          }
+          const prev = seenSampleKeys.get(cur.key);
+          if (prev !== undefined) {
+            throw new OriginalTemplateError(
+              'template_pin_invalid',
+              `Repeating group "${group}" row ${idx} reuses key "${cur.key}" already assigned to ${prev.group} row ${prev.repeatIndex} slot ${prev.slot + 1} (${prev.loc}); each repeating field needs a distinct key.`,
+              {
+                group,
+                repeatIndex: idx,
+                slot,
+                key: cur.key,
+                loc: cur.loc,
+                collidesWithGroup: prev.group,
+                collidesWithRowNumber: prev.repeatIndex,
+                collidesWithSlot: prev.slot,
+                collidesWithLoc: prev.loc,
+              },
+            );
+          }
+          seenSampleKeys.set(cur.key, { group, repeatIndex: idx, slot, loc: cur.loc });
+        }
+      }
+    }
+
+    const pinHint = { ...(allowanceBasisKeyTemplate ? { allowanceBasisKeyTemplate } : {}) };
+    for (let slot = 0; slot < firstSorted.length; slot += 1) {
+      const ref = firstSorted[slot]!;
+      if (ref.cls === 'blank_until_signing') continue;
+      derivedSlotPatterns.push({
+        group,
+        sampleCount: indices.length,
+        slot,
+        loc: ref.loc,
+        pattern: repeatingFieldKeyPattern(pinHint, sortedByIndex, group, slot),
+      });
+    }
+  }
+
+  for (const entry of derivedSlotPatterns) {
+    for (const [nonRepKey, nonRepLoc] of nonRepeatingKeys) {
+      const collisionRow = findPatternMatchAbove(entry.pattern, entry.sampleCount, nonRepKey);
+      if (collisionRow !== null) {
+        throw new OriginalTemplateError(
+          'template_pin_invalid',
+          `Repeating group "${entry.group}" slot ${entry.slot + 1} (${entry.loc}) derives key "${nonRepKey}" on overflow row ${collisionRow}, colliding with non-repeating field at ${nonRepLoc}. Specify a distinct repeatKeyTemplate.`,
+          { group: entry.group, rowNumber: collisionRow, slot: entry.slot, key: nonRepKey, loc: entry.loc, collidesWithLoc: nonRepLoc },
+        );
+      }
+    }
+    for (const [sampleKey, sampleMeta] of seenSampleKeys) {
+      const collisionRow = findPatternMatchAbove(entry.pattern, entry.sampleCount, sampleKey);
+      if (collisionRow !== null) {
+        throw new OriginalTemplateError(
+          'template_pin_invalid',
+          `Repeating group "${entry.group}" slot ${entry.slot + 1} (${entry.loc}) derives key "${sampleKey}" on overflow row ${collisionRow}, colliding with ${sampleMeta.group} sample row ${sampleMeta.repeatIndex} slot ${sampleMeta.slot + 1} (${sampleMeta.loc}). Specify a distinct repeatKeyTemplate.`,
+          {
+            group: entry.group,
+            rowNumber: collisionRow,
+            slot: entry.slot,
+            key: sampleKey,
+            loc: entry.loc,
+            collidesWithGroup: sampleMeta.group,
+            collidesWithRowNumber: sampleMeta.repeatIndex,
+            collidesWithSlot: sampleMeta.slot,
+            collidesWithLoc: sampleMeta.loc,
+          },
+        );
+      }
+    }
+  }
+
+  for (let i = 0; i < derivedSlotPatterns.length; i += 1) {
+    const a = derivedSlotPatterns[i]!;
+    for (let j = i + 1; j < derivedSlotPatterns.length; j += 1) {
+      const b = derivedSlotPatterns[j]!;
+      const probeRow = Math.max(a.sampleCount, b.sampleCount) + 1;
+      const keyA = applyRepeatingKeyPattern(a.pattern, probeRow);
+      const keyB = applyRepeatingKeyPattern(b.pattern, probeRow);
+      if (keyA === keyB) {
+        throw new OriginalTemplateError(
+          'template_pin_invalid',
+          `Repeating group "${a.group}" slot ${a.slot + 1} (${a.loc}) and "${b.group}" slot ${b.slot + 1} (${b.loc}) both derive duplicate overflow key "${keyA}" on row ${probeRow}. Specify distinct repeatKeyTemplate values.`,
+          {
+            group: a.group,
+            rowNumber: probeRow,
+            slot: a.slot,
+            key: keyA,
+            loc: a.loc,
+            collidesWithGroup: b.group,
+            collidesWithRowNumber: probeRow,
+            collidesWithSlot: b.slot,
+            collidesWithLoc: b.loc,
+          },
+        );
+      }
+      const nextA = applyRepeatingKeyPattern(a.pattern, a.sampleCount + 1);
+      const matchB = findPatternMatchAbove(b.pattern, b.sampleCount, nextA);
+      if (matchB !== null) {
+        throw new OriginalTemplateError(
+          'template_pin_invalid',
+          `Repeating group "${a.group}" slot ${a.slot + 1} (${a.loc}) row ${a.sampleCount + 1} derives key "${nextA}", colliding with "${b.group}" slot ${b.slot + 1} (${b.loc}) row ${matchB}. Specify distinct repeatKeyTemplate values.`,
+          {
+            group: a.group,
+            rowNumber: a.sampleCount + 1,
+            slot: a.slot,
+            key: nextA,
+            loc: a.loc,
+            collidesWithGroup: b.group,
+            collidesWithRowNumber: matchB,
+            collidesWithSlot: b.slot,
+            collidesWithLoc: b.loc,
+          },
+        );
+      }
+      const nextB = applyRepeatingKeyPattern(b.pattern, b.sampleCount + 1);
+      const matchA = findPatternMatchAbove(a.pattern, a.sampleCount, nextB);
+      if (matchA !== null) {
+        throw new OriginalTemplateError(
+          'template_pin_invalid',
+          `Repeating group "${b.group}" slot ${b.slot + 1} (${b.loc}) row ${b.sampleCount + 1} derives key "${nextB}", colliding with "${a.group}" slot ${a.slot + 1} (${a.loc}) row ${matchA}. Specify distinct repeatKeyTemplate values.`,
+          {
+            group: b.group,
+            rowNumber: b.sampleCount + 1,
+            slot: b.slot,
+            key: nextB,
+            loc: b.loc,
+            collidesWithGroup: a.group,
+            collidesWithRowNumber: matchA,
+            collidesWithSlot: a.slot,
+            collidesWithLoc: a.loc,
+          },
+        );
+      }
+    }
   }
 
   return {
@@ -1481,6 +1768,22 @@ export function resolveOriginalTemplatePlaces(input: ResolveOriginalTemplateInpu
     [...rawAllowanceByIndex.entries()].map(([idx, list]) => [idx, sortRepeatingFields(list)] as const),
   );
 
+  const firstSovSample = sampleSovByIndex.get(1) ?? [];
+  const firstAllowanceSample = sampleAllowanceByIndex.get(1) ?? [];
+  const activeAllowanceRowCount = reconciliation.allowances.length > 0
+    ? reconciliation.allowances.length
+    : (proofOptions.zeroAllowanceMode === 'none_row' && firstAllowanceSample.length > 0 ? 1 : 0);
+
+  // Fail closed before any locked-key check, explicit-input lookup, or value assignment if any repeating
+  // sample or derived overflow key collides across slots, rows, groups, or non-repeating fields.
+  assertUniqueRepeatingFieldKeys(
+    pin,
+    sampleSovByIndex,
+    sampleAllowanceByIndex,
+    reconciliation.scheduleOfValues.length,
+    activeAllowanceRowCount,
+  );
+
   const resolvedValues: Record<string, string> = {};
   const lockedSourceKeys = new Set<string>();
   const setValue = (key: string, value: string) => {
@@ -1494,7 +1797,6 @@ export function resolveOriginalTemplatePlaces(input: ResolveOriginalTemplateInpu
       lockedSourceKeys.add(field.key);
     }
   }
-  const firstSovSample = sampleSovByIndex.get(1) ?? [];
   for (let rowNum = 1; rowNum <= reconciliation.scheduleOfValues.length; rowNum += 1) {
     for (let slot = 0; slot < firstSovSample.length; slot += 1) {
       const ref = firstSovSample[slot]!;
@@ -1503,10 +1805,6 @@ export function resolveOriginalTemplatePlaces(input: ResolveOriginalTemplateInpu
       }
     }
   }
-  const firstAllowanceSample = sampleAllowanceByIndex.get(1) ?? [];
-  const activeAllowanceRowCount = reconciliation.allowances.length > 0
-    ? reconciliation.allowances.length
-    : (proofOptions.zeroAllowanceMode === 'none_row' && firstAllowanceSample.length > 0 ? 1 : 0);
   for (let rowNum = 1; rowNum <= activeAllowanceRowCount; rowNum += 1) {
     for (let slot = 0; slot < firstAllowanceSample.length; slot += 1) {
       const ref = firstAllowanceSample[slot]!;
@@ -1613,7 +1911,13 @@ export function resolveOriginalTemplatePlaces(input: ResolveOriginalTemplateInpu
     sampleRow.forEach((field, slot) => {
       if (field.cls !== 'explicit_input') return;
       const key = deriveRepeatingFieldKey(pin, sampleSovByIndex, 'sov', rowNum, slot);
-      if (seenExplicit.has(key)) return;
+      if (seenExplicit.has(key)) {
+        throw new OriginalTemplateError(
+          'template_pin_invalid',
+          `Repeating Schedule of Values row ${rowNum} slot ${slot + 1} collides on explicit key "${key}".`,
+          { group: 'sov', rowNumber: rowNum, slot, key, loc: field.loc },
+        );
+      }
       seenExplicit.add(key);
       const existingLocs = (fieldByKey.get(key) ?? []).map((item) => item.loc);
       const tMatch = tableLocPattern.exec(field.loc);
@@ -1674,7 +1978,13 @@ export function resolveOriginalTemplatePlaces(input: ResolveOriginalTemplateInpu
         }
 
         // explicit_input field inside repeating allowance row
-        if (seenExplicit.has(key)) return;
+        if (seenExplicit.has(key)) {
+          throw new OriginalTemplateError(
+            'template_pin_invalid',
+            `Repeating allowance row ${rowNum} slot ${slot + 1} collides on explicit key "${key}".`,
+            { group: 'allowance', rowNumber: rowNum, slot, key, loc: field.loc },
+          );
+        }
         seenExplicit.add(key);
         const existingLocs = (fieldByKey.get(key) ?? []).map((item) => item.loc);
         const tMatch = tableLocPattern.exec(field.loc);
@@ -1720,7 +2030,13 @@ export function resolveOriginalTemplatePlaces(input: ResolveOriginalTemplateInpu
         }
         return;
       }
-      if (seenExplicit.has(field.key)) return;
+      if (seenExplicit.has(field.key)) {
+        throw new OriginalTemplateError(
+          'template_pin_invalid',
+          `Zero-allowance row collides on explicit key "${field.key}".`,
+          { group: 'allowance', rowNumber: 1, key: field.key, loc: field.loc },
+        );
+      }
       seenExplicit.add(field.key);
       const isPrimary = !firstExplicitAssigned && (
         field.source === 'allowance.row.basis'
@@ -2322,6 +2638,17 @@ export function fillOriginalContractDocx(
       spec.fields = sortRepeatingFields(spec.fields);
       return [idx, spec.fields] as const;
     }),
+  );
+
+  const activeAllowanceRowCount = reconciliation.allowances.length > 0
+    ? reconciliation.allowances.length
+    : (proofOptions.zeroAllowanceMode === 'none_row' && sampleAllowanceByIndex.size > 0 ? 1 : 0);
+  assertUniqueRepeatingFieldKeys(
+    pin,
+    sampleSovByIndex,
+    sampleAllowanceByIndex,
+    reconciliation.scheduleOfValues.length,
+    activeAllowanceRowCount,
   );
 
   let replacedPlaces = 0;

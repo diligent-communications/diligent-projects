@@ -412,12 +412,15 @@ const syntheticPinFields: readonly TemplatePinField[] = [
   },
 ];
 
+const escapeFixtureXml = (value: string) =>
+  value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
 const para = (text: string, opts?: { bold?: boolean; pageBreakBefore?: boolean; hyperlink?: string }) => {
   const pPr = opts?.pageBreakBefore ? '<w:pPr><w:pageBreakBefore/></w:pPr>' : '';
   const rPr = opts?.bold ? '<w:rPr><w:b/></w:rPr>' : '';
-  const body = `<w:r>${rPr}<w:t xml:space="preserve">${text}</w:t></w:r>`;
+  const body = `<w:r>${rPr}<w:t xml:space="preserve">${escapeFixtureXml(text)}</w:t></w:r>`;
   const link = opts?.hyperlink
-    ? `<w:hyperlink r:id="rIdLink1"><w:r><w:rPr><w:rStyle w:val="Hyperlink"/></w:rPr><w:t>${opts.hyperlink}</w:t></w:r></w:hyperlink>`
+    ? `<w:hyperlink r:id="rIdLink1"><w:r><w:rPr><w:rStyle w:val="Hyperlink"/></w:rPr><w:t>${escapeFixtureXml(opts.hyperlink)}</w:t></w:r></w:hyperlink>`
     : '';
   return `<w:p>${pPr}${body}${link}</w:p>`;
 };
@@ -426,7 +429,7 @@ const table = (rows: readonly (readonly string[])[], opts?: { headerRow?: boolea
   const trs = rows.map((cells, rowIdx) => {
     const trPr = opts?.headerRow && rowIdx === 0 ? '<w:trPr><w:tblHeader/></w:trPr>' : '';
     const tcs = cells
-      .map((cellText) => `<w:tc><w:tcPr><w:shd w:val="clear" w:fill="${rowIdx === 0 ? 'EDEDED' : 'FFFFFF'}"/></w:tcPr><w:p><w:r><w:t xml:space="preserve">${cellText}</w:t></w:r></w:p></w:tc>`)
+      .map((cellText) => `<w:tc><w:tcPr><w:shd w:val="clear" w:fill="${rowIdx === 0 ? 'EDEDED' : 'FFFFFF'}"/></w:tcPr><w:p><w:r><w:t xml:space="preserve">${escapeFixtureXml(cellText)}</w:t></w:r></w:p></w:tc>`)
       .join('');
     return `<w:tr>${trPr}${tcs}</w:tr>`;
   });
