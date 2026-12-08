@@ -1,8 +1,37 @@
+import type { Packet } from '../src/jobs/packet.ts';
 import { needsConfirmation, scheduleSummary } from '../src/schedule/engine.ts';
-import type { ScheduleDocument } from '../src/schedule/model.ts';
+import { documentProblem, schedulePhaseTasks, scheduleTaskStatus, type IsoDate, type ScheduleDocument, type ScheduleTask } from '../src/schedule/model.ts';
 import { OperationFailure, jobIdField, type OperationDefinition } from './catalog.ts';
 import type { JobStore } from './job-store-types.ts';
 import type { ScheduleReadHistoryEntry, ScheduleReadPort } from './runtime-ports.ts';
+
+/** Copy only the customer-facing facts in the saved planner order. The Schedule already calculated the dates. */
+export function readDatedScheduleFromPort(
+  schedules: ScheduleReadPort,
+  jobId: string,
+  damagedMessage = 'The saved Schedule could not be read. The estimate was not accepted.',
+): Packet['datedSchedule'] {
+  const saved = schedules.read(jobId);
+  if (!saved) return undefined;
+  const { document } = saved;
+  if (documentProblem(jobId, document)) {
+    throw new OperationFailure('store_damaged', damagedMessage, { jobId });
+  }
+  const datedTasks = document.tasks.filter((task): task is ScheduleTask & { start: IsoDate; finish: IsoDate } =>
+    task.start !== null && task.finish !== null);
+  const dated = schedulePhaseTasks(document.phases, datedTasks).map(({ phase, tasks }) => ({
+    phaseId: phase.phaseId,
+    name: phase.name,
+    tasks: tasks.map((task) => ({
+      taskId: task.taskId,
+      name: task.name,
+      start: task.start,
+      finish: task.finish,
+      status: scheduleTaskStatus(task),
+    })),
+  }));
+  return dated.length ? dated : undefined;
+}
 
 function historyView(entry: ScheduleReadHistoryEntry | null) {
   if (!entry) return null;

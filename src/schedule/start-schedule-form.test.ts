@@ -25,6 +25,8 @@ test('Start schedule dialog events keep the same inputs, guard sending and stopp
     { outcome: { kind: 'refused', code: 'invalid_date', field: 'anchorDate', message: 'Invalid day' }, state: 'editing', actions: ['Cancel', 'Create'] },
     { outcome: { kind: 'refused', code: 'schedule_exists', message: 'Already exists' }, state: 'stopped', actions: ['Close'] },
     { outcome: { kind: 'refused', code: 'stale_base_revision', message: 'Changed' }, state: 'stopped', actions: ['Close'] },
+    { outcome: { kind: 'refused', code: 'operation_not_hosted_yet', message: 'Not enabled' }, state: 'stopped', actions: ['Close'] },
+    { outcome: { kind: 'refused', code: 'unauthorized', message: 'Sign in required' }, state: 'editing', actions: ['Cancel', 'Create'] },
     { outcome: { kind: 'no_answer' }, state: 'retry', actions: ['Cancel', 'Retry'] },
   ];
   for (const row of cases) {
@@ -33,7 +35,14 @@ test('Start schedule dialog events keep the same inputs, guard sending and stopp
     assert.deepEqual(startScheduleActions[next.kind], row.actions);
     const count = requests.length;
     if (next.kind === 'retry') assert.equal(submit(next, { ...fields, anchor: '2028-03-01' }), request);
-    if (next.kind === 'editing') assert.deepEqual(next, { kind: 'editing', field: 'anchorDate', message: 'Invalid day' });
+    if (next.kind === 'editing') {
+      assert.deepEqual(
+        next,
+        row.outcome.kind === 'refused'
+          ? { kind: 'editing', field: row.outcome.field, message: row.outcome.message }
+          : next,
+      );
+    }
     if (next.kind === 'stopped') {
       assert.equal(submit(next), null);
       assert.equal(requests.length, count);

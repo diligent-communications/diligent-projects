@@ -54,10 +54,13 @@ export async function sendScheduleStart(request: ScheduleStartRequest, fetcher: 
     signal: AbortSignal.timeout(30_000),
   });
   const answer = await response.json();
+  // An explicit 501 unhosted refusal committed nothing and should surface directly instead of retrying.
+  const explicitUnhosted = response.status === 501 && answer?.ok === false
+    && answer?.operation === 'schedule.start' && answer?.error?.code === 'operation_not_hosted_yet';
   // A held schedule file (423 schedule_save_busy) is a retryable refusal that committed nothing. It takes the existing
   // unconfirmed-start reconciliation: the dialog and the queued start read the server first, then send the same request.
-  if (response.status >= 500 || isScheduleSaveBusy(response.status, answer) || answer?.operation !== 'schedule.start') {
-    throw new Error('The local API did not confirm the start.');
+  if ((!explicitUnhosted && response.status >= 500) || isScheduleSaveBusy(response.status, answer) || answer?.operation !== 'schedule.start') {
+    throw new Error('The server did not confirm the start.');
   }
   if (answer.ok === true && answer.result?.requestId === request.requestId && Number.isSafeInteger(answer.result.revision)
     && answer.result.revision > 0 && documentProblem(request.jobId, answer.result.schedule) === null) {
@@ -69,7 +72,7 @@ export async function sendScheduleStart(request: ScheduleStartRequest, fetcher: 
       : code === 'invalid_date' || details?.field === 'anchorDate' ? 'anchorDate' : undefined;
     return { kind: 'refused', code, message, field };
   }
-  throw new Error('The local API did not confirm the start.');
+  throw new Error('The server did not confirm the start.');
 }
 
 /** An unanswered start stays ahead of all sheet edits, including after reload. */

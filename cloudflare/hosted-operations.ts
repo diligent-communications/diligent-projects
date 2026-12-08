@@ -1,8 +1,8 @@
 /**
- * Hosted Cloudflare Slice 1 catalog runner.
+ * Hosted Cloudflare catalog runner.
  *
  * Runs enabled operations through the exact shared catalog workflows (`server/job-workflow.ts`,
- * `server/estimate-workflow.ts`, `server/draws-read.ts`, `server/schedule-read.ts`, `server/theme-workflow.ts`)
+ * `server/estimate-workflow.ts`, `server/draws-read.ts`, `server/schedule-workflow.ts`, `server/theme-workflow.ts`)
  * using small concrete runtime ports for the hosted Durable Object + R2 environment and a narrow
  * operation allowlist. Operations outside the allowlist fail closed with HTTP 501 (`operation_not_hosted_yet`).
  */
@@ -25,15 +25,16 @@ import type {
   DatedScheduleReadPort,
   DrawsReadPort,
   PreviewSettingsPort,
-  ScheduleReadPort,
+  ScheduleStorePort,
   StoredDocumentVerifyPort,
   ThemeStorePort,
 } from '../server/runtime-ports.ts';
-import { createScheduleReadOperation } from '../server/schedule-read.ts';
+import { readDatedScheduleFromPort } from '../server/schedule-read.ts';
+import { createScheduleWorkflow } from '../server/schedule-workflow.ts';
 import { createThemeWorkflow } from '../server/theme-workflow.ts';
 import type { HostedWorkspaceStore } from './workspace-store.ts';
 
-/** Narrow Slice 1 hosted operation allowlist. Unlisted operations fail closed with 501 `operation_not_hosted_yet`. */
+/** Narrow hosted operation allowlist. Unlisted operations fail closed with 501 `operation_not_hosted_yet`. */
 export const HOSTED_OPERATION_ALLOWLIST: ReadonlySet<string> = new Set([
   'job.list',
   'template.read',
@@ -70,14 +71,30 @@ export const HOSTED_OPERATION_ALLOWLIST: ReadonlySet<string> = new Set([
   'preview.read',
   'estimate.lock_status',
   'draws.get_book',
+  'schedule.templates',
   'schedule.read',
+  'schedule.calendar',
+  'schedule.start',
+  'schedule.anchor.set',
+  'schedule.task.start',
+  'schedule.task.duration',
+  'schedule.task.finish',
+  'schedule.task.link',
+  'schedule.task.mode',
+  'schedule.task.confirmation',
+  'schedule.task.assign',
+  'schedule.task.completion',
+  'schedule.task.rename',
+  'schedule.task.add',
+  'schedule.task.remove',
+  'schedule.save',
   'theme.list',
   'theme.choose',
 ]);
 
 export type HostedRuntimePorts = {
   drawsFor: (store: JobStore) => DrawsReadPort;
-  schedulesFor: (store: JobStore) => ScheduleReadPort;
+  schedulesFor: (store: JobStore) => ScheduleStorePort;
   readBillingSettings: PreviewSettingsPort;
   readDatedSchedule: DatedScheduleReadPort;
   verifyStoredDocument: StoredDocumentVerifyPort;
@@ -89,15 +106,14 @@ const emptyDrawsPort: DrawsReadPort = {
   jobIds: () => [],
 };
 
-const emptySchedulesPort: ScheduleReadPort = {
-  read: () => null,
-  readRevision: () => null,
-};
+function hostedScheduleStore(store: JobStore): ScheduleStorePort {
+  return (store as HostedWorkspaceStore).schedules;
+}
 
 function hostedThemeStore(store: JobStore): ThemeStorePort {
   const workspace = store as HostedWorkspaceStore;
   const unsupported = (): never => {
-    throw new OperationFailure('operation_not_hosted_yet', 'Custom theme management is not enabled in hosted Slice 1.');
+    throw new OperationFailure('operation_not_hosted_yet', 'Custom theme management is not enabled in the hosted workspace yet.');
   };
   return {
     list: () => workspace.listAppearance(),
@@ -110,9 +126,9 @@ function hostedThemeStore(store: JobStore): ThemeStorePort {
 
 export const defaultHostedPorts: HostedRuntimePorts = {
   drawsFor: () => emptyDrawsPort,
-  schedulesFor: () => emptySchedulesPort,
+  schedulesFor: hostedScheduleStore,
   readBillingSettings: () => undefined,
-  readDatedSchedule: () => undefined,
+  readDatedSchedule: (store, jobId, damagedMessage) => readDatedScheduleFromPort(hostedScheduleStore(store), jobId, damagedMessage),
   verifyStoredDocument(store, jobId, document) {
     const workspace = store as HostedWorkspaceStore;
     const stored = workspace.readDocumentRecord(jobId, document.id);
@@ -136,7 +152,14 @@ const hostedRefusalOverrides: Record<string, number> = {
  * through the exact same hosted catalog path.
  */
 export function createHostedCatalog(portOverrides?: Partial<HostedRuntimePorts>) {
-  const ports: HostedRuntimePorts = { ...defaultHostedPorts, ...portOverrides };
+  const schedulesFor = portOverrides?.schedulesFor ?? defaultHostedPorts.schedulesFor;
+  const ports: HostedRuntimePorts = {
+    ...defaultHostedPorts,
+    ...portOverrides,
+    schedulesFor,
+    readDatedSchedule: portOverrides?.readDatedSchedule
+      ?? ((store, jobId, damagedMessage) => readDatedScheduleFromPort(schedulesFor(store), jobId, damagedMessage)),
+  };
 
   const jobWorkflow = createJobWorkflow({ drawsFor: ports.drawsFor });
   const estimate = createEstimateWorkflow({
@@ -154,14 +177,10 @@ export function createHostedCatalog(portOverrides?: Partial<HostedRuntimePorts>)
       createDrawsGetBookOperation({ drawsFor: ports.drawsFor, readInvoices: () => ({}) }),
     ],
   };
-  const scheduleReadWorkflow: Workflow = {
-    name: 'schedule',
-    refusals: { unknown_schedule: 404 },
-    operations: [createScheduleReadOperation(ports.schedulesFor)],
-  };
+  const scheduleWorkflow = createScheduleWorkflow({ scheduleStoreFor: ports.schedulesFor });
   const themeWorkflow = createThemeWorkflow({ themeStoreFor: ports.themeStoreFor });
 
-  const workflows: readonly Workflow[] = [jobWorkflow, estimate.workflow, drawsReadWorkflow, scheduleReadWorkflow, themeWorkflow];
+  const workflows: readonly Workflow[] = [jobWorkflow, estimate.workflow, drawsReadWorkflow, scheduleWorkflow, themeWorkflow];
   const allOperations: readonly OperationDefinition[] = workflows.flatMap((workflow) => workflow.operations);
   const hostedOperations: readonly OperationDefinition[] = allOperations.filter((op) => HOSTED_OPERATION_ALLOWLIST.has(op.name));
   const workflowByOperation = new Map<string, Workflow>(
@@ -186,7 +205,7 @@ export function createHostedCatalog(portOverrides?: Partial<HostedRuntimePorts>)
         operation: name,
         error: {
           code: 'operation_not_hosted_yet',
-          message: `Operation ${name} is not enabled in the first hosted Jobs & Estimate slice.`,
+          message: `Operation ${name} is not enabled in the hosted workspace yet.`,
         },
       };
     }

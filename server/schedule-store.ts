@@ -7,21 +7,23 @@
  */
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import type { Actor } from '../src/jobs/revision.ts';
 import type { ScheduleDocument } from '../src/schedule/model.ts';
 import { stageScheduleDatabase } from './jobs-stage.ts';
 import { renameStoreFile } from './rename-store-file.ts';
+import type {
+  ScheduleAck,
+  ScheduleApplyResult,
+  ScheduleReadHistoryEntry,
+  ScheduleReadRecord,
+  ScheduleStorePort,
+  ScheduleWriteMeta,
+} from './runtime-ports.ts';
 
-export type ScheduleActor = { kind: 'person' | 'agent'; label?: string };
-
-export type ScheduleHistoryEntry = {
-  requestId: string;
-  revision: number;
-  actor: ScheduleActor;
-  operation: string;
-  at: string;
-};
-
-export type ScheduleAck = { requestId: string; baseRevision: number; revision: number; contentHash: string };
+export type ScheduleActor = Actor;
+export type ScheduleHistoryEntry = ScheduleReadHistoryEntry;
+export type ScheduleView = ScheduleReadRecord;
+export type { ScheduleAck, ScheduleApplyResult, ScheduleWriteMeta };
 
 type StoredSchedule = {
   revision: number;
@@ -35,30 +37,8 @@ type StoredSchedule = {
 type Database = { schedules: Record<string, StoredSchedule> };
 export const scheduleBackupFiles = { record: 'schedules.json' };
 
-export type ScheduleWriteMeta = { actor: ScheduleActor; operation: string; at: string };
-
-export type ScheduleApplyResult =
-  | { status: 'accepted'; ack: ScheduleAck; document: ScheduleDocument; previous: ScheduleDocument | null; entry: ScheduleHistoryEntry; replayed: boolean }
-  | { status: 'conflict'; serverRevision: number; serverDocument: ScheduleDocument }
-  | { status: 'rejected'; reason: 'request_id_reused' | 'unknown_schedule' | 'schedule_exists' };
-
-export type ScheduleView = { jobId: string; revision: number; document: ScheduleDocument; history: ScheduleHistoryEntry[] };
-
-export type ScheduleStore = {
+export type ScheduleStore = ScheduleStorePort & {
   directory: string;
-  read: (jobId: string) => ScheduleView | null;
-  readRevision: (jobId: string, revision: number) => { revision: number; document: ScheduleDocument; entry: ScheduleHistoryEntry | null } | null;
-  /** Create revision 1. Replaying the same requestId returns the first result; a different request on an existing schedule is refused. */
-  create: (jobId: string, request: { requestId: string; contentHash: string; meta: ScheduleWriteMeta }, document: () => ScheduleDocument) => ScheduleApplyResult;
-  /**
-   * Read, check and write one schedule in a single step. `next` runs only after the replay and base-revision checks
-   * pass, and may throw to refuse the write; nothing is written then.
-   */
-  apply: (
-    jobId: string,
-    request: { requestId: string; baseRevision: number; contentHash: string; meta: ScheduleWriteMeta },
-    next: (current: ScheduleDocument) => ScheduleDocument,
-  ) => ScheduleApplyResult;
 };
 
 const idPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/;

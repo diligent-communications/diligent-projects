@@ -63,6 +63,10 @@ export function httpScheduleTransport(fetcher: typeof fetch = (...args) => fetch
         if (!saved) throw new UnknownOutcome('schedule.save was stale but no saved schedule could be read');
         return { kind: 'conflict', serverRevision: saved.revision, serverDocument: saved.document };
       }
+      // An explicit 501 unhosted refusal committed nothing and will not succeed on automatic retry.
+      if (status === 501 && answer.error.code === 'operation_not_hosted_yet') {
+        return { kind: 'refused', code: answer.error.code, message: answer.error.message };
+      }
       // A store or server failure says nothing about whether the save landed. A held schedule file (423
       // schedule_save_busy) is a retryable refusal that committed nothing; it takes the existing check-then-retry
       // reconciliation, so the same requestId and frozen body are sent again after the server has been read.
