@@ -8,7 +8,8 @@
  * Formula design. Typed amounts are Approved, each Draw cell and Owner paid. Everything else is a formula whose
  * cached value is worked out here in whole cents from those same cells:
  *   line      Billed to date = the issued Draw cells
- *             Left to bill   = Approved − every Draw cell − Owner paid (a Cost-Plus job's fixed lines show Approved)
+ *             Left to bill   = Approved − every Draw cell − Owner paid (a Cost-Plus job's fixed lines show Approved,
+ *                              and only while no Draw cell or Owner paid is against them)
  *             Projected final = the larger of Approved and every Draw cell
  *             Over (under)   = Projected final − Approved
  *   pool      the same three against the Contingency charge rows, which carry no totals of their own
@@ -16,7 +17,7 @@
  * An unknown Approved leaves its line's Left, Final and Over blank, and any total that needs it blank.
  */
 import { crc32Bytes, writeDocxZip, type ZipPart } from '../documents/docx-zip.ts';
-import type { CustomerDrawRow, CustomerDrawSheet } from './draws-workbook.ts';
+import { rowFigures, type CustomerDrawRow, type CustomerDrawSheet } from './draws-workbook.ts';
 
 export const xlsxMediaType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 
@@ -227,28 +228,26 @@ export function drawsWorksheet(sheet: CustomerDrawSheet) {
 
     const approvedAt = `${approvedColumn}${at}`;
     const paidText = paidColumn ? `-N(${paidColumn}${at})` : '';
-    const paid = row.ownerPaidCents ?? 0;
     const isPool = row.kind === 'pool';
     // The pool is spent by the charge rows, wherever the sheet places them.
     const spentCells = isPool ? charges.flatMap(({ index: charge }) => across(rowNumber(charge), everyDraw)) : across(at, everyDraw);
     const spentText = spentCells.length ? over('SUM', spentCells) : '0';
-    const spent = isPool ? chargeCents : add(row.draws);
-    // An unfunded pool counts as nothing; an unknown line amount stays unknown.
-    const approved = isPool ? row.approvedCents ?? 0 : row.approvedCents;
+    const figure = rowFigures(row, chargeCents);
     const approvedText = isPool ? `N(${approvedAt})` : approvedAt;
     const guard = (formula: string) => (isPool ? formula : `IF(COUNT(${approvedAt})=0,"",${formula})`);
     const limit = row.kind === 'line' && row.left === 'limit';
+    const unused = `ROUND(${spentText}${paidColumn ? `+N(${paidColumn}${at})` : ''},2)=0`;
     const left: Worked | null = held ? null : {
-      formula: guard(limit ? approvedAt : `ROUND(${approvedText}-${spentText}${paidText},2)`),
-      cents: approved === null ? null : limit ? approved : approved - spent - paid,
+      formula: guard(limit ? `IF(${unused},${approvedAt},"")` : `ROUND(${approvedText}-${spentText}${paidText},2)`),
+      cents: figure.left,
     };
     const final: Worked | null = held ? null : {
       formula: guard(`ROUND(MAX(${approvedText},${spentText}),2)`),
-      cents: approved === null ? null : Math.max(approved, spent),
+      cents: figure.final,
     };
     const change: Worked | null = held ? null : {
       formula: isPool ? `ROUND(${finalColumn}${at}-${approvedText},2)` : `IF(COUNT(${finalColumn}${at})=0,"",ROUND(${finalColumn}${at}-${approvedAt},2))`,
-      cents: approved === null ? null : final!.cents! - approved,
+      cents: figure.change,
     };
     const draws = row.kind === 'line' ? row.draws : columns.map(() => null);
     const billed = row.kind === 'line' ? billedCell(at, draws) : null;

@@ -13,14 +13,16 @@ import { drawsStoreFor } from '../../server/draws-store.ts';
 import { createJobStore } from '../../server/job-store.ts';
 import { runOperation, type OperationAnswer } from '../../server/operations.ts';
 import { extractZipPart, readDocxZip } from '../documents/docx-zip.ts';
+import { applyDrawCommand } from './commands.ts';
 import { drawSheetRows } from './draws-sheet.ts';
 import { columnName, drawsWorkbookBytes, drawsWorkbookFileName } from './draws-xlsx.ts';
-import { customerDrawSheet, separateTaxReason, type CustomerDrawSheet } from './draws-workbook.ts';
-import { drawHelperRows } from './engine.ts';
+import { customerDrawSheet, mismatchReason, separateTaxReason, type CustomerDrawSheet } from './draws-workbook.ts';
+import { drawHelperRows, lineAvailability } from './engine.ts';
 import { syntheticDrawBook } from './fixtures.ts';
+import issuedBeforeLineTax from './issued-before-tax.fixture.json' with { type: 'json' };
 import type { DrawBook } from './model.ts';
 import { groupLinesForPacket } from './packet.ts';
-import { drawColumnAmounts, sheetDraws } from './sheet-figures.ts';
+import { drawColumnAmounts, drawJobSummary, lineFinish, lineLimitCell, sheetDraws } from './sheet-figures.ts';
 
 type Value = number | string | null;
 type Cell = { formula?: string; value: Value };
@@ -453,4 +455,146 @@ test('a carried held history with closed lines and orders billed inside lines ex
   assert.equal(cents(book.cells.get(`${column('Billed to date')}${row('Total, whole job')}`)!.value), 839_000);
   assert.equal(JSON.stringify(sheet).includes('Synthetic verbal approver'), false);
   assert.equal(JSON.stringify(sheet).includes('Synthetic office recorder'), false);
+});
+const synthetic = { actor: { kind: 'person' as const, label: 'Synthetic' }, requestId: 'synthetic-request', at: '2026-12-08T12:00:00.000Z' };
+const ownerPurchase = (sourceLineId: string | null, amountCents: number) => ({
+  ...synthetic, customerDrawId: `purchase-${sourceLineId}`, sourceLineId, sourceLabel: 'Source', amountCents, description: 'Synthetic purchase', date: '2026-12-08',
+});
+const bill = (drawId: string, lineId: string, currentCents: number) => ({ type: 'set_line_amount' as const, drawId, lineId, currentCents });
+const issue = (drawId: string) => ({ type: 'issue_draw' as const, drawId, issueDate: '2041-04-07' });
+
+/** The Draws sheet's Left, Final and Difference for one line, with the given Draw selected. */
+function screen(book: DrawBook, lineId: string, drawId = sheetDraws(book).at(-1)!.drawId) {
+  const row = drawHelperRows(book, drawId).find((line) => line.lineId === lineId)!;
+  const { finalCents, differenceCents } = lineFinish(row);
+  return [lineLimitCell(row, book.pricing === 'cost_plus'), finalCents, differenceCents];
+}
+
+/** The workbook's Left (or Billable), Projected final and Over for one row. */
+function written(book: Workbook, label: string, read = (address: string) => book.cells.get(address)!.value) {
+  const { headings, at } = layout(book);
+  const left = headings.some((heading) => heading.startsWith('Billable')) ? 'Billable' : 'Left to bill';
+  const over = left === 'Billable' ? 'Difference' : 'Over (under)';
+  return [left, 'Projected final', over].map((start) => cents(read(at(label, start))));
+}
+
+test('an owner-paid line on a newest issued Draw shows one balance on the Draws sheet and in the workbook', async () => {
+  const source = paperCommands(syntheticDrawBook(0), [{ type: 'create_draft', drawId: 'one' }, bill('one', 'ln-walls', 600_000), issue('one')], authorization);
+  source.customerDraws = [ownerPurchase('ln-walls', 50_000)];
+  const left = 2_400_000 - 600_000 - 50_000;
+  assert.equal(lineAvailability(source, source.lines[1]!).remainingCents, left);
+  assert.deepEqual(screen(source, 'ln-walls'), [left, 2_400_000, 0]);
+  const book = await open(project(source));
+  assert.deepEqual(written(book, 'Wall framing'), screen(source, 'ln-walls'));
+  assertCachedValuesHold(book);
+  assertMatchesSheet(source, book);
+  assert.equal(cents(book.cells.get(layout(book).at('Total, whole job', 'Left to bill'))!.value), drawJobSummary(source).leftCents);
+  // The issued Draw's frozen amount and what it had billed are untouched.
+  assert.deepEqual(drawHelperRows(source, 'one').filter((row) => row.lineId === 'ln-walls').map((row) => [row.priorBilledCents, row.actualDrawCents, row.toDateCents]), [[0, 600_000, 600_000]]);
+});
+
+test('an earlier Draw keeps its own cutoff, and the workbook covers every draft where the sheet shows one', async () => {
+  const one = paperCommands(syntheticDrawBook(0), [{ type: 'create_draft', drawId: 'one' }, bill('one', 'ln-walls', 600_000), issue('one')], authorization);
+  const later = paperCommands(one, [{ type: 'create_draft', drawId: 'two' }, bill('two', 'ln-walls', 100_000)]);
+  later.customerDraws = [ownerPurchase('ln-walls', 50_000)];
+  assert.equal(screen(later, 'ln-walls', 'one')[0], 1_800_000, 'Draw 1 is not rewritten by what followed it');
+  assert.equal(screen(later, 'ln-walls', 'two')[0], 1_650_000);
+  assertMatchesSheet(later, await open(project(later)));
+
+  const twoDrafts = paperCommands(one, [
+    { type: 'create_draft', drawId: 'two' }, { type: 'create_draft', drawId: 'three' }, bill('two', 'ln-walls', 100_000), bill('three', 'ln-walls', 200_000),
+  ]);
+  const book = await open(project(twoDrafts));
+  assert.equal(screen(twoDrafts, 'ln-walls', 'three')[0], 1_600_000);
+  assert.deepEqual(written(book, 'Wall framing'), [1_500_000, 2_400_000, 0]);
+  assert.equal(lineAvailability(twoDrafts, twoDrafts.lines[1]!).remainingCents, 1_500_000);
+});
+
+/** A Draw issued with tax on top, before inclusive acceptance: that tax is credited against its lines. */
+function taxOnTopBook(): DrawBook {
+  const packet = structuredClone(issuedBeforeLineTax.face.packet) as unknown as NonNullable<DrawBook['draws'][number]['issue']>['snapshot'];
+  const book = syntheticDrawBook(825);
+  book.draws.push({
+    drawId: packet.drawId, status: 'issued',
+    entries: packet.groups.flatMap((group) => group.lines.map((line) => ({ lineId: line.lineId, currentCents: line.currentCents, percentCompleteBps: null }))),
+    contingencyRows: packet.contingency.rows,
+    issue: { snapshot: packet, drawNumber: 1, issuedAt: synthetic.at, chargeId: 'synthetic-charge', invoiceId: 'synthetic-invoice', actor: synthetic.actor, requestId: synthetic.requestId },
+  });
+  return book;
+}
+
+test('tax credited on a newest issued Draw comes off Left on both, and a figure that cannot be matched makes no workbook', async () => {
+  const source = taxOnTopBook();
+  const remaining = lineAvailability(source, source.lines[0]!).remainingCents!;
+  assert.equal(remaining, 350_500);
+  assert.equal(screen(source, 'ln-foundation')[0], remaining);
+  const book = await open(project(source));
+  assert.equal(written(book, 'Foundation')[0], remaining);
+  assertMatchesSheet(source, book);
+
+  // Re-accepted at the net amount: the credit puts the line over, which the sheet's Final does not count.
+  source.lines[0]!.approvedCents = 600_000;
+  assert.deepEqual(screen(source, 'ln-foundation'), [-49_500, 600_000, 0]);
+  assert.deepEqual(customerDrawSheet(source), { ok: false, reason: mismatchReason });
+});
+
+test('a Cost-Plus job states no Billable for a fixed change order once it is billed, and keeps signed Cost-Plus balances', async () => {
+  const base = syntheticDrawBook(0);
+  base.pricing = 'cost_plus';
+  base.lines = base.lines.map((line) => ({ ...line, pricing: 'cost_plus' as const }));
+  const unbilled = paperCommands(base, [
+    { type: 'add_change_order', changeOrder: { changeOrderId: 'order-gate', description: 'Side gate', amountCents: 45_000, taxable: true } },
+    { type: 'approve_change_order', changeOrderId: 'order-gate', approvedBy: 'Synthetic Customer', approvedOn: '2026-11-01' },
+    { type: 'set_manual_cost', lineId: 'ln-foundation', manualCostCents: 100_000 },
+    { type: 'create_draft', drawId: 'one' },
+  ], authorization);
+  const before = await open(project(unbilled));
+  assertCachedValuesHold(before);
+  assertMatchesSheet(unbilled, before);
+  assert.equal(written(before, 'Side gate')[0], 45_000, 'nothing billed: the limit is also what is left');
+  // Billing it in the file blanks the limit and the totals that would carry it.
+  const draw = layout(before).at('Side gate', 'Draw 1');
+  const edited = recalculate(before, { [draw]: 1 });
+  for (const label of ['Side gate', 'Change orders total', 'Total, whole job']) assert.equal(written(before, label, edited)[0], null, label);
+
+  const billed = paperCommands(unbilled, [
+    bill('one', 'order-gate', 45_000), bill('one', 'ln-foundation', 120_000), issue('one'),
+    { type: 'set_manual_cost', lineId: 'ln-foundation', manualCostCents: 50_000 },
+  ], authorization);
+  const book = await open(project(billed));
+  assertCachedValuesHold(book);
+  assert.deepEqual(written(book, 'Side gate'), [null, 45_000, 0]);
+  assert.equal(written(book, 'Change orders total')[0], null);
+  assert.equal(written(book, 'Total, whole job')[0], null);
+  assert.deepEqual(written(book, 'Foundation'), [-60_000, 120_000, 60_000]);
+  assert.deepEqual(written(book, 'Foundation'), screen(billed, 'ln-foundation'));
+  assert.equal(typeof written(book, 'Lines total')[0], 'number');
+  // The Draws sheet still shows its billing limit.
+  assert.equal(screen(billed, 'order-gate')[0], 45_000);
+  // Taking the billing back out of the file brings the limit back.
+  const cleared = recalculate(book, { [layout(book).at('Side gate', 'Draw 1')]: 0 });
+  assert.equal(written(book, 'Side gate', cleared)[0], 45_000);
+});
+
+test('a finished line carries no release note to the customer, and its release stays in the approved funding', async () => {
+  const unfinished = paperCommands(syntheticDrawBook(0), [
+    { type: 'create_draft', drawId: 'one' }, bill('one', 'ln-walls', 600_000), issue('one'), { type: 'create_draft', drawId: 'two' },
+  ], authorization);
+  const finished = applyDrawCommand(unfinished, { type: 'finish_line', drawId: 'two', lineId: 'ln-walls', confirmedCents: 1_800_000, confirmedRevision: 7 }, {
+    actor: synthetic.actor, requestId: 'finish', now: synthetic.at, chargeId: 'finish-charge', baseRevision: 7, lineTransferOwner: true,
+  });
+  assert.equal(drawHelperRows(finished, 'two').find((row) => row.lineId === 'ln-walls')!.releasedCents, 1_800_000);
+  const sheet = project(finished);
+  const book = await open(sheet);
+  assertCachedValuesHold(book);
+  assertMatchesSheet(finished, book);
+  const { at, row } = layout(book);
+  assert.equal(book.cells.get(`B${row('Wall framing')}`)!.value, 'Wall framing');
+  assert.doesNotMatch([...book.parts.values()].join('\n'), /Released|\(Bid |\$24,000\.00|\$18,000\.00/);
+  assert.equal(cents(book.cells.get(at('Wall framing', 'Approved'))!.value), 600_000);
+  assert.equal(cents(book.cells.get(at('Contingency amount', 'Approved'))!.value), 500_000 + 1_800_000);
+  const was = await open(project(unfinished));
+  for (const start of ['Approved', 'Draw 1', 'Draw 2', 'Billed to date']) {
+    assert.equal(cents(book.cells.get(at('Total, whole job', start))!.value), cents(was.cells.get(layout(was).at('Total, whole job', start))!.value), start);
+  }
 });

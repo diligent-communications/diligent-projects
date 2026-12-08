@@ -8,11 +8,11 @@
  */
 import { ownValue, type DrawInvoiceFact } from './client.ts';
 import { drawKindLabel, drawNumbers, drawSheetRows, pendingDrawNumber, type DrawSheetRow } from './draws-sheet.ts';
-import { acceptedDrawTaxRate, contingencyLedger, customerDrawUsage, drawHelperRows, entryCents, priorBilledCents, type DrawHelperRow } from './engine.ts';
+import { acceptedDrawTaxRate, contingencyLedger, customerDrawUsage, drawHelperRows, entryCents, lineAvailability, priorBilledCents, type DrawHelperRow } from './engine.ts';
 import { customerDrawsActive } from './customer-draws.ts';
-import { checkedSum, errorMessage, formatMoney, isBillingHeld, type Draw, type DrawBook, type DrawLine } from './model.ts';
+import { checkedSum, errorMessage, isBillingHeld, type Draw, type DrawBook, type DrawLine } from './model.ts';
 import { groupLinesForPacket } from './packet.ts';
-import { drawColumnAmounts, sheetDraws, wholeJobFigures } from './sheet-figures.ts';
+import { drawColumnAmounts, lineFinish, lineLimitCell, sheetDraws, sumKnown, wholeJobFigures } from './sheet-figures.ts';
 
 export type CustomerDrawColumn = {
   title: string;
@@ -33,7 +33,10 @@ export type CustomerDrawRow =
       /** One entry for each Draw column. Null is a blank cell, as on the sheet. */
       draws: (number | null)[];
       ownerPaidCents: number | null;
-      /** `balance` is approved less every Draw and owner purchase. `limit` is the sheet's Cost-Plus job billing limit. */
+      /**
+       * `balance` is approved less every Draw and owner purchase. `limit` is the sheet's Cost-Plus job billing limit,
+       * stated only while nothing is billed or paid against the line: after that it is not what is left.
+       */
       left: 'balance' | 'limit';
     }
   | { kind: 'charge'; code: string; label: string; indented: boolean; draws: (number | null)[] }
@@ -53,6 +56,22 @@ export type CustomerDrawSheet = {
 };
 
 export type CustomerDrawSheetResult = { ok: true; sheet: CustomerDrawSheet } | { ok: false; reason: string };
+
+/**
+ * The Left, Projected final and Over (under) a line or the Contingency amount starts at, in cents. The writer's cached
+ * values and the check against the ledger both use this. `chargeCents` is every Contingency charge row, which is what
+ * spends the pool. Null is a blank cell.
+ */
+export function rowFigures(row: Extract<CustomerDrawRow, { kind: 'line' | 'pool' }>, chargeCents: number) {
+  // An unfunded pool counts as nothing; an unknown line amount stays unknown.
+  const approved = row.kind === 'pool' ? row.approvedCents ?? 0 : row.approvedCents;
+  if (approved === null) return { left: null, final: null, change: null };
+  const spent = row.kind === 'pool' ? chargeCents : checkedSum(row.draws.map((cents) => cents ?? 0));
+  const used = spent + (row.ownerPaidCents ?? 0);
+  const final = Math.max(approved, spent);
+  const left = row.kind === 'line' && row.left === 'limit' ? (used === 0 ? approved : null) : approved - used;
+  return { left, final, change: final - approved };
+}
 
 export const mismatchReason = 'The Draw figures could not be matched line for line, so no workbook was made.';
 export const separateTaxReason = 'These Draws add tax apart from the line amounts, so a workbook of line amounts would not show what the customer is charged. Accept the estimate again with tax-inclusive line totals first.';
@@ -112,6 +131,8 @@ function project(book: DrawBook, invoices: Record<string, DrawInvoiceFact> | und
   const costPlusMembers: number[] = [];
   const orderMembers: number[] = [];
   const allMembers: number[] = [];
+  /** The sheet's own row behind each line row, for the check below. */
+  const sources = new Map<number, DrawHelperRow>();
 
   const lineRow = (row: Extract<DrawSheetRow, { kind: 'line' }>) => {
     const line: DrawHelperRow = row.line;
@@ -132,19 +153,18 @@ function project(book: DrawBook, invoices: Record<string, DrawInvoiceFact> | und
     const order = line.changeOrderId ? orderNumbers.get(line.changeOrderId) : undefined;
     // The code column carries the order number, so its description does not repeat it.
     const orderPrefix = order === undefined ? '' : `CO ${order} · `;
-    const released = line.releasedCents == null ? ''
-      : ` (Bid ${formatMoney(line.acceptedCents)} · Released ${formatMoney(line.releasedCents)})`;
     const costPlusLine = line.pricing === 'cost_plus';
     const index = rows.push({
       kind: 'line',
       code: order !== undefined ? `CO ${order}` : saved?.itemCode ?? (saved?.group ? saved.costCode ?? '' : ''),
-      label: `${orderPrefix && line.label.startsWith(orderPrefix) ? line.label.slice(orderPrefix.length) : line.label}${costPlusLine && !costPlusJob ? ' · Cost-Plus' : ''}${released}`,
+      label: `${orderPrefix && line.label.startsWith(orderPrefix) ? line.label.slice(orderPrefix.length) : line.label}${costPlusLine && !costPlusJob ? ' · Cost-Plus' : ''}`,
       indented: row.indented === true,
       approvedCents: held ? null : line.approvedCents,
       draws: cells,
       ownerPaidCents: paid(line.lineId),
       left: costPlusJob && !costPlusLine ? 'limit' : 'balance',
     }) - 1;
+    sources.set(index, line);
     allMembers.push(index);
     if (line.changeOrderId) orderMembers.push(index);
     else (costPlusLine ? costPlusMembers : fixedMembers).push(index);
@@ -199,6 +219,7 @@ function project(book: DrawBook, invoices: Record<string, DrawInvoiceFact> | und
     rows,
   };
   reconcile(book, sheet, draws, amounts, lines, allMembers);
+  if (!held) reconcileBalances(book, sheet, draws, lines, allMembers, sources);
   return sheet;
 }
 
@@ -221,4 +242,37 @@ function reconcile(
     const total = checkedSum(counted.map((row) => (row.kind === 'line' || row.kind === 'pool' ? row.approvedCents ?? 0 : 0)));
     if (total !== approvedCents) throw new Refused(mismatchReason);
   }
+}
+
+/**
+ * Left, Final and Over must be the ledger's, which counts every Draw as the workbook does. The Draws sheet shows one
+ * draft at a time, so it is compared only when no draft is open besides the newest Draw, the one it opens on.
+ */
+function reconcileBalances(
+  book: DrawBook, sheet: CustomerDrawSheet, draws: readonly Draw[], lines: readonly DrawHelperRow[],
+  members: readonly number[], sources: ReadonlyMap<number, DrawHelperRow>,
+) {
+  const sameScope = draws.every((draw) => draw.status !== 'draft' || draw === draws.at(-1));
+  const counted = members.map((index) => ({ row: sheet.rows[index]!, source: sources.get(index) }));
+  const chargeCents = checkedSum(counted.flatMap(({ row }) => (row.kind === 'charge' ? row.draws.map((cents) => cents ?? 0) : [])));
+  const worked = counted.flatMap(({ row, source }) => (row.kind === 'line' || row.kind === 'pool' ? [{ source, ...rowFigures(row, chargeCents) }] : []));
+  const match = (figure: number | null, expected: number | null) => {
+    if (figure !== expected) throw new Refused(mismatchReason);
+  };
+  for (const { source, left, final, change } of worked) {
+    const ledgerLeft = source ? lineAvailability(book, book.lines.find((line) => line.lineId === source.lineId)!).remainingCents
+      : contingencyLedger(book).remainingCents;
+    // A blank Left claims nothing. The ledger has no balance for an unfunded pool or a Cost-Plus line with no cost yet.
+    if (left !== null && ledgerLeft !== null) match(left, ledgerLeft);
+    if (!source || !sameScope) continue;
+    const finish = lineFinish(source);
+    match(final, finish.finalCents);
+    match(change, finish.differenceCents);
+    if (left !== null) match(left, lineLimitCell(source, sheet.costPlusJob));
+  }
+  if (!sameScope) return;
+  const whole = wholeJobFigures(book, lines);
+  match(sumKnown(worked.map(({ final }) => final)), whole.finalCents);
+  const left = sumKnown(worked.map((figures) => figures.left));
+  if (left !== null) match(left, whole.leftCents);
 }
