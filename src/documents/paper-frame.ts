@@ -17,9 +17,11 @@ export type PaperCommand =
   /** An approved original page carried unchanged, with only its designated fields drawn in. */
   | { kind: 'form'; x: number; y: number; width: number; height: number; form: string; revision: string; sha256: string;
       fields: readonly { name: string; value: string; x: number; y: number; size: number }[] }
-  /** One working-preview page of an attached original-template PDF (never emitted as a kept contract without trusted verification). */
+  /** One working-preview page of an original-template PDF (never emitted as a kept contract in this build). */
   | { kind: 'original-page'; x: number; y: number; width: number; height: number; title: string; templateSha256: string;
-      bindingDigest: string; renderedPdfSha256: string; workingPreviewOnly: boolean; pageIndex: number; pageNumber: number; pageCount: number;
+      bindingDigest: string; renderedPdfSha256: string; workingPreviewOnly: boolean;
+      pdfVerification?: 'unverified_working_preview' | 'verified_working_preview'; receiptDigest?: string;
+      pageIndex: number; pageNumber: number; pageCount: number;
       summary?: readonly { label: string; value: string }[]; signingBlanks?: readonly string[] };
 
 const margin = 28;

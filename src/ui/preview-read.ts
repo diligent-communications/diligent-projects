@@ -1,11 +1,16 @@
 import { callDrawsOperation } from '../draws/http-transport.ts';
-import { contractPacketLayout, type ContractPacketDocument } from '../documents/contract-packet.ts';
+import {
+  contractPacketLayout,
+  type ContractPacketDocument,
+  type OriginalTemplatePdfVerification,
+} from '../documents/contract-packet.ts';
 import type { ContractPaperReadiness } from '../documents/contract-paper.ts';
 import type {
   OriginalTemplateBindingIdentity,
   OriginalTemplateProofOptions,
   TemplateReadinessReport,
 } from '../documents/original-contract-template.ts';
+import type { RenderedContractCompletenessReceipt } from '../documents/rendered-contract-completeness.ts';
 import type { PaperFile } from '../documents/paper.ts';
 import {
   proposalPaper,
@@ -38,7 +43,8 @@ export type OriginalTemplatePreviewPayload = {
   pinDigest: string;
   bindingDigest: string | null;
   binding: OriginalTemplateBindingIdentity | null;
-  pdfVerification: 'none' | 'unverified_working_preview';
+  pdfVerification: OriginalTemplatePdfVerification;
+  verificationReceipt?: RenderedContractCompletenessReceipt;
   keepEligible: false;
   filledDocx: {
     fileName: string;

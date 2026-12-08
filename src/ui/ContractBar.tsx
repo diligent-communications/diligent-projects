@@ -463,6 +463,17 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signi
               Unverified working preview PDF: {contractKeep.template.renderedPdfName}
               {contractKeep.template.renderedPdfPageCount > 0 ? ` (${contractKeep.template.renderedPdfPageCount} pages)` : ''} — not verified against filled DOCX; cannot be kept or signed.
             </p>
+          ) : contractKeep.template.preview?.pdfVerification === 'verified_working_preview' ? (
+            <p className="contract-keep-note" role="status" data-contract-verified-preview="">
+              Verified working preview PDF
+              {contractKeep.template.renderedPdfPageCount > 0 ? ` (${contractKeep.template.renderedPdfPageCount} pages` : ''}
+              {contractKeep.template.preview.verificationReceipt
+                ? `${contractKeep.template.renderedPdfPageCount > 0 ? ' · ' : ' ('}receipt ${contractKeep.template.preview.verificationReceipt.receiptDigest.slice(0, 12)})`
+                : contractKeep.template.renderedPdfPageCount > 0
+                  ? ')'
+                  : ''}
+              {' — checked against filled DOCX; working preview only, cannot be kept or signed.'}
+            </p>
           ) : null}
           {templatePrefills.length > 0 ? (
             <details

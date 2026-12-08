@@ -13,6 +13,7 @@ import {
   contractPacketTextMode,
   renderContractPacket,
   type ContractPacketDocument,
+  type OriginalTemplatePdfVerification,
 } from '../src/documents/contract-packet.ts';
 import type { ContractPaperReadiness, ContractPaperWording } from '../src/documents/contract-paper.ts';
 import {
@@ -23,13 +24,20 @@ import {
   OriginalTemplateError,
   originalTemplateBindingDigest,
   resolveOriginalTemplatePlaces,
+  type OriginalContractTemplatePin,
   type OriginalTemplateBindingIdentity,
   type OriginalTemplateProofOptions,
   type TemplateReadinessReport,
 } from '../src/documents/original-contract-template.ts';
+import type { RenderedContractCompletenessReceipt } from '../src/documents/rendered-contract-completeness.ts';
 import { approvedFormIssue, noticeToCustomerForm } from '../src/documents/notice-form.ts';
 import type { ImportedPdfDocument } from '../src/documents/pdf-page-import.ts';
 import { approvedFormState, approvedFormUnavailable, readApprovedFormPage } from './approved-form-store.ts';
+import type {
+  ContractConverterService,
+  RenderAndVerifyContractInput,
+  VerifiedRenderedContract,
+} from './contract-converter.ts';
 import {
   contractTemplateIdPattern,
   decodeRenderedAgreementPdf,
@@ -59,7 +67,7 @@ import { buildDraftPacketPreview } from '../src/draws/packet.ts';
 import { estimatePacketDigest } from '../src/jobs/packet.ts';
 import { readBusinessLogo } from './billing-logo.ts';
 import { billingStoreFor, type BillingHistoryEntry, type BillingStore, type StoredInvoice } from './billing-store.ts';
-import { idPattern, jobIdField, OperationFailure, readJobOrThrow, type Workflow } from './catalog.ts';
+import { idPattern, jobIdField, OperationFailure, readJobOrThrow, type OperationContext, type Workflow } from './catalog.ts';
 import { readAcceptedEstimatePacket } from './draws-operations.ts';
 import { drawsStoreFor, ownValue, type DrawsStore } from './draws-store.ts';
 import { estimateLockState } from './estimate-lock.ts';
@@ -535,6 +543,8 @@ export type ContractComposeOptions = {
   proofOptions?: OriginalTemplateProofOptions;
   renderedAgreementPdfBase64?: string;
   renderedAgreementBindingDigest?: string;
+  /** Server-only verified render result from the registered internal converter; never supplied by callers. */
+  verifiedRenderedOriginal?: VerifiedRenderedContract;
   today?: string;
   requireCustomerReady: boolean;
   /** Read only: never set up wording.json, and read the proposal from its stage while publication is pending. */
@@ -548,7 +558,8 @@ export type OriginalTemplatePreviewInfo = {
   pinDigest: string;
   bindingDigest: string | null;
   binding: OriginalTemplateBindingIdentity | null;
-  pdfVerification: 'none' | 'unverified_working_preview';
+  pdfVerification: OriginalTemplatePdfVerification;
+  verificationReceipt?: RenderedContractCompletenessReceipt;
   keepEligible: false;
   filledDocx: {
     fileName: string;
@@ -694,6 +705,7 @@ export function composeAcceptedContract(
   proposalPaper: KeptDrawPaper;
   originalTemplate?: OriginalTemplatePreviewInfo;
   renderedOriginal?: { sha256: string; document: ImportedPdfDocument };
+  preparedOriginalRender?: RenderAndVerifyContractInput;
 } {
   if (!entry.proposalPaper && !entry.proposalLayout) {
     throw new OperationFailure(
@@ -727,12 +739,14 @@ export function composeAcceptedContract(
     bindingDigest: string | null;
     binding: OriginalTemplateBindingIdentity | null;
     renderedPdfSha256: string | null;
-    pdfVerification: 'none' | 'unverified_working_preview';
+    pdfVerification: OriginalTemplatePdfVerification;
+    verificationReceipt?: RenderedContractCompletenessReceipt;
     pageCount: number;
     report: TemplateReadinessReport;
   } | undefined;
   let originalTemplateInfo: OriginalTemplatePreviewInfo | undefined;
   let renderedOriginal: { sha256: string; document: ImportedPdfDocument } | undefined;
+  let preparedOriginalRender: RenderAndVerifyContractInput | undefined;
 
   if (options.templateId !== undefined) {
     const installed = readContractTemplate(store.directory, options.templateId);
@@ -841,6 +855,7 @@ export function composeAcceptedContract(
         const bindingDigest = originalTemplateBindingDigest(binding);
 
         let decodedPdf: ReturnType<typeof decodeRenderedAgreementPdf> | null = null;
+        let verifiedPdf: VerifiedRenderedContract | null = null;
         if (options.renderedAgreementPdfBase64 !== undefined) {
           decodedPdf = decodeRenderedAgreementPdf(options.renderedAgreementPdfBase64);
           if (!options.renderedAgreementBindingDigest || options.renderedAgreementBindingDigest !== bindingDigest) {
@@ -855,10 +870,58 @@ export function composeAcceptedContract(
             );
           }
           renderedOriginal = { sha256: decodedPdf.sha256, document: decodedPdf.document };
+        } else if (
+          options.renderedAgreementBindingDigest !== undefined
+          && options.renderedAgreementBindingDigest !== bindingDigest
+        ) {
+          throw new OperationFailure(
+            'rendered_agreement_pdf_stale',
+            'The supplied contract binding digest does not match the current server-owned contract binding identity. Refresh Preview and try again.',
+            {
+              templateId: installed.templateId,
+              expectedBindingDigest: bindingDigest,
+              suppliedBindingDigest: options.renderedAgreementBindingDigest,
+            },
+          );
+        } else if (options.verifiedRenderedOriginal !== undefined) {
+          const candidate = options.verifiedRenderedOriginal;
+          if (
+            candidate.receipt.bindingDigest !== bindingDigest
+            || candidate.receipt.filledDocxSha256 !== filled.sha256
+            || candidate.receipt.templateSha256 !== installed.pin.templateSha256
+            || candidate.renderedPdfSha256 !== candidate.receipt.renderedPdfSha256
+            || candidate.importedPdf.pages.length !== candidate.receipt.pageCount
+          ) {
+            throw new OperationFailure(
+              'rendered_agreement_pdf_stale',
+              'The contract binding identity changed while rendering the verified working preview. Refresh Preview and try again.',
+              {
+                templateId: installed.templateId,
+                expectedBindingDigest: bindingDigest,
+                verifiedBindingDigest: candidate.receipt.bindingDigest,
+              },
+            );
+          }
+          verifiedPdf = candidate;
+          renderedOriginal = { sha256: candidate.renderedPdfSha256, document: candidate.importedPdf };
+        } else {
+          preparedOriginalRender = {
+            filledDocxBytes: filled.docxBytes,
+            pin: installed.pin,
+            report,
+            binding,
+            bindingDigest,
+          };
         }
 
         const safeJob = jobId.trim().replace(/[^A-Za-z0-9._-]+/g, '-') || 'job';
-        const pdfVerification = decodedPdf ? ('unverified_working_preview' as const) : ('none' as const);
+        const pdfVerification: OriginalTemplatePdfVerification = decodedPdf
+          ? 'unverified_working_preview'
+          : verifiedPdf
+            ? 'verified_working_preview'
+            : 'none';
+        const renderedPdfSha256 = decodedPdf?.sha256 ?? verifiedPdf?.renderedPdfSha256 ?? null;
+        const renderedPageCount = decodedPdf?.document.pages.length ?? verifiedPdf?.importedPdf.pages.length ?? 0;
         originalTemplateInput = {
           templateId: installed.templateId,
           title: installed.title,
@@ -867,9 +930,10 @@ export function composeAcceptedContract(
           filledDocxSha256: filled.sha256,
           bindingDigest,
           binding,
-          renderedPdfSha256: decodedPdf?.sha256 ?? null,
+          renderedPdfSha256,
           pdfVerification,
-          pageCount: decodedPdf?.document.pages.length ?? 1,
+          ...(verifiedPdf ? { verificationReceipt: verifiedPdf.receipt } : {}),
+          pageCount: renderedPageCount > 0 ? renderedPageCount : 1,
           report,
         };
         originalTemplateInfo = {
@@ -880,6 +944,7 @@ export function composeAcceptedContract(
           bindingDigest,
           binding,
           pdfVerification,
+          ...(verifiedPdf ? { verificationReceipt: verifiedPdf.receipt } : {}),
           keepEligible: false,
           filledDocx: {
             fileName: `contract-${safeJob}-${installed.templateId}.docx`,
@@ -888,8 +953,8 @@ export function composeAcceptedContract(
             sha256: filled.sha256,
             bytesBase64: Buffer.from(filled.docxBytes).toString('base64'),
           },
-          renderedPdfSha256: decodedPdf?.sha256 ?? null,
-          renderedPageCount: decodedPdf?.document.pages.length ?? 0,
+          renderedPdfSha256,
+          renderedPageCount,
           report,
         };
       }
@@ -927,6 +992,7 @@ export function composeAcceptedContract(
       proposalPaper: entry.proposalPaper,
       ...(originalTemplateInfo ? { originalTemplate: originalTemplateInfo } : {}),
       ...(renderedOriginal ? { renderedOriginal } : {}),
+      ...(preparedOriginalRender ? { preparedOriginalRender } : {}),
     };
   } catch (error) {
     if (error instanceof ContractCompositionError) {
@@ -1196,6 +1262,233 @@ export function catchUpProposalPapers(
   }
 }
 
+export type PaperContractResult = PaperFile & {
+  preview?: ContractPacketDocument;
+  kept?: boolean;
+  revision?: number;
+  packetDigest?: string;
+  proposalSha256?: string;
+  keptAt?: string | null;
+  projectName?: string;
+  accepted?: boolean;
+  currentAcceptance?: boolean;
+  readiness?: ContractPaperReadiness;
+  originalTemplate?: OriginalTemplatePreviewInfo;
+};
+
+type PaperContractSyncOutcome =
+  | { kind: 'done'; result: PaperContractResult }
+  | { kind: 'render'; prepared: RenderAndVerifyContractInput };
+
+function executePaperContractSync(
+  context: OperationContext,
+  input: Record<string, unknown>,
+  options?: { verifiedRenderedOriginal?: VerifiedRenderedContract; prepareOnly?: boolean },
+): PaperContractSyncOutcome {
+  const {
+    jobId, revision: requestedRevision, packetDigest: requestedDigest, preview,
+    projectName, additionalOwnerName, includeAdditionalOwner,
+    templateId, templateInputs, cancellationNoticeApplies, proofOptions, renderedAgreementPdfBase64, renderedAgreementBindingDigest,
+  } = input as {
+    jobId: string;
+    revision?: number;
+    packetDigest?: string;
+    preview?: boolean;
+    projectName?: string;
+    additionalOwnerName?: string;
+    includeAdditionalOwner?: boolean;
+    templateId?: string;
+    templateInputs?: unknown;
+    cancellationNoticeApplies?: boolean;
+    proofOptions?: unknown;
+    renderedAgreementPdfBase64?: string;
+    renderedAgreementBindingDigest?: string;
+  };
+  const job = readJobOrThrow(context.store, jobId);
+  const draws = drawsStoreFor(context.store);
+  const record = draws.read(jobId);
+  if (!record) {
+    throw new OperationFailure('estimate_not_accepted', 'Accept the estimate before reading a contract PDF.', { jobId });
+  }
+  const lock = estimateLockState(context.store, record, job);
+  let entry: AcceptedEstimatePacket | null = null;
+  let revision: number;
+  if (requestedDigest !== undefined) {
+    entry = acceptedPacketByDigest(record.book, jobId, requestedDigest, requestedRevision, 'contract');
+    revision = entry.estimateRevision;
+  } else {
+    if (requestedRevision === undefined) {
+      if (!lock.locked) {
+        if (lock.acceptedRevision === null && lock.history.length === 0) {
+          throw new OperationFailure('estimate_not_accepted', 'Accept the estimate before reading a contract PDF.', { jobId });
+        }
+        throw new OperationFailure(
+          'estimate_unlocked',
+          'The estimate is unlocked. Pass revision to read a previously kept contract, or accept the estimate first.',
+          { jobId },
+        );
+      }
+      if (lock.acceptedRevision === null) {
+        throw new OperationFailure('accepted_revision_unavailable', 'The accepted estimate revision is unavailable.', { jobId });
+      }
+      revision = lock.acceptedRevision;
+    } else {
+      revision = requestedRevision;
+    }
+    entry = readAcceptedEstimatePacket(record.book, revision);
+  }
+  if (!entry) {
+    const wasAccepted = lock.history.some((event) => event.kind === 'accepted' && event.estimateRevision === revision);
+    if (wasAccepted) {
+      if (isBillingHeld(record.book)) {
+        throw new OperationFailure('carried_billing_held', messageForCode('carried_billing_held'), { jobId, revision });
+      }
+      throw new OperationFailure('paper_not_kept', 'This accepted estimate has no kept contract PDF.', { jobId, revision });
+    }
+    throw new OperationFailure('estimate_not_accepted', `Revision ${revision} of job ${jobId} is not an accepted estimate.`, { jobId, revision });
+  }
+  const latestCurrent = lock.locked && lock.acceptedRevision !== null
+    ? readAcceptedEstimatePacket(record.book, lock.acceptedRevision)
+    : null;
+  const currentAcceptance = lock.locked
+    && lock.acceptedRevision === revision
+    && latestCurrent?.packet.digest === entry.packet.digest;
+
+  if (entry.contractPaper !== undefined || entry.contractLayout !== undefined) {
+    if (options?.verifiedRenderedOriginal !== undefined) {
+      throw new OperationFailure(
+        'rendered_agreement_pdf_stale',
+        'A contract was kept while the working preview was rendering. Reload Preview to view the kept contract.',
+        { jobId, revision },
+      );
+    }
+    const verified = verifyKeptContractPaper(context.store.directory, jobId, entry);
+    const { preview: keptPreview, proposalPaper } = verified;
+    const file = sourced(verified.file, acceptedSource(jobId, entry));
+    return {
+      kind: 'done',
+      result: preview
+        ? {
+            ...file,
+            preview: keptPreview,
+            kept: true,
+            revision: entry.estimateRevision,
+            packetDigest: entry.packet.digest,
+            proposalSha256: proposalPaper.sha256,
+            keptAt: entry.contractKeptAt ?? null,
+            projectName: entry.contractProjectName ?? keptPreview.subject,
+            accepted: true,
+            currentAcceptance,
+            readiness: keptPreview.readiness,
+          }
+        : file,
+    };
+  }
+
+  if (isBillingHeld(record.book)) {
+    throw new OperationFailure('carried_billing_held', messageForCode('carried_billing_held'), { jobId, revision });
+  }
+
+  if (!preview || !currentAcceptance) {
+    // Only the current acceptance can still be kept, so only it has setup to report. Nothing is written here.
+    const missing = currentAcceptance ? missingContractSetup(context.store, jobId, entry, context.now()) : [];
+    if (missing.length > 0) {
+      throw new OperationFailure(
+        'paper_not_kept',
+        `This accepted estimate has no kept contract PDF. Setup is missing: ${missing.join(' ')}`,
+        { jobId, revision, missing },
+      );
+    }
+    throw new OperationFailure('paper_not_kept', 'This accepted estimate has no kept contract PDF.', { jobId, revision });
+  }
+  if (!entry.proposalPaper && !entry.proposalLayout) {
+    throw new OperationFailure('paper_not_kept', 'This accepted estimate has no kept proposal PDF to preview a contract.', {
+      jobId,
+      revision,
+    });
+  }
+  finishProposalPaper(draws, jobId, entry);
+  const parsedInputs = parseTemplateInputs(templateInputs);
+  const parsedProof = parseProofOptions(proofOptions);
+  const { composed, proposalPaper, originalTemplate, renderedOriginal, preparedOriginalRender } = composeAcceptedContract(
+    context.store,
+    jobId,
+    entry,
+    context.now(),
+    {
+      ...(projectName !== undefined ? { projectName } : {}),
+      ...(additionalOwnerName !== undefined ? { additionalOwnerName } : {}),
+      ...(includeAdditionalOwner !== undefined ? { includeAdditionalOwner } : {}),
+      ...(templateId !== undefined ? { templateId } : {}),
+      ...(parsedInputs !== undefined ? { templateInputs: parsedInputs } : {}),
+      ...(cancellationNoticeApplies !== undefined ? { cancellationNoticeApplies } : {}),
+      ...(parsedProof !== undefined ? { proofOptions: parsedProof } : {}),
+      ...(renderedAgreementPdfBase64 !== undefined ? { renderedAgreementPdfBase64 } : {}),
+      ...(renderedAgreementBindingDigest !== undefined ? { renderedAgreementBindingDigest } : {}),
+      ...(options?.verifiedRenderedOriginal !== undefined ? { verifiedRenderedOriginal: options.verifiedRenderedOriginal } : {}),
+      today: context.today(),
+      requireCustomerReady: false,
+    },
+  );
+  if (options?.prepareOnly && preparedOriginalRender) {
+    return { kind: 'render', prepared: preparedOriginalRender };
+  }
+  const file = sourced(
+    renderContractFile(context.store.directory, composed, contractPacketFileName(jobId, true), renderedOriginal),
+    { ...acceptedSource(jobId, entry), status: 'working' },
+  );
+  return {
+    kind: 'done',
+    result: {
+      ...file,
+      preview: composed,
+      kept: false,
+      revision: entry.estimateRevision,
+      packetDigest: entry.packet.digest,
+      proposalSha256: proposalPaper.sha256,
+      keptAt: null,
+      projectName: composed.subject,
+      accepted: true,
+      currentAcceptance: true,
+      readiness: composed.readiness,
+      ...(originalTemplate ? { originalTemplate } : {}),
+    },
+  };
+}
+
+/**
+ * Three-phase async execution of `paper.contract` when an internal `ContractConverterService` is configured:
+ * 1. Synchronous preflight reads authoritative template, acceptance, proposal, filled DOCX, and binding.
+ * 2. Async single-attempt render + local completeness verification via the registered server converter.
+ * 3. Synchronous post-render revalidation re-reads authoritative server state, verifies exact binding parity,
+ *    and composes the verified working-preview packet (checked agreement pages + defect notice + original L&I
+ *    page + exact frozen Proposal) with zero store writes.
+ */
+export async function runPaperContractAsync(
+  context: OperationContext,
+  input: Record<string, unknown>,
+  contractConverter?: ContractConverterService,
+): Promise<PaperContractResult> {
+  if (!contractConverter) {
+    const syncOutcome = executePaperContractSync(context, input);
+    if (syncOutcome.kind !== 'done') {
+      throw new OperationFailure('paper_render_failed', 'Unexpected deferred render without converter.');
+    }
+    return syncOutcome.result;
+  }
+  const fixedNow = context.now();
+  const fixedToday = context.today();
+  const pinnedContext: OperationContext = { ...context, now: () => fixedNow, today: () => fixedToday };
+  const preflight = executePaperContractSync(pinnedContext, input, { prepareOnly: true });
+  if (preflight.kind === 'done') return preflight.result;
+  const verified = await contractConverter.renderAndVerify(preflight.prepared);
+  const completed = executePaperContractSync(pinnedContext, input, { verifiedRenderedOriginal: verified });
+  if (completed.kind !== 'done') {
+    throw new OperationFailure('paper_render_failed', 'Verified contract preview could not be composed.');
+  }
+  return completed.result;
+}
+
 const standaloneWaiverOperations = progressWaiverOperations((facts, slots, business, invoiceNumber, drawNumber, bindingDigest, madeAt, logo) => {
   try {
     const engine = load('jspdf') as { jsPDF: typeof jsPDF };
@@ -1227,6 +1520,9 @@ export const paperWorkflow: Workflow = {
     waiver_full_payment_required: 422, waiver_layout_invalid: 422, unknown_document: 404, document_integrity_mismatch: 503,
     contract_template_unavailable: 404, contract_template_unverified: 422, rendered_agreement_pdf_required: 422, rendered_agreement_pdf_invalid: 422,
     rendered_agreement_pdf_stale: 409, rendered_agreement_pdf_unverified: 422,
+    contract_converter_unavailable: 503, contract_converter_busy: 503, contract_converter_timeout: 504, contract_converter_failed: 502,
+    docx_digest_mismatch: 422, pdf_digest_mismatch: 422, unsupported_extraction_evidence: 422,
+    rendered_agreement_pdf_unverifiable: 422, rendered_agreement_pdf_incomplete: 422,
     cost_plus_cap_unsupported: 422, contingency_not_supported_in_template: 422, tax_rate_missing: 422,
     reconciliation_mismatch: 422, sov_reconciliation_mismatch: 422, allowance_reconciliation_mismatch: 422,
     template_pin_invalid: 422, template_digest_mismatch: 422, template_structure_mismatch: 422, template_token_not_found: 422, template_docx_invalid: 422, template_fill_incomplete: 422, template_text_unsupported: 422,
@@ -1284,165 +1580,12 @@ export const paperWorkflow: Workflow = {
       },
       required: ['jobId'], additionalProperties: false,
     },
-    run(context, input): PaperFile & {
-      preview?: ContractPacketDocument;
-      kept?: boolean;
-      revision?: number;
-      packetDigest?: string;
-      proposalSha256?: string;
-      keptAt?: string | null;
-      projectName?: string;
-      accepted?: boolean;
-      currentAcceptance?: boolean;
-      readiness?: ContractPaperReadiness;
-      originalTemplate?: OriginalTemplatePreviewInfo;
-    } {
-      const {
-        jobId, revision: requestedRevision, packetDigest: requestedDigest, preview,
-        projectName, additionalOwnerName, includeAdditionalOwner,
-        templateId, templateInputs, cancellationNoticeApplies, proofOptions, renderedAgreementPdfBase64, renderedAgreementBindingDigest,
-      } = input as {
-        jobId: string;
-        revision?: number;
-        packetDigest?: string;
-        preview?: boolean;
-        projectName?: string;
-        additionalOwnerName?: string;
-        includeAdditionalOwner?: boolean;
-        templateId?: string;
-        templateInputs?: unknown;
-        cancellationNoticeApplies?: boolean;
-        proofOptions?: unknown;
-        renderedAgreementPdfBase64?: string;
-        renderedAgreementBindingDigest?: string;
-      };
-      const job = readJobOrThrow(context.store, jobId);
-      const draws = drawsStoreFor(context.store);
-      const record = draws.read(jobId);
-      if (!record) {
-        throw new OperationFailure('estimate_not_accepted', 'Accept the estimate before reading a contract PDF.', { jobId });
+    run(context, input): PaperContractResult {
+      const outcome = executePaperContractSync(context, input);
+      if (outcome.kind !== 'done') {
+        throw new OperationFailure('paper_render_failed', 'Unexpected deferred render in synchronous paper.contract.');
       }
-      const lock = estimateLockState(context.store, record, job);
-      let entry: AcceptedEstimatePacket | null = null;
-      let revision: number;
-      if (requestedDigest !== undefined) {
-        entry = acceptedPacketByDigest(record.book, jobId, requestedDigest, requestedRevision, 'contract');
-        revision = entry.estimateRevision;
-      } else {
-        if (requestedRevision === undefined) {
-          if (!lock.locked) {
-            if (lock.acceptedRevision === null && lock.history.length === 0) {
-              throw new OperationFailure('estimate_not_accepted', 'Accept the estimate before reading a contract PDF.', { jobId });
-            }
-            throw new OperationFailure(
-              'estimate_unlocked',
-              'The estimate is unlocked. Pass revision to read a previously kept contract, or accept the estimate first.',
-              { jobId },
-            );
-          }
-          if (lock.acceptedRevision === null) {
-            throw new OperationFailure('accepted_revision_unavailable', 'The accepted estimate revision is unavailable.', { jobId });
-          }
-          revision = lock.acceptedRevision;
-        } else {
-          revision = requestedRevision;
-        }
-        entry = readAcceptedEstimatePacket(record.book, revision);
-      }
-      if (!entry) {
-        const wasAccepted = lock.history.some((event) => event.kind === 'accepted' && event.estimateRevision === revision);
-        if (wasAccepted) {
-          if (isBillingHeld(record.book)) {
-            throw new OperationFailure('carried_billing_held', messageForCode('carried_billing_held'), { jobId, revision });
-          }
-          throw new OperationFailure('paper_not_kept', 'This accepted estimate has no kept contract PDF.', { jobId, revision });
-        }
-        throw new OperationFailure('estimate_not_accepted', `Revision ${revision} of job ${jobId} is not an accepted estimate.`, { jobId, revision });
-      }
-      const latestCurrent = lock.locked && lock.acceptedRevision !== null
-        ? readAcceptedEstimatePacket(record.book, lock.acceptedRevision)
-        : null;
-      const currentAcceptance = lock.locked
-        && lock.acceptedRevision === revision
-        && latestCurrent?.packet.digest === entry.packet.digest;
-
-      if (entry.contractPaper !== undefined || entry.contractLayout !== undefined) {
-        const verified = verifyKeptContractPaper(context.store.directory, jobId, entry);
-        const { preview: keptPreview, proposalPaper } = verified;
-        const file = sourced(verified.file, acceptedSource(jobId, entry));
-        return preview
-          ? {
-              ...file,
-              preview: keptPreview,
-              kept: true,
-              revision: entry.estimateRevision,
-              packetDigest: entry.packet.digest,
-              proposalSha256: proposalPaper.sha256,
-              keptAt: entry.contractKeptAt ?? null,
-              projectName: entry.contractProjectName ?? keptPreview.subject,
-              accepted: true,
-              currentAcceptance,
-              readiness: keptPreview.readiness,
-            }
-          : file;
-      }
-
-      if (isBillingHeld(record.book)) {
-        throw new OperationFailure('carried_billing_held', messageForCode('carried_billing_held'), { jobId, revision });
-      }
-
-      if (!preview || !currentAcceptance) {
-        // Only the current acceptance can still be kept, so only it has setup to report. Nothing is written here.
-        const missing = currentAcceptance ? missingContractSetup(context.store, jobId, entry, context.now()) : [];
-        if (missing.length > 0) {
-          throw new OperationFailure(
-            'paper_not_kept',
-            `This accepted estimate has no kept contract PDF. Setup is missing: ${missing.join(' ')}`,
-            { jobId, revision, missing },
-          );
-        }
-        throw new OperationFailure('paper_not_kept', 'This accepted estimate has no kept contract PDF.', { jobId, revision });
-      }
-      if (!entry.proposalPaper && !entry.proposalLayout) {
-        throw new OperationFailure('paper_not_kept', 'This accepted estimate has no kept proposal PDF to preview a contract.', {
-          jobId,
-          revision,
-        });
-      }
-      finishProposalPaper(draws, jobId, entry);
-      const parsedInputs = parseTemplateInputs(templateInputs);
-      const parsedProof = parseProofOptions(proofOptions);
-      const { composed, proposalPaper, originalTemplate, renderedOriginal } = composeAcceptedContract(context.store, jobId, entry, context.now(), {
-        ...(projectName !== undefined ? { projectName } : {}),
-        ...(additionalOwnerName !== undefined ? { additionalOwnerName } : {}),
-        ...(includeAdditionalOwner !== undefined ? { includeAdditionalOwner } : {}),
-        ...(templateId !== undefined ? { templateId } : {}),
-        ...(parsedInputs !== undefined ? { templateInputs: parsedInputs } : {}),
-        ...(cancellationNoticeApplies !== undefined ? { cancellationNoticeApplies } : {}),
-        ...(parsedProof !== undefined ? { proofOptions: parsedProof } : {}),
-        ...(renderedAgreementPdfBase64 !== undefined ? { renderedAgreementPdfBase64 } : {}),
-        ...(renderedAgreementBindingDigest !== undefined ? { renderedAgreementBindingDigest } : {}),
-        today: context.today(),
-        requireCustomerReady: false,
-      });
-      const file = sourced(
-        renderContractFile(context.store.directory, composed, contractPacketFileName(jobId, true), renderedOriginal),
-        { ...acceptedSource(jobId, entry), status: 'working' },
-      );
-      return {
-        ...file,
-        preview: composed,
-        kept: false,
-        revision: entry.estimateRevision,
-        packetDigest: entry.packet.digest,
-        proposalSha256: proposalPaper.sha256,
-        keptAt: null,
-        projectName: composed.subject,
-        accepted: true,
-        currentAcceptance: true,
-        readiness: composed.readiness,
-        ...(originalTemplate ? { originalTemplate } : {}),
-      };
+      return outcome.result;
     },
   }, {
     name: 'paper.invoice', tool: 'paper_invoice', title: 'Read an invoice PDF',

@@ -54,7 +54,9 @@ function OriginalTemplatePage({ command }: { command: Extract<PaperCommand, { ki
         {`Working preview page ${command.pageNumber} of ${command.pageCount} · template ${command.templateSha256.slice(0, 12)} · binding ${command.bindingDigest.slice(0, 12)} · PDF ${command.renderedPdfSha256.slice(0, 12)}`}
       </text>
       <text x={center} y={top + 48} textAnchor="middle" fontSize={10} fill={color(gray.dark)}>
-        Unverified working preview — correspondence to the filled DOCX is not verified; not eligible for Keep or signing.
+        {command.pdfVerification === 'verified_working_preview'
+          ? `Verified working preview — checked against filled DOCX${command.receiptDigest ? ` (receipt ${command.receiptDigest.slice(0, 12)})` : ''}; not eligible for Keep or signing.`
+          : 'Unverified working preview — correspondence to the filled DOCX is not verified; not eligible for Keep or signing.'}
       </text>
       {summary.map((row, index) => (
         <text key={row.label} x={center} y={top + 78 + index * 18} textAnchor="middle" fontSize={10} fill={color(gray.dark)}>

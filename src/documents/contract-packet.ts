@@ -49,10 +49,19 @@ import type {
   OriginalTemplateReconciliation,
   TemplateReadinessReport,
 } from './original-contract-template.ts';
+import {
+  renderedContractCompletenessSchema,
+  type RenderedContractCompletenessReceipt,
+} from './rendered-contract-completeness.ts';
 import { renderPaperFrame, type ReadApprovedForm, type ReadOriginalContractPdf } from './render-paper.ts';
 import { papers as wordingPapers } from './wording.ts';
 
 export const contractPacketLayout = { name: 'contract-composed', version: 1 } as const;
+
+export type OriginalTemplatePdfVerification = 'none' | 'unverified_working_preview' | 'verified_working_preview';
+
+export const verifiedWorkingPreviewKeepBlockedIssue =
+  'Original-template Keep is unavailable in this build: verified working preview only until immutable contract custody is enabled.';
 
 /** Opt-in fallback text mode bound to the composed contract packet layout version. */
 export function contractPacketTextMode(paper: { layout: PaperLayout }): PaperTextMode | undefined {
@@ -136,7 +145,8 @@ export type ContractPacketInput = {
   noticeForm?: ApprovedFormState;
   /**
    * Optional original-template contract working preview metadata.
-   * Manually supplied PDFs remain unverified working previews only and cannot be kept until a trusted renderer proves correspondence.
+   * Both manually supplied PDFs (`unverified_working_preview`) and server-rendered verified PDFs
+   * (`verified_working_preview`) remain working previews only in this slice and cannot be kept.
    * `filledDocxSha256` and `bindingDigest` are null until all required non-signing places and checks pass.
    */
   originalTemplate?: {
@@ -148,7 +158,8 @@ export type ContractPacketInput = {
     bindingDigest: string | null;
     binding: OriginalTemplateBindingIdentity | null;
     renderedPdfSha256: string | null;
-    pdfVerification: 'none' | 'unverified_working_preview';
+    pdfVerification: OriginalTemplatePdfVerification;
+    verificationReceipt?: RenderedContractCompletenessReceipt;
     pageCount: number;
     report: TemplateReadinessReport;
   };
@@ -170,7 +181,8 @@ export type OriginalContractTemplateFill = {
   filledDocxSha256: string | null;
   bindingDigest: string | null;
   renderedPdfSha256: string | null;
-  pdfVerification: 'none' | 'unverified_working_preview';
+  pdfVerification: OriginalTemplatePdfVerification;
+  verificationReceipt?: RenderedContractCompletenessReceipt;
   pageCount: number;
   entries: Record<string, string>;
   signingBlanks: readonly { loc: string; key: string; scope: 'signature_or_initials' | 'untouched_section' }[];
@@ -869,11 +881,13 @@ function combineOriginalTemplateReadiness(
   for (const issue of filteredBase) {
     if (!merged.includes(issue)) merged.push(issue);
   }
-  // Fail closed: no trusted DOCX-to-PDF renderer exists in this slice, so manually supplied PDFs remain unverified working previews only.
+  // Fail closed: original-template Keep remains blocked in this working-preview-only slice.
   merged.push(
-    original.renderedPdfSha256
-      ? 'Original-template Keep is unavailable in this build: the attached PDF is an unverified working preview only and cannot prove correspondence to the filled DOCX.'
-      : 'Original-template Keep is unavailable in this build: filled DOCX downloads are for working review only until a trusted PDF renderer proves correspondence.',
+    original.pdfVerification === 'verified_working_preview'
+      ? verifiedWorkingPreviewKeepBlockedIssue
+      : original.renderedPdfSha256
+        ? 'Original-template Keep is unavailable in this build: the attached PDF is an unverified working preview only and cannot prove correspondence to the filled DOCX.'
+        : 'Original-template Keep is unavailable in this build: filled DOCX downloads are for working review only until a trusted PDF renderer proves correspondence.',
   );
   return {
     customerReady: false,
@@ -951,13 +965,23 @@ export function composeContractPacket(input: ContractPacketInput): ContractPacke
       bindingDigest: orig.bindingDigest,
       renderedPdfSha256: orig.renderedPdfSha256,
       pdfVerification: orig.pdfVerification,
+      ...(orig.verificationReceipt ? { verificationReceipt: structuredClone(orig.verificationReceipt) } : {}),
       pageCount: orig.pageCount,
       entries: { ...orig.report.resolvedValues },
       signingBlanks: orig.report.signingBlanks.map((entry) => ({ ...entry })),
       reconciliation: structuredClone(orig.report.reconciliation),
       proofOptions: { ...orig.report.proofOptions },
     };
+    checkOriginalTemplateFill(originalTemplate);
   }
+  const verifiedWorkingNoticeReady = Boolean(
+    originalTemplate
+    && originalTemplate.pdfVerification === 'verified_working_preview'
+    && originalTemplate.renderedPdfSha256 !== null
+    && !readiness.sample
+    && readiness.issues.length === 1
+    && readiness.issues[0] === verifiedWorkingPreviewKeepBlockedIssue,
+  );
   const frozenProposal = structuredClone(proposal);
   let noticeForm: NoticeFormFill | undefined;
   if (input.noticeForm?.state === 'verified') {
@@ -969,10 +993,10 @@ export function composeContractPacket(input: ContractPacketInput): ContractPacke
       // The original prints its own dollar sign before both bond or deposit blanks, so the amount is filled without one.
       bondOrDeposit: business.contractorBondOrDepositCents == null ? '' : formatMoney(business.contractorBondOrDepositCents).replace('$', ''),
     });
-    // The agency widget is measured only when the original would be printed. A DRAFT or SAMPLE packet prints a labelled
-    // placeholder and never draws the original, so no value is measured against its fonts or widths and the readiness
-    // lists what is missing. A customer-ready packet still refuses a value the widget cannot hold or print.
-    if (readiness.customerReady) {
+    // The agency widget is measured whenever the original page will be printed (customer-ready contracts or a
+    // verified working preview whose non-Keep setup is complete). Draft/sample packets with missing setup print a
+    // labelled placeholder and never draw the original.
+    if (readiness.customerReady || verifiedWorkingNoticeReady) {
       try {
         placeNoticeFormText(noticeToCustomerForm, noticeForm);
       } catch (error) {
@@ -1116,10 +1140,22 @@ export function frameContractPacket(
     throw new ContractCompositionError('composed_document_invalid', 'Composed contract sections are invalid or incomplete.');
   }
   if (hasOriginalTemplate) checkOriginalTemplateFill(paper.originalTemplate!);
-  // A marked packet holds a placeholder for the agency page, so its values are checked but never fitted to the original.
+  const showVerifiedOriginalPages = Boolean(
+    hasOriginalTemplate
+    && paper.originalTemplate!.pdfVerification === 'verified_working_preview'
+    && paper.originalTemplate!.renderedPdfSha256 !== null,
+  );
+  const showVerifiedNoticeForm = Boolean(
+    showVerifiedOriginalPages
+    && paper.noticeForm !== undefined
+    && !paper.readiness.sample
+    && paper.readiness.issues.length === 1
+    && paper.readiness.issues[0] === verifiedWorkingPreviewKeepBlockedIssue,
+  );
+  // A marked packet holds a placeholder for the agency page unless it is a verified working preview with all non-Keep
+  // setup complete, in which case the original L&I page prints verbatim inside application-owned working preview framing.
   const hasFormPage = paper.noticeForm !== undefined;
   if (paper.noticeForm !== undefined) checkNoticeFormFill(paper.noticeForm);
-  const noticeFormPage = paper.noticeForm === undefined || paper.mark ? undefined : frameNoticeForm(paper.noticeForm);
   if (
     !isRecord(paper.proposal)
     || paper.proposal.layout?.name !== proposalPaperLayout.name
@@ -1149,7 +1185,9 @@ export function frameContractPacket(
 
   const tools = paperTextHelpers(textMode);
   const originalCount = hasOriginalTemplate
-    ? (paper.mark || !paper.originalTemplate!.renderedPdfSha256 ? 1 : paper.originalTemplate!.pageCount)
+    ? (showVerifiedOriginalPages || (!paper.mark && paper.originalTemplate!.renderedPdfSha256)
+        ? paper.originalTemplate!.pageCount
+        : 1)
     : 0;
   const contractCount = contractFramed.pages.length;
   const formCount = hasFormPage ? 1 : 0;
@@ -1199,9 +1237,9 @@ export function frameContractPacket(
 
   const originalPages: PaperCommand[][] = !hasOriginalTemplate
     ? []
-    : mark || !paper.originalTemplate!.renderedPdfSha256
-      ? [frameOriginalTemplatePlaceholder(paper.originalTemplate!, mark ?? 'DRAFT', markCommand, totalPages)]
-      : frameOriginalTemplatePages(paper.originalTemplate!);
+    : showVerifiedOriginalPages || (!mark && paper.originalTemplate!.renderedPdfSha256)
+      ? frameOriginalTemplatePages(paper.originalTemplate!, mark ? { mark, totalPages } : undefined)
+      : [frameOriginalTemplatePlaceholder(paper.originalTemplate!, mark ?? 'DRAFT', markCommand, totalPages)];
 
   const proposalPages: PaperCommand[][] = proposalFramed.pages.map((page, index) => {
     const commands = page.map((command) => ({ ...command }));
@@ -1228,12 +1266,18 @@ export function frameContractPacket(
     return commands;
   });
 
-  // The kept contract carries the approved original with nothing added to it, not even a mark. A marked (DRAFT or
-  // SAMPLE) packet never shows the original page, filled or not: it holds a labelled placeholder in its place.
+  // The kept contract carries the approved original full-size with nothing added to it, not even a mark. A marked
+  // (DRAFT or SAMPLE) packet holds a labelled placeholder in its place unless it is a verified working preview with
+  // complete non-Keep setup, which renders the original L&I page verbatim with its authorized fields inside the narrow
+  // application-owned working preview frame.
+  const formPageNumber = originalCount + contractCount + 1;
   const formPage = !hasFormPage ? undefined
-    : mark && markCommand
-      ? frameNoticeFormPlaceholder(mark, markCommand, originalCount + contractCount + 1, totalPages)
-      : noticeFormPage;
+    : mark && markCommand && !showVerifiedNoticeForm
+      ? frameNoticeFormPlaceholder(mark, markCommand, formPageNumber, totalPages)
+      : frameNoticeForm(
+          paper.noticeForm!,
+          mark ? { mark, pageNumber: formPageNumber, totalPages } : undefined,
+        );
 
   return {
     width: 612,
@@ -1286,7 +1330,61 @@ function checkNoticeFormFill(fill: NoticeFormFill) {
   }
 }
 
-function frameNoticeForm(fill: NoticeFormFill): PaperCommand[] {
+// Application-owned narrow working-preview frame for imported pages on US Letter (612 x 792 pt):
+// 24 pt top & bottom warning strips with a 7.68 pt white gap leave a 92% proportionately contained original (563.04 x 728.64 pt).
+const workingPreviewFrameBox = { x: 24.48, y: 31.68, width: 563.04, height: 728.64 } as const;
+
+function workingPreviewPageFrame(
+  mark: 'DRAFT' | 'SAMPLE',
+  pageTag: string,
+  pageNumber: number,
+  totalPages: number,
+): PaperCommand[] {
+  const statusLabel = mark === 'SAMPLE' ? 'Sample' : 'Draft';
+  const { x, y, width, height } = workingPreviewFrameBox;
+  return [
+    // Half a point outside the contained original, so the 0.5 pt border stroke never paints over its edge.
+    { kind: 'box', x: x - 0.5, y: y - 0.5, width: width + 1, height: height + 1, ink: 'rule' },
+    { kind: 'fill', x: 0, y: 0, width: 612, height: 24, ink: 'light' },
+    { kind: 'rule', x: 0, y: 24, width: 612, ink: 'rule', weight: 0.5 },
+    {
+      kind: 'text',
+      value: `${mark} WORKING PREVIEW - NOT FOR KEEP OR SIGNING`,
+      x: 306,
+      y: 15.5,
+      size: 8.5,
+      face: 'bold',
+      ink: 'dark',
+      center: true,
+    },
+    { kind: 'fill', x: 0, y: 768, width: 612, height: 24, ink: 'light' },
+    { kind: 'rule', x: 0, y: 768, width: 612, ink: 'rule', weight: 0.5 },
+    {
+      kind: 'text',
+      value: `${statusLabel} working preview - not for signature`,
+      x: workingPreviewFrameBox.x,
+      y: 783,
+      size: 8,
+      face: 'plain',
+      ink: 'dark',
+    },
+    {
+      kind: 'text',
+      value: `${pageTag} / ${pageNumber} of ${totalPages}`,
+      x: workingPreviewFrameBox.x + workingPreviewFrameBox.width,
+      y: 783,
+      size: 8,
+      face: 'plain',
+      ink: 'muted',
+      right: true,
+    },
+  ];
+}
+
+function frameNoticeForm(
+  fill: NoticeFormFill,
+  workingFrame?: { mark: 'DRAFT' | 'SAMPLE'; pageNumber: number; totalPages: number },
+): PaperCommand[] {
   const form = noticeToCustomerForm;
   checkNoticeFormFill(fill);
   let fields;
@@ -1299,13 +1397,22 @@ function frameNoticeForm(fill: NoticeFormFill): PaperCommand[] {
     throw error;
   }
   const [, , width, height] = form.box;
-  return [{ kind: 'form', x: 0, y: 0, width, height, form: form.formNumber, revision: form.revision, sha256: fill.sha256, fields }];
+  if (!workingFrame) {
+    return [{ kind: 'form', x: 0, y: 0, width, height, form: form.formNumber, revision: form.revision, sha256: fill.sha256, fields }];
+  }
+  return [
+    { kind: 'form', ...workingPreviewFrameBox, form: form.formNumber, revision: form.revision, sha256: fill.sha256, fields },
+    ...workingPreviewPageFrame(workingFrame.mark, 'Notice to Customer', workingFrame.pageNumber, workingFrame.totalPages),
+  ];
 }
 
 function checkOriginalTemplateFill(fill: OriginalContractTemplateFill) {
   const hex64 = /^[0-9a-f]{64}$/;
   const hasFilledDocx = fill.filledDocxSha256 !== null;
   const hasBindingDigest = fill.bindingDigest !== null;
+  const validVerification = fill.pdfVerification === 'none'
+    || fill.pdfVerification === 'unverified_working_preview'
+    || fill.pdfVerification === 'verified_working_preview';
   if (
     !isRecord(fill)
     || typeof fill.templateId !== 'string' || !fill.templateId.trim()
@@ -1317,13 +1424,46 @@ function checkOriginalTemplateFill(fill: OriginalContractTemplateFill) {
     || (fill.bindingDigest !== null && (typeof fill.bindingDigest !== 'string' || !hex64.test(fill.bindingDigest)))
     || (!hasBindingDigest && (fill.renderedPdfSha256 !== null || fill.pdfVerification !== 'none'))
     || (fill.renderedPdfSha256 !== null && (typeof fill.renderedPdfSha256 !== 'string' || !hex64.test(fill.renderedPdfSha256)))
-    || (fill.pdfVerification !== 'none' && fill.pdfVerification !== 'unverified_working_preview')
+    || !validVerification
+    || (fill.pdfVerification === 'none' && fill.renderedPdfSha256 !== null)
+    || (fill.pdfVerification !== 'none' && fill.renderedPdfSha256 === null)
+    || (fill.pdfVerification !== 'verified_working_preview' && fill.verificationReceipt !== undefined)
     || !isWholeNonNegative(fill.pageCount) || fill.pageCount < 1
     || !isRecord(fill.entries)
     || !Array.isArray(fill.signingBlanks)
     || !isRecord(fill.reconciliation)
   ) {
     throw new ContractCompositionError('composed_document_invalid', 'Composed original contract template metadata is invalid.');
+  }
+  if (fill.pdfVerification === 'verified_working_preview') {
+    const receipt = fill.verificationReceipt;
+    if (
+      !isRecord(receipt)
+      || receipt.schema !== renderedContractCompletenessSchema
+      || receipt.templateSha256 !== fill.templateSha256
+      || receipt.filledDocxSha256 !== fill.filledDocxSha256
+      || receipt.renderedPdfSha256 !== fill.renderedPdfSha256
+      || receipt.bindingDigest !== fill.bindingDigest
+      || typeof receipt.planSha256 !== 'string' || !hex64.test(receipt.planSha256)
+      || typeof receipt.evidenceSha256 !== 'string' || !hex64.test(receipt.evidenceSha256)
+      || typeof receipt.receiptDigest !== 'string' || !hex64.test(receipt.receiptDigest)
+      || !isRecord(receipt.extractor)
+      || typeof receipt.extractor.name !== 'string' || !receipt.extractor.name.trim()
+      || typeof receipt.extractor.version !== 'string' || !receipt.extractor.version.trim()
+      || receipt.extractor.clipAware !== true
+      || receipt.extractor.visibilityAware !== true
+      || typeof receipt.extractor.rasterVisibilityVerified !== 'boolean'
+      || typeof receipt.extractor.clipGeometryVerified !== 'boolean'
+      || receipt.pageCount !== fill.pageCount
+      || !isWholeNonNegative(receipt.paragraphsVerified)
+      || !isWholeNonNegative(receipt.tablesVerified)
+      || !isWholeNonNegative(receipt.rowsVerified)
+      || !isWholeNonNegative(receipt.linesVerified)
+      || !isWholeNonNegative(receipt.headerFooterLinesIsolated)
+      || !Array.isArray(receipt.splitCantSplitRows)
+    ) {
+      throw new ContractCompositionError('composed_document_invalid', 'Verified original contract template preview is missing a valid completeness receipt.');
+    }
   }
 }
 
@@ -1362,7 +1502,10 @@ function frameOriginalTemplatePlaceholder(
   ];
 }
 
-function frameOriginalTemplatePages(fill: OriginalContractTemplateFill): PaperCommand[][] {
+function frameOriginalTemplatePages(
+  fill: OriginalContractTemplateFill,
+  workingFrame?: { mark: 'DRAFT' | 'SAMPLE'; totalPages: number },
+): PaperCommand[][] {
   const rec = fill.reconciliation;
   const summary = [
     { label: 'Template', value: `${fill.templateId} (${fill.templateSha256.slice(0, 12)})` },
@@ -1377,22 +1520,31 @@ function frameOriginalTemplatePages(fill: OriginalContractTemplateFill): PaperCo
   const signingBlanks = fill.signingBlanks
     .filter((entry) => entry.scope === 'signature_or_initials')
     .map((entry) => entry.key);
-  return Array.from({ length: fill.pageCount }, (_, pageIndex): PaperCommand[] => [{
-    kind: 'original-page',
-    x: 0,
-    y: 0,
-    width: 612,
-    height: 792,
-    title: fill.title,
-    templateSha256: fill.templateSha256,
-    bindingDigest: fill.bindingDigest!,
-    renderedPdfSha256: fill.renderedPdfSha256!,
-    workingPreviewOnly: fill.pdfVerification !== 'none',
-    pageIndex,
-    pageNumber: pageIndex + 1,
-    pageCount: fill.pageCount,
-    ...(pageIndex === 0 ? { summary, signingBlanks } : {}),
-  }]);
+  const verification = fill.pdfVerification === 'verified_working_preview'
+    ? ('verified_working_preview' as const)
+    : ('unverified_working_preview' as const);
+  const receiptDigest = fill.verificationReceipt?.receiptDigest;
+  const placement = workingFrame ? workingPreviewFrameBox : { x: 0, y: 0, width: 612, height: 792 };
+  return Array.from({ length: fill.pageCount }, (_, pageIndex): PaperCommand[] => [
+    {
+      kind: 'original-page',
+      ...placement,
+      title: fill.title,
+      templateSha256: fill.templateSha256,
+      bindingDigest: fill.bindingDigest!,
+      renderedPdfSha256: fill.renderedPdfSha256!,
+      workingPreviewOnly: fill.pdfVerification !== 'none',
+      pdfVerification: verification,
+      ...(receiptDigest ? { receiptDigest } : {}),
+      pageIndex,
+      pageNumber: pageIndex + 1,
+      pageCount: fill.pageCount,
+      ...(pageIndex === 0 ? { summary, signingBlanks } : {}),
+    },
+    ...(workingFrame
+      ? workingPreviewPageFrame(workingFrame.mark, 'Working preview', pageIndex + 1, workingFrame.totalPages)
+      : []),
+  ]);
 }
 
 /** Render the composed contract packet PDF through the shared renderPaperFrame / pdfWriter kit. */
