@@ -180,6 +180,12 @@
 .settings-control .settings-feedback { order: -1; }
 .settings-entry { justify-content: flex-end; }
 .settings-notice-entry { display: grid; gap: var(--base-size-8); min-width: 0; }
+.settings-source-files, .settings-source-files label {
+  display: grid;
+  gap: var(--base-size-8);
+  min-width: 0;
+}
+.settings-source-files input { min-width: 0; width: 100%; }
 .settings-row .form-input { min-width: 0; max-width: 100%; }
 
 .settings-control[data-control-kind="number"] .form-input {

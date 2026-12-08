@@ -55,6 +55,11 @@ import {
 } from '../server/catalog.ts';
 import { createDocumentsWordingOperations, documentsWordingRefusals } from '../server/documents-workflow.ts';
 import {
+  approvedSourceOperations, approvedSourceRefusals, createApprovedSourceOperations, isApprovedSourceOperation,
+} from '../server/approved-source-workflow.ts';
+import { runApprovedSourceOperation, type CustodyContext } from './approved-source-custody.ts';
+import { retryR2 } from './r2-retry.ts';
+import {
   DrawsRefusal,
   buildAcceptEstimatePlan,
   createDrawsWorkflow,
@@ -194,23 +199,6 @@ export function checkHostedRealWorkspaceAcceptSetup(params: {
   );
 }
 
-const R2_MAX_ATTEMPTS = 3;
-
-async function retryR2<T>(attempt: () => Promise<T>): Promise<T> {
-  let lastError: unknown;
-  for (let i = 0; i < R2_MAX_ATTEMPTS; i += 1) {
-    try {
-      return await attempt();
-    } catch (error) {
-      lastError = error;
-      if (i + 1 < R2_MAX_ATTEMPTS) {
-        await new Promise((resolve) => setTimeout(resolve, 15 * (i + 1)));
-      }
-    }
-  }
-  throw lastError;
-}
-
 const HOSTED_DRAW_COMMANDS: readonly DrawCommandType[] = [
   'create_draft',
   'remove_draft',
@@ -296,6 +284,7 @@ export const HOSTED_OPERATION_ALLOWLIST: ReadonlySet<string> = new Set([
   'documents.load_wording',
   'documents.remove_wording',
   'documents.update_settings',
+  ...approvedSourceOperations,
   'contract.read',
   'schedule.templates',
   'schedule.read',
@@ -333,9 +322,7 @@ export type HostedRuntimePorts = {
   timeZone?: string;
 };
 
-export type HostedAsyncContext = {
-  bucket: R2BucketLike;
-  workspaceId: string;
+export type HostedAsyncContext = CustodyContext & {
   assets?: AssetFetcher;
   timeZone?: string;
 };
@@ -567,9 +554,7 @@ const historyTransferRefusals: Record<string, number> = {
 
 const documentsWorkflowRefusals: Record<string, number> = {
   ...documentsWordingRefusals,
-  approved_form_unverified: 422,
-  approved_form_save_busy: 423,
-  notice_form_unavailable: 409,
+  ...approvedSourceRefusals,
 };
 
 const contractWorkflowRefusals: Record<string, number> = {
@@ -770,10 +755,21 @@ export function createHostedCatalog(portOverrides?: Partial<HostedRuntimePorts>)
     defaultRefusalStatus: 422,
     operations: createBillingSettingsOperations({ settingsFor: billingSettingsStoreFor }),
   };
+  function custodyRequiresAsync(): never {
+    throw new OperationFailure('approved_source_unavailable', 'Approved source custody requires hosted object storage.');
+  }
   const documentsWorkflow: Workflow = {
     name: 'documents',
     refusals: documentsWorkflowRefusals,
-    operations: createDocumentsWordingOperations({ wordingFor: wordingStoreFor }),
+    operations: [
+      ...createDocumentsWordingOperations({ wordingFor: wordingStoreFor }),
+      ...createApprovedSourceOperations({
+        'documents.template_status': custodyRequiresAsync,
+        'documents.load_contract_template': custodyRequiresAsync,
+        'documents.form_status': custodyRequiresAsync,
+        'documents.load_form': custodyRequiresAsync,
+      }),
+    ],
   };
   const contractWorkflow: Workflow = {
     name: 'contract',
@@ -1054,6 +1050,10 @@ async function readR2BytesWithRetry(
     };
 
     try {
+      if (isApprovedSourceOperation(definition.name)) {
+        const result = await runApprovedSourceOperation(store, definition.name, input, checkedActor, asyncContext, pinnedAt);
+        return { ok: true, operation: definition.name, result };
+      }
       if (definition.name === 'billing.set_logo') {
         const requestId = input.requestId as string;
 

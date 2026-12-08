@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { inflateSync } from 'node:zlib';
-import { approvedFormName, checkApprovedFormShape, type ApprovedForm, type ApprovedFormState } from '../src/documents/notice-form.ts';
-import { importPdfPage, maxPdfStreamUncompressedBytes, PdfImportError, type ImportedPdfPage } from '../src/documents/pdf-page-import.ts';
+import { maxApprovedFormBytes } from '../src/documents/approved-source-limits.ts';
+import { approvedFormName, type ApprovedForm, type ApprovedFormState } from '../src/documents/notice-form.ts';
+import type { ImportedPdfPage } from '../src/documents/pdf-page-import.ts';
+import { verifyApprovedFormPage } from './approved-source-codecs.ts';
 import { writeStage } from './billing-logo.ts';
 import { OperationFailure } from './catalog.ts';
 import { isSharingError, renameStoreFile } from './rename-store-file.ts';
@@ -14,10 +15,8 @@ import { isSharingError, renameStoreFile } from './rename-store-file.ts';
  * a different form. The originals are install data, not repository data, and are not part of a backup.
  */
 export const approvedFormFolder = 'approved-forms';
-export const maxApprovedFormBytes = 4 * 1024 * 1024;
+export { maxApprovedFormBytes };
 
-const inflate = (bytes: Uint8Array, maxOutputLength = maxPdfStreamUncompressedBytes) =>
-  new Uint8Array(inflateSync(bytes, { maxOutputLength }));
 const digest = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 const imported = new Map<string, ImportedPdfPage>();
 
@@ -29,9 +28,7 @@ export function approvedFormPath(directory: string, form: ApprovedForm) {
 function readOriginal(form: ApprovedForm, bytes: Uint8Array): ImportedPdfPage {
   const known = imported.get(form.sha256);
   if (known) return known;
-  const page = importPdfPage(bytes, inflate);
-  const problem = checkApprovedFormShape(form, page);
-  if (problem) throw new PdfImportError(problem);
+  const page = verifyApprovedFormPage(form, bytes);
   imported.set(form.sha256, page);
   return page;
 }

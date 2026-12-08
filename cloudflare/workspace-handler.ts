@@ -9,6 +9,7 @@ import { readEstimateSnapshot, sameJobSnapshot, type Actor, type JobDocument } f
 import { OperationFailure, validActor } from '../server/catalog.ts';
 import { decodeDocumentBase64 } from '../server/estimate-core.ts';
 import { hashBytes, isDocumentId, isStorageId } from '../server/job-store-types.ts';
+import type { CustodyPolicy } from './approved-source-custody.ts';
 import {
   authenticateRequest,
   hostedOriginRejection,
@@ -26,6 +27,7 @@ import type { AssetFetcher, HostedEnv, R2BucketLike } from './types.ts';
 import type { HostedWorkspaceStore } from './workspace-store.ts';
 
 export type WorkspaceApiOptions = {
+  approvedSourcePolicy?: CustodyPolicy;
   now?: () => string;
   assets?: AssetFetcher;
   timeZone?: string;
@@ -179,7 +181,12 @@ export async function handleWorkspaceApiRequest(
         operationName,
         body.input ?? {},
         actor,
-        { bucket, workspaceId, assets: options.assets, timeZone: options.timeZone },
+        {
+          bucket, workspaceId, assets: options.assets, timeZone: options.timeZone,
+          owner: request.headers.get(AUTH_MODE_HEADER) === 'cloudflare_access'
+            ? request.headers.get(OWNER_HEADER) ?? undefined : undefined,
+          policy: options.approvedSourcePolicy,
+        },
         now,
       );
       return jsonResponse(hostedHttpStatus(answer), answer);

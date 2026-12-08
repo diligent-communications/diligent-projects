@@ -5,6 +5,8 @@ import { SettingsRow } from '../shell/SettingsRow.tsx';
 import { createDocumentsWriter, readDocuments } from './http-transport.ts';
 import { ReadGate, useBillingRead } from './ReadGate.tsx';
 import { WordingDialog } from './WordingDialog.tsx';
+import { useHostedSessionMode } from '../ui/HostedAuthGate.tsx';
+import { ApprovedSourceSettings } from './ApprovedSourceSettings.tsx';
 
 const exclusionTitle = 'Standard exclusions';
 export function wordingDate(at: string) {
@@ -24,12 +26,13 @@ type RenderDocumentGroups = (rows: DocumentSettingsRows) => ReactNode;
 
 export function DocumentsSettings({ render }: { render: RenderDocumentGroups }) {
   const { state, reload } = useBillingRead(() => readDocuments<WordingStatus>('wording_status'), []);
-  if (state.status === 'ready') return <DocumentsRows key={state.value.revision} initial={state.value} reload={reload} render={render} />;
-  return render({
+  const mode = useHostedSessionMode();
+  const wording = state.status === 'ready' ? <DocumentsRows key={state.value.revision} initial={state.value} reload={reload} render={render} /> : render({
     [paperIds[0]!]: <ReadGate key="read-wording" state={state} onRetry={reload} what="document wording" loading="Loading document wording…">
       {() => null}
     </ReadGate>,
   });
+  return <>{mode !== 'local' && <ApprovedSourceSettings />}{wording}</>;
 }
 
 export function DocumentsRows({ initial, reload, render }: { initial: WordingStatus; reload: () => void; render: RenderDocumentGroups }) {

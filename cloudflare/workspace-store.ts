@@ -5,6 +5,7 @@
  * so every create, revisioned save, and idempotency journal entry commits in one ACID SQLite transaction inside
  * the workspace's single-writer Durable Object.
  */
+import { approvedSourceStore, initApprovedSourceSchema } from './approved-source-store.ts';
 import {
   canonicalJson,
   createServerJob,
@@ -288,6 +289,7 @@ export type HostedWorkspaceStore = JobStore & {
   readBillingSettingsRequest: (requestId: string) => StoredBillingSettingsRequest | null;
   readBillingSettingsHistory: () => BillingSettingsHistoryEntry[];
   readLogoRecord: (sha256: string) => StoredLogoRecord | null;
+  approvedSources: ReturnType<typeof approvedSourceStore>;
   commitLogoRecord: (record: StoredLogoRecord) => StoredLogoRecord;
   wording: WordingStorePort;
   readWordingHistory: () => WordingHistoryEntry[];
@@ -322,6 +324,7 @@ function parseJson<T>(raw: string): T {
 }
 
 export function initWorkspaceSchema(storage: TransactionalStorageLike): void {
+  initApprovedSourceSchema(storage);
   storage.sql.exec(`
     CREATE TABLE IF NOT EXISTS jobs (
       job_id TEXT PRIMARY KEY,
@@ -1696,6 +1699,7 @@ export function createHostedWorkspaceStore(storage: TransactionalStorageLike, wo
     readBillingSettingsRequest,
     readBillingSettingsHistory,
     readLogoRecord,
+    approvedSources: approvedSourceStore(storage),
     commitLogoRecord,
     wording,
     readWordingHistory,
