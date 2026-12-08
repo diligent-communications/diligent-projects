@@ -9,7 +9,16 @@ import type { CommandHandler } from './client.ts';
 import { browserDrawsDraftStorage, peekDrawsDraft } from './draft-storage.ts';
 import { createDrawsSyncController, drawsDraftTransport } from './draft-sync.ts';
 import { DrawsScreen } from './DrawsScreen.tsx';
+import {
+  customerDrawCommandBlockedMessage,
+  customerDrawRecordUnavailableMessage,
+  customerDrawReverseUnavailableMessage,
+  initialCustomerDrawCapabilities,
+  readCustomerDrawCapabilities,
+  type CustomerDrawCapabilities,
+} from './host-capabilities.ts';
 import { drawsBillingReads, drawsScreenHooks } from './http-transport.ts';
+import { useHostedSessionMode } from '../ui/HostedAuthGate.tsx';
 import { formatMoney, formatRate } from './model.ts';
 import {
   adoptNewerServer, canRunOnline, drawsDifferences, enqueue, localFromServer,
@@ -64,6 +73,13 @@ function ResolutionStrip({ record, check, choose }: {
   const differences = conflict ? drawsDifferences(shownBook(record), conflict.serverBook) : [];
   const behind = record.queue.length - 1;
   const refusedCommand = refusal && record.queue[0]?.command;
+  const refusalMessage = refusal?.code === 'operation_not_hosted_yet'
+    ? refusedCommand?.type === 'record_customer_draw'
+      ? customerDrawRecordUnavailableMessage
+      : refusedCommand?.type === 'reverse_customer_draw'
+        ? customerDrawReverseUnavailableMessage
+        : refusal.message
+    : refusal?.message;
   const send = confirm === 'send';
   const drop = confirm === 'drop';
   const action = send ? 'Send my edits' : drop ? 'Drop this edit' : 'Use saved copy';
@@ -73,7 +89,7 @@ function ResolutionStrip({ record, check, choose }: {
       <p className="sync-title" role="status">
         {conflict
           ? `Revision ${conflict.serverRevision} was saved elsewhere while this device had unsent edits.${differences.length ? '' : ' The two copies show the same values.'}`
-          : `The server refused this edit: ${refusal?.message}`}
+          : `The server refused this edit: ${refusalMessage}`}
       </p>
       {differences.length > 0 && <ul className="sync-differences">
         {differences.map((line, index) => <li key={index}>{line}</li>)}
@@ -123,10 +139,23 @@ export function DrawsWorkspace(props: WorkspaceProps) {
 }
 
 function OwnedDrawsWorkspace({ jobId, base, source, initialDrawId }: WorkspaceProps) {
+  const sessionMode = useHostedSessionMode();
+  const [customerDrawCaps, setCustomerDrawCaps] = useState<CustomerDrawCapabilities>(() => initialCustomerDrawCapabilities(sessionMode));
+  const customerDrawCapsRef = useRef(customerDrawCaps);
+  customerDrawCapsRef.current = customerDrawCaps;
   const storage = useMemo(browserDrawsDraftStorage, []);
   const transport = useMemo(() => drawsDraftTransport(), []);
   const hooks = useMemo(() => drawsScreenHooks(jobId), [jobId]);
   const billing = useMemo(() => drawsBillingReads(jobId), [jobId]);
+
+  useEffect(() => {
+    setCustomerDrawCaps(initialCustomerDrawCapabilities(sessionMode));
+    let live = true;
+    void readCustomerDrawCapabilities().then((caps) => {
+      if (live && caps) setCustomerDrawCaps(caps);
+    });
+    return () => { live = false; };
+  }, [sessionMode]);
   const [record, setRecordState] = useState(() => {
     const loaded = storage.load(jobId);
     return loaded.status === 'loaded' ? loaded.record : localFromServer(jobId, base);
@@ -198,6 +227,10 @@ function OwnedDrawsWorkspace({ jobId, base, source, initialDrawId }: WorkspacePr
   }, [choices, devicePage]);
 
   const onCommand: CommandHandler = async (request, preview) => {
+    const blockedMessage = customerDrawCommandBlockedMessage(request.command, customerDrawCapsRef.current);
+    if (blockedMessage) {
+      return { ok: false, code: 'operation_not_hosted_yet', message: blockedMessage };
+    }
     const current = recordRef.current;
     if (worksOffline(request.command)) {
       const queued = enqueue(current, request.command, () => request.requestId);
@@ -251,6 +284,7 @@ function OwnedDrawsWorkspace({ jobId, base, source, initialDrawId }: WorkspacePr
     onReadChangeOrderDocument={hooks.onReadChangeOrderDocument}
     issueDisabledReason={canRunOnline(record) ? undefined : waitForEdits}
     queuedCustomerPurchase={record.queue.map(({ command }) => command).find((command) => command.type === 'record_customer_draw')}
+    customerDrawCapabilities={customerDrawCaps}
     device={{
       status: drawsDeviceStatus(record, check, persistFailed),
       panel: <ResolutionStrip key={resolutionKey} record={record} check={check} choose={choose} />,

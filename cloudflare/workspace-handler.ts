@@ -19,11 +19,17 @@ import {
   checkHostedAppCreate,
   hostedCatalogView,
   hostedHttpStatus,
-  runHostedOperation,
+  runHostedOperationAsync,
   saveHostedAppSnapshot,
 } from './hosted-operations.ts';
-import type { HostedEnv, R2BucketLike } from './types.ts';
+import type { AssetFetcher, HostedEnv, R2BucketLike } from './types.ts';
 import type { HostedWorkspaceStore } from './workspace-store.ts';
+
+export type WorkspaceApiOptions = {
+  now?: () => string;
+  assets?: AssetFetcher;
+  timeZone?: string;
+};
 
 const appActor: Actor = { kind: 'person' };
 const OWNER_HEADER = 'x-projects-owner-email';
@@ -142,8 +148,10 @@ export async function handleWorkspaceApiRequest(
   bucket: R2BucketLike,
   workspaceId: string,
   request: Request,
-  now: () => string = () => new Date().toISOString(),
+  nowOrOptions: (() => string) | WorkspaceApiOptions = () => new Date().toISOString(),
 ): Promise<Response> {
+  const options: WorkspaceApiOptions = typeof nowOrOptions === 'function' ? { now: nowOrOptions } : nowOrOptions;
+  const now = options.now ?? (() => new Date().toISOString());
   const url = new URL(request.url);
   const parts = url.pathname.split('/').filter(Boolean);
   const operationRoute = request.method === 'POST' && parts[0] === 'api' && parts[1] === 'operations' && Boolean(parts[2]) && parts.length === 3;
@@ -166,7 +174,14 @@ export async function handleWorkspaceApiRequest(
           error: { code: 'invalid_input', message: 'actor must be { "kind": "person" | "agent", "label"?: string }.', details: { field: 'actor' } },
         });
       }
-      const answer = runHostedOperation(store, operationName, body.input ?? {}, actor, now);
+      const answer = await runHostedOperationAsync(
+        store,
+        operationName,
+        body.input ?? {},
+        actor,
+        { bucket, workspaceId, assets: options.assets, timeZone: options.timeZone },
+        now,
+      );
       return jsonResponse(hostedHttpStatus(answer), answer);
     }
 
@@ -364,7 +379,7 @@ export async function handleHostedFetch(
       ok: true,
       runtime: 'cloudflare-worker',
       storage: 'durable-object-sqlite+r2',
-      slice: 'jobs-estimate-schedule-v2',
+      slice: 'jobs-estimate-schedule-draws-v1',
       authConfigured: config.configured,
     });
   }

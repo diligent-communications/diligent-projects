@@ -205,10 +205,23 @@ export const maxBillDocumentBytes = 8 * 1024 * 1024;
 /** Longest cost code Draws stores, on a bill or a Contingency row. */
 export const maxCostCodeLength = 80;
 
-/** The local calendar day of a moment, as `YYYY-MM-DD` (not the UTC day of its ISO text). */
-export function localBusinessDate(at: Date | string): string {
+/** The local calendar day of a moment, as `YYYY-MM-DD` (not the UTC day of its ISO text). Optional IANA `timeZone` formats in that workspace timezone. */
+export function localBusinessDate(at: Date | string, timeZone?: string): string {
   const date = typeof at === 'string' ? new Date(at) : at;
   if (Number.isNaN(date.getTime())) throw new DrawsError('issue_date_invalid');
+  if (timeZone) {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(date);
+    const year = parts.find((part) => part.type === 'year')?.value;
+    const month = parts.find((part) => part.type === 'month')?.value;
+    const day = parts.find((part) => part.type === 'day')?.value;
+    if (!year || !month || !day) throw new DrawsError('issue_date_invalid');
+    return `${year.padStart(4, '0')}-${month}-${day}`;
+  }
   const pad = (value: number, width = 2) => String(value).padStart(width, '0');
   return `${pad(date.getFullYear(), 4)}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 }

@@ -33,6 +33,7 @@ import type { DrawCommand, LineFinishCommand } from './commands.ts';
 import { DrawHelperPanel, sheetMoney } from './DrawHelperPanel.tsx';
 import { CustomerDraws } from './CustomerDraws.tsx';
 import type { RecordCustomerDraw } from './customer-draws.ts';
+import type { CustomerDrawCapabilities } from './host-capabilities.ts';
 import { ChangeOrderPane, changeOrderMessageRow, changeOrderSheetRows, useChangeOrderControls } from './ChangeOrderPane.tsx';
 import { ChangeOrderDetailsFields } from './ChangeOrderDetailsFields.tsx';
 import { parseChangeOrderDetails } from './change-orders.ts';
@@ -103,6 +104,7 @@ type Props = {
   device?: { status: StatusItem; panel: ReactNode };
   issueDisabledReason?: string;
   queuedCustomerPurchase?: RecordCustomerDraw;
+  customerDrawCapabilities?: CustomerDrawCapabilities;
 };
 
 type Run = (command: DrawCommand, options?: ApplyOptions) => Promise<CommandOutcome>;
@@ -200,7 +202,7 @@ export function DrawsScreen(props: Props) {
   return <DrawsScreenForJob key={startBook.jobId} {...props} />;
 }
 
-function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = null, actor = { kind: 'person' }, owner = true, onCommand, onReload, onFinishInvoice, onReadBillDocument, onReadChangeOrderDocument, invoices: controlledInvoices, ownerItemDays, billing, initialDrawId = null, device, issueDisabledReason, queuedCustomerPurchase }: Props) {
+function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = null, actor = { kind: 'person' }, owner = true, onCommand, onReload, onFinishInvoice, onReadBillDocument, onReadChangeOrderDocument, invoices: controlledInvoices, ownerItemDays, billing, initialDrawId = null, device, issueDisabledReason, queuedCustomerPurchase, customerDrawCapabilities }: Props) {
   const startBook = controlledBook ?? initialBook;
   if (!startBook) throw new Error('DrawsScreen needs a book or an initialBook.');
   const [state, setState] = useState<ScreenState>({ book: startBook, revision: controlledBook ? baseRevision : null, invoices: controlledInvoices });
@@ -939,7 +941,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
         {view === 'sheet' && <HeldHistoryFacts book={book} />}
         {view === 'sheet' && ownerAmounts && <OwnerContractFacts amounts={ownerAmounts} />}
         <CustomerDraws book={book} revision={state.revision ?? 0} owner={owner} blocked={issueDisabledReason} busy={busy}
-          apply={apply} visible={view === 'sheet'} queuedPurchase={queuedCustomerPurchase} />
+          apply={apply} visible={view === 'sheet'} queuedPurchase={queuedCustomerPurchase} capabilities={customerDrawCapabilities} />
         {view === 'sheet' && Boolean(book.ownerItems?.length) && <section className="customer-draws" aria-label="Owner items">
           <div className="customer-draws-toolbar"><h2>Owner items</h2><span>Project cost</span></div>
           <ul className="customer-draws-entries">

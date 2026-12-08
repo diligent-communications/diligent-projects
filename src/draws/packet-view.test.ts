@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test, type TestContext } from 'node:test';
@@ -30,6 +30,7 @@ let createRoot: typeof import('react-dom/client').createRoot;
 let verifyPaperFile: typeof import('../documents/kept-draw-packet.tsx').verifyPaperFile;
 let KeptInvoicePaper: typeof import('../documents/kept-draw-packet.tsx').KeptInvoicePaper;
 let InvoiceTab: typeof import('./PacketView.tsx').InvoiceTab;
+let PacketView: typeof import('./PacketView.tsx').PacketView;
 let InvoiceScreen: typeof import('../billing/InvoiceScreen.tsx').InvoiceScreen;
 
 before(async () => {
@@ -41,7 +42,7 @@ before(async () => {
     optimizeDeps: { noDiscovery: true, include: [] },
   });
   ({ verifyPaperFile, KeptInvoicePaper } = await vite.ssrLoadModule('/src/documents/kept-draw-packet.tsx'));
-  ({ InvoiceTab } = await vite.ssrLoadModule('/src/draws/PacketView.tsx'));
+  ({ InvoiceTab, PacketView } = await vite.ssrLoadModule('/src/draws/PacketView.tsx'));
   ({ InvoiceScreen } = await vite.ssrLoadModule('/src/billing/InvoiceScreen.tsx'));
 });
 
@@ -366,4 +367,102 @@ test('Billing InvoiceScreen renders kept Draw composite (issued and void) with p
   const legacyButtons = [...host.querySelectorAll('button')].map((b) => b.textContent);
   assert.equal(legacyButtons.includes('Print'), true, 'legacy Draw keeps Print');
   assert.equal(legacyButtons.includes('Download Draw packet'), true, 'legacy Draw with packetPaper keeps Download Draw packet');
+});
+
+test('working DraftPaperView renders Han/Latin Extended fallback preview, matches server paper.draw bytes on Download PDF, and surfaces actionable error on unsupported Unicode', async (t) => {
+  const { progress } = workedDrawPaper();
+  const directory = mkdtempSync(join(tmpdir(), 'projects-draft-packet-view-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const store = createJobStore(directory);
+  const actor = { kind: 'person' } as const;
+  const now = () => '2041-04-07T12:00:00.000Z';
+  const call = (name: string, input: Record<string, unknown>) => runOperation(store, name, input, actor, now);
+  ok(call('billing.update_settings', { baseRevision: 1, requestId: 'seller', business: sampleBusiness }));
+
+  const book = structuredClone(progress);
+  book.jobLabel = '松木屋頂 — Łukasz Řezivo';
+  book.lines[0]!.label = '松木木材 Řezivo';
+  const draft = book.draws.find((item) => item.drawId === 'second')!;
+  draft.entries[0]!.note = '備註：木材與 Łukasz Řezivo';
+
+  drawsStoreFor(store).create(book.jobId, { requestId: 'seed-uni', contentHash: 'seed-uni', meta: { actor, operation: 'seed', at: now() } },
+    () => ({ book, data: null }));
+  const serverPdf = ok<DrawPaperFile>(call('paper.draw', { jobId: book.jobId, drawId: 'second' }));
+
+  // Intercept browser FontFace registration and asset fetches so DraftPaperView + renderBrowserDrawPaper run cleanly in happy-dom.
+  const prevFontFace = (globalThis as { FontFace?: unknown }).FontFace;
+  const prevFonts = (document as unknown as { fonts?: unknown }).fonts;
+  (globalThis as { FontFace?: unknown }).FontFace = class FakeFontFace {
+    async load() { return this; }
+  };
+  Object.defineProperty(document, 'fonts', { value: { add() {} }, configurable: true });
+  t.after(() => {
+    if (prevFontFace === undefined) Reflect.deleteProperty(globalThis, 'FontFace');
+    else (globalThis as { FontFace?: unknown }).FontFace = prevFontFace;
+    Object.defineProperty(document, 'fonts', { value: prevFonts, configurable: true });
+  });
+
+  const downloadedBlobs: Uint8Array[] = [];
+  const realCreateObjectURL = URL.createObjectURL;
+  const realRevokeObjectURL = URL.revokeObjectURL;
+  URL.createObjectURL = (blob: Blob) => {
+    void blob.arrayBuffer().then((buf) => downloadedBlobs.push(new Uint8Array(buf)));
+    return 'blob:draft-draw-pdf';
+  };
+  URL.revokeObjectURL = () => undefined;
+  t.after(() => {
+    URL.createObjectURL = realCreateObjectURL;
+    URL.revokeObjectURL = realRevokeObjectURL;
+  });
+
+  t.mock.method(globalThis, 'fetch', async (url: Parameters<typeof fetch>[0], options?: RequestInit) => {
+    const raw = String(url);
+    if (raw.includes('.ttf')) {
+      const match = /([A-Za-z0-9_-]+\.ttf)/.exec(raw);
+      assert.ok(match, `unexpected font asset URL: ${raw}`);
+      const bytes = readFileSync(join(root, 'src', 'documents', 'fonts', match[1]!));
+      return new Response(bytes, { status: 200, headers: { 'content-type': 'font/ttf' } });
+    }
+    const operation = raw.replace(/^\/api\/operations\//, '');
+    const { input } = JSON.parse(String(options?.body)) as { input: Record<string, unknown> };
+    const answer = call(operation, input);
+    return new Response(JSON.stringify(answer), { status: answer.ok ? 200 : 422, headers: { 'content-type': 'application/json' } });
+  });
+
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const rootNode = createRoot(host as unknown as Element);
+  t.after(async () => {
+    await act(async () => { rootNode.unmount(); });
+    host.remove();
+  });
+
+  await act(async () => {
+    rootNode.render(createElement(PacketView, { book, draw: draft }));
+  });
+  await waitFor(() => host.querySelectorAll('.paper-preview svg').length >= 2, () => `draft SVG preview (${host.textContent ?? ''})`);
+
+  // Preview uses positioned fallback <tspan> runs with Projects Han Core / Projects Latin font families.
+  const tspans = [...host.querySelectorAll('.paper-preview svg tspan')];
+  assert.ok(tspans.some((el) => el.getAttribute('font-family') === 'Projects Han Core'), 'preview must render Han fallback font runs');
+  assert.ok(tspans.some((el) => el.getAttribute('font-family') === 'Projects Latin'), 'preview must render Latin Extended fallback font runs');
+
+  // Download PDF button renders browser PDF byte-identical to server paper.draw.
+  const downloadBtn = [...host.querySelectorAll('button')].find((b) => b.textContent === 'Download PDF') as HTMLButtonElement | undefined;
+  assert.ok(downloadBtn);
+  await act(async () => { downloadBtn.click(); });
+  await waitFor(() => downloadedBlobs.length === 1, () => `downloaded PDF blob (${host.textContent ?? ''})`);
+  assert.equal(sha256(downloadedBlobs[0]!), serverPdf.sha256, 'browser Download PDF must match server paper.draw byte-for-byte');
+
+  // Unsupported Unicode scalar in working draft surfaces actionable alert instead of garbling.
+  const badBook = structuredClone(book);
+  badBook.draws.find((item) => item.drawId === 'second')!.entries[0]!.note = 'Unsupported emoji 😀';
+  const badDraft = badBook.draws.find((item) => item.drawId === 'second')!;
+  await act(async () => {
+    rootNode.render(createElement(PacketView, { book: badBook, draw: badDraft }));
+  });
+  await waitFor(() => Boolean(host.querySelector('[role="alert"]')), () => `unsupported text alert (${host.textContent ?? ''})`);
+  const alertText = host.querySelector('[role="alert"]')?.textContent ?? '';
+  assert.match(alertText, /U\+1F600/);
+  assert.match(alertText, /source text is still saved/i);
 });

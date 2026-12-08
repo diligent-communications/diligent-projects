@@ -3,7 +3,13 @@
  * Both the local Node listener (`server/*-operations.ts`) and the Cloudflare Worker (`cloudflare/hosted-operations.ts`)
  * run the exact same catalog definitions and validation rules over concrete implementations of these ports.
  */
-import type { Actor as DrawsActor, DrawBook } from '../src/draws/model.ts';
+import type { BillingSettings, Business } from '../src/billing/model.ts';
+import type { ContractPacketDocument } from '../src/documents/contract-packet.ts';
+import type { KeptDrawPaper, PaperDescription, PaperFile, PaperLogo } from '../src/documents/paper.ts';
+import type { PaperFallbackFont } from '../src/documents/paper-text.ts';
+import type { ProposalPaperDocument } from '../src/documents/proposal-paper.ts';
+import type { exclusionsId, ListEntry, PaperEntry, PaperId } from '../src/documents/wording.ts';
+import type { Actor as DrawsActor, Draw, DrawBook } from '../src/draws/model.ts';
 import { buildPacket, estimatePacketDigest, type Packet } from '../src/jobs/packet.ts';
 import type { Actor, JobDocument, WriteMeta } from '../src/jobs/revision.ts';
 import type { ScheduleDocument } from '../src/schedule/model.ts';
@@ -71,6 +77,100 @@ export type DrawsReadPort = {
   read: (jobId: string) => DrawsRecord | null;
   jobIds: () => string[];
 };
+
+/** Who wrote a Draws revision, through which operation, and when. */
+export type DrawsWriteMeta = { actor: DrawsActor; operation: string; at: string };
+
+/** A write request. A repeated requestId with the same contentHash replays; with another, it is refused. */
+export type DrawsWriteRequest = { requestId: string; contentHash: string; meta: DrawsWriteMeta };
+
+/** What a Draws change returns: the next book, and any result a replay must return unchanged. */
+export type DrawsChange = { book: DrawBook; data: unknown };
+
+export type DrawsApplyResult =
+  | {
+      status: 'accepted';
+      replayed: boolean;
+      requestId: string;
+      /** The revision the write was based on; null for the create. */
+      baseRevision: number | null;
+      revision: number;
+      latestRevision: number;
+      entry: HistoryEntry | null;
+      data: unknown;
+      /** The book this write saved (for a replay, the book its original write saved, when that revision was kept). */
+      book: DrawBook;
+      bookRevision: number;
+    }
+  | { status: 'conflict'; serverRevision: number }
+  | { status: 'rejected'; reason: 'request_id_reused' | 'unknown_job' | 'book_exists' };
+
+/** Minimal Draws persistence port shared by local disk (`draws-store.ts`) and hosted DO SQLite (`workspace-store.ts`). */
+export type DrawsStorePort = DrawsReadPort & {
+  readRevision: (jobId: string, revision: number) => { revision: number; book: DrawBook; entry: HistoryEntry | null } | null;
+  create: (jobId: string, request: DrawsWriteRequest, build: () => DrawsChange) => DrawsApplyResult;
+  apply: (
+    jobId: string,
+    request: DrawsWriteRequest & { baseRevision: number },
+    next: (current: DrawBook) => DrawsChange,
+  ) => DrawsApplyResult;
+  writeBillDocument: (jobId: string, bytes: Uint8Array) => string;
+  readBillDocument: (jobId: string, sha256: string) => Uint8Array | null;
+  markProposalPaperPublished?: (jobId: string, estimateRevision: number, acceptedAt: string, sha256: string) => void;
+};
+
+export type PaperPreviewSource = PaperDescription | ProposalPaperDocument | ContractPacketDocument;
+
+export type PaperFontPort = {
+  signatureFont: () => Uint8Array;
+  fallbackFont: (id: PaperFallbackFont) => Uint8Array;
+};
+
+export type AcceptedProposalPaperRecord = {
+  estimateRevision: number;
+  acceptedAt: string;
+  proposalPaper?: KeptDrawPaper;
+  proposalPaperStaged?: true;
+  proposalLayout?: 1;
+};
+
+/** Read-only wording database view shared by local wording-store and hosted empty read-only defaults. */
+export type WordingDatabaseView = {
+  revision: number;
+  waiverOnEveryDraw: boolean;
+  papers: Partial<Record<PaperId, PaperEntry>>;
+  lists: { [exclusionsId]?: ListEntry };
+};
+
+export type PaperProfilePort = (store: JobStore) => { business: Business; logo?: PaperLogo };
+
+/** Minimal kept-proposal custody port: stage before commit, finish after commit, and read verified bytes + preview. */
+export type KeptProposalPaperPort = {
+  stageProposal: (
+    store: JobStore,
+    preview: ProposalPaperDocument,
+    jobId: string,
+    acceptedAt: string,
+  ) => { reference: KeptDrawPaper; staged?: true };
+  finishJobProposals?: (draws: DrawsStorePort, jobId: string) => void;
+  finishProposal?: (draws: DrawsStorePort, jobId: string, entry: AcceptedProposalPaperRecord) => KeptDrawPaper | null;
+  readProposal: (
+    store: JobStore,
+    reference: KeptDrawPaper,
+    options?: { readOnly?: boolean },
+  ) => { file: PaperFile; preview: ProposalPaperDocument };
+};
+
+/** Minimal read-only Billing/Wording/Invoice port for Draws and Paper workflows. */
+export type DrawsSettingsReadPort = {
+  readSettings: (store: JobStore, at: string) => BillingSettings;
+  readWording: (store: JobStore, at: string) => WordingDatabaseView;
+  readDrawInvoices?: (store: JobStore, book: DrawBook) => Record<string, unknown>;
+  readDrawInvoiceFor?: (store: JobStore, draw: Draw) => { invoice: unknown; invoiceLines: unknown; priorInvoices?: unknown };
+};
+
+/** Formats an ISO instant into the workspace's YYYY-MM-DD business date. */
+export type BusinessDatePort = (at: string) => string;
 
 export type ScheduleReadHistoryEntry = {
   requestId: string;

@@ -21,6 +21,9 @@ import {
 } from '../src/jobs/revision.ts';
 import { themePresets } from '../src/theme/presets.js';
 import { defaultChoice, themeModes, type ThemeList, type ThemeMode } from '../src/theme/theme.js';
+import { freezeCostPlusPrices } from '../src/draws/engine.ts';
+import { isDrawsId, type DrawBook } from '../src/draws/model.ts';
+import type { PaperLayout } from '../src/documents/paper.ts';
 import type { ScheduleDocument } from '../src/schedule/model.ts';
 import { OperationFailure } from '../server/catalog.ts';
 import {
@@ -33,16 +36,47 @@ import {
   type StoredJob,
   type WarrantyChange,
 } from '../server/job-store-types.ts';
-import type {
-  ScheduleAck,
-  ScheduleApplyResult,
-  ScheduleReadHistoryEntry,
-  ScheduleStorePort,
+import {
+  ownTable,
+  ownValue,
+  revisionBook,
+  type DrawsApplyResult,
+  type DrawsChange,
+  type DrawsRecord,
+  type DrawsStorePort,
+  type DrawsWriteRequest,
+  type HistoryEntry as DrawsHistoryEntry,
+  type JournalEntry as DrawsJournalEntry,
+  type PaperPreviewSource,
+  type ScheduleAck,
+  type ScheduleApplyResult,
+  type ScheduleReadHistoryEntry,
+  type ScheduleStorePort,
 } from '../server/runtime-ports.ts';
 import type { TransactionalStorageLike } from './types.ts';
 
 export type StoredDocumentRecord = {
   document: JobDocument;
+  r2Key: string;
+  createdAt: string;
+};
+
+export type StoredKeptPaperRecord = {
+  sha256: string;
+  fileName: string;
+  mediaType: 'application/pdf';
+  byteLength: number;
+  layout: PaperLayout;
+  previewSha256: string | null;
+  preview: PaperPreviewSource | null;
+  r2Key: string;
+  createdAt: string;
+};
+
+export type StoredDrawsFileRecord = {
+  jobId: string;
+  sha256: string;
+  byteLength: number;
   r2Key: string;
   createdAt: string;
 };
@@ -103,15 +137,64 @@ type ScheduleRequestRow = {
   content_hash: string;
 };
 
+type DrawsBookRow = {
+  job_id: string;
+  revision: number;
+  book_json: string;
+};
+
+type DrawsRevisionRow = {
+  revision: number;
+  book_json: string;
+  history_entry_json: string;
+};
+
+type DrawsRequestRow = {
+  request_id: string;
+  operation: string;
+  payload_hash: string;
+  base_revision: number | null;
+  revision: number;
+  data_json: string;
+};
+
+type DrawsFileRow = {
+  job_id: string;
+  sha256: string;
+  byte_length: number;
+  r2_key: string;
+  created_at: string;
+};
+
+type KeptPaperRow = {
+  sha256: string;
+  file_name: string;
+  media_type: string;
+  byte_length: number;
+  layout_json: string;
+  preview_sha256: string | null;
+  preview_json: string | null;
+  r2_key: string;
+  created_at: string;
+};
+
 type AppearanceChoice = { mode: ThemeMode; theme: string };
 type AppearanceJournalEntry = { hash: string; revision: number; choice: AppearanceChoice };
 
 const starterThemes = themePresets.map(({ id, name, source }) => ({ id, name, source, kind: 'starter' as const }));
 const starterIds = new Set(starterThemes.map((item) => item.id));
+const sha256Pattern = /^[0-9a-f]{64}$/;
 
 export type HostedWorkspaceStore = JobStore & {
+  /** Execute a synchronous closure inside one SQLite transaction (re-entrant without nested BEGIN). */
+  transaction: <T>(closure: () => T) => T;
   readDocumentRecord: (jobId: string, documentId: string) => StoredDocumentRecord | null;
   commitDocumentRecord: (jobId: string, document: JobDocument, r2Key: string, at: string) => JobDocument;
+  draws: DrawsStorePort;
+  readKeptPaperRecord: (sha256: string) => StoredKeptPaperRecord | null;
+  commitKeptPaperRecord: (record: StoredKeptPaperRecord) => StoredKeptPaperRecord;
+  readDrawsFileRecord: (jobId: string, sha256: string) => StoredDrawsFileRecord | null;
+  commitDrawsFileRecord: (jobId: string, sha256: string, byteLength: number, r2Key: string, at: string) => StoredDrawsFileRecord;
   schedules: ScheduleStorePort;
   listAppearance: () => ThemeList;
   chooseAppearance: (write: { baseRevision: number; requestId: string; hash: string; mode: ThemeMode; theme?: string }) => {
@@ -124,6 +207,14 @@ export type HostedWorkspaceStore = JobStore & {
 
 function requireId(value: string) {
   if (!isStorageId(value)) throw new Error('invalid_id');
+}
+
+function requireDrawsId(value: string) {
+  if (!isDrawsId(value)) throw new Error('invalid_id');
+}
+
+function requireSha256(value: string) {
+  if (!sha256Pattern.test(value)) throw new Error('invalid_id');
 }
 
 function parseJson<T>(raw: string): T {
@@ -214,10 +305,88 @@ export function initWorkspaceSchema(storage: TransactionalStorageLike): void {
       PRIMARY KEY (job_id, request_id)
     )
   `);
+  storage.sql.exec(`
+    CREATE TABLE IF NOT EXISTS draws_books (
+      job_id TEXT PRIMARY KEY,
+      revision INTEGER NOT NULL,
+      book_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )
+  `);
+  storage.sql.exec(`
+    CREATE TABLE IF NOT EXISTS draws_revisions (
+      job_id TEXT NOT NULL,
+      revision INTEGER NOT NULL,
+      book_json TEXT NOT NULL,
+      history_entry_json TEXT NOT NULL,
+      PRIMARY KEY (job_id, revision)
+    )
+  `);
+  storage.sql.exec(`
+    CREATE TABLE IF NOT EXISTS draws_requests (
+      job_id TEXT NOT NULL,
+      request_id TEXT NOT NULL,
+      operation TEXT NOT NULL,
+      payload_hash TEXT NOT NULL,
+      base_revision INTEGER,
+      revision INTEGER NOT NULL,
+      data_json TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (job_id, request_id)
+    )
+  `);
+  storage.sql.exec(`
+    CREATE TABLE IF NOT EXISTS draws_files (
+      job_id TEXT NOT NULL,
+      sha256 TEXT NOT NULL,
+      byte_length INTEGER NOT NULL,
+      r2_key TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (job_id, sha256)
+    )
+  `);
+  storage.sql.exec(`
+    CREATE TABLE IF NOT EXISTS kept_papers (
+      sha256 TEXT PRIMARY KEY,
+      file_name TEXT NOT NULL,
+      media_type TEXT NOT NULL,
+      byte_length INTEGER NOT NULL,
+      layout_json TEXT NOT NULL,
+      preview_sha256 TEXT,
+      preview_json TEXT,
+      r2_key TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    )
+  `);
+}
+
+function restoreDrawsRecord(record: DrawsRecord): DrawsRecord {
+  const snapshots = ownTable(record.snapshots);
+  const pool = record.book.contingency;
+  if (
+    pool
+    && pool.fundedCents == null
+    && !pool.hadFunding
+    && Object.values(snapshots).some((book) => book.contingency?.fundedCents != null)
+  ) {
+    pool.hadFunding = true;
+  }
+  return { ...record, journal: ownTable(record.journal), snapshots };
 }
 
 export function createHostedWorkspaceStore(storage: TransactionalStorageLike, workspaceId = 'default'): HostedWorkspaceStore {
   initWorkspaceSchema(storage);
+
+  let txDepth = 0;
+  function transaction<T>(closure: () => T): T {
+    if (txDepth > 0) return closure();
+    txDepth += 1;
+    try {
+      return storage.transactionSync(closure);
+    } finally {
+      txDepth -= 1;
+    }
+  }
 
   function readJobRow(jobId: string): JobRow | null {
     const rows = storage.sql.exec<JobRow>(
@@ -281,7 +450,7 @@ export function createHostedWorkspaceStore(storage: TransactionalStorageLike, wo
   ): ApplyResult {
     requireId(jobId);
     if (!isStorageId(request.opId)) throw new Error('invalid_id');
-    return storage.transactionSync(() => {
+    return transaction(() => {
       const row = readJobRow(jobId);
       if (!row) return { status: 'rejected', reason: 'unknown_job' };
 
@@ -394,7 +563,7 @@ export function createHostedWorkspaceStore(storage: TransactionalStorageLike, wo
   function commitDocumentRecord(jobId: string, document: JobDocument, r2Key: string, at: string): JobDocument {
     requireId(jobId);
     if (!isDocumentId(document.id)) throw new Error('invalid_id');
-    return storage.transactionSync(() => {
+    return transaction(() => {
       if (!readJobRow(jobId)) throw new OperationFailure('unknown_job', `No job has the ID ${jobId}.`);
       const existing = readDocumentRecord(jobId, document.id);
       if (existing) {
@@ -510,7 +679,7 @@ export function createHostedWorkspaceStore(storage: TransactionalStorageLike, wo
     create(jobId, request, build) {
       requireId(jobId);
       requireId(request.requestId);
-      return storage.transactionSync(() => {
+      return transaction(() => {
         const existing = readScheduleRow(jobId);
         if (existing) {
           return replaySchedule(jobId, request.requestId, request.contentHash) ?? { status: 'rejected', reason: 'schedule_exists' };
@@ -550,7 +719,7 @@ export function createHostedWorkspaceStore(storage: TransactionalStorageLike, wo
     apply(jobId, request, next) {
       requireId(jobId);
       requireId(request.requestId);
-      return storage.transactionSync(() => {
+      return transaction(() => {
         const row = readScheduleRow(jobId);
         if (!row) return { status: 'rejected', reason: 'unknown_schedule' };
         const replayed = replaySchedule(jobId, request.requestId, request.contentHash);
@@ -600,11 +769,286 @@ export function createHostedWorkspaceStore(storage: TransactionalStorageLike, wo
     },
   };
 
+  function readDrawsBookRow(jobId: string): DrawsBookRow | null {
+    return storage.sql.exec<DrawsBookRow>(
+      'SELECT job_id, revision, book_json FROM draws_books WHERE job_id = ?',
+      jobId,
+    ).toArray()[0] ?? null;
+  }
+
+  function readDrawsRecord(jobId: string): DrawsRecord | null {
+    requireDrawsId(jobId);
+    const row = readDrawsBookRow(jobId);
+    if (!row) return null;
+    const book = parseJson<DrawBook>(row.book_json);
+    const revRows = storage.sql.exec<DrawsRevisionRow>(
+      'SELECT revision, book_json, history_entry_json FROM draws_revisions WHERE job_id = ? ORDER BY revision ASC',
+      jobId,
+    ).toArray();
+    const reqRows = storage.sql.exec<DrawsRequestRow>(
+      'SELECT request_id, operation, payload_hash, base_revision, revision, data_json FROM draws_requests WHERE job_id = ?',
+      jobId,
+    ).toArray();
+    const snapshots = ownTable<DrawBook>();
+    const history: DrawsHistoryEntry[] = [];
+    for (const rev of revRows) {
+      snapshots[String(rev.revision)] = parseJson<DrawBook>(rev.book_json);
+      history.push(parseJson<DrawsHistoryEntry>(rev.history_entry_json));
+    }
+    const journal = ownTable<DrawsJournalEntry>();
+    for (const req of reqRows) {
+      journal[req.request_id] = {
+        operation: req.operation,
+        payloadHash: req.payload_hash,
+        revision: req.revision,
+        baseRevision: req.base_revision,
+        data: parseJson<unknown>(req.data_json),
+      };
+    }
+    return restoreDrawsRecord({ revision: row.revision, book, journal, history, snapshots });
+  }
+
+  function writeDraws(
+    jobId: string,
+    request: DrawsWriteRequest,
+    baseRevision: number | null,
+    change: (current: DrawsRecord | null) => DrawsChange,
+  ): DrawsApplyResult {
+    requireDrawsId(jobId);
+    requireDrawsId(request.requestId);
+    return transaction(() => {
+      const current = readDrawsRecord(jobId);
+      const earlier = current ? ownValue(current.journal, request.requestId) : undefined;
+      if (current && earlier) {
+        if (earlier.payloadHash !== request.contentHash || earlier.operation !== request.meta.operation) {
+          return { status: 'rejected', reason: 'request_id_reused' };
+        }
+        const original = revisionBook(current, earlier.revision);
+        return {
+          status: 'accepted',
+          replayed: true,
+          requestId: request.requestId,
+          baseRevision: earlier.baseRevision ?? null,
+          revision: earlier.revision,
+          latestRevision: current.revision,
+          entry: current.history.find((item) => item.requestId === request.requestId) ?? null,
+          data: earlier.data,
+          book: original ?? current.book,
+          bookRevision: original ? earlier.revision : current.revision,
+        };
+      }
+      if (baseRevision === null && current) return { status: 'rejected', reason: 'book_exists' };
+      if (baseRevision !== null) {
+        if (!current) return { status: 'rejected', reason: 'unknown_job' };
+        if (baseRevision !== current.revision) return { status: 'conflict', serverRevision: current.revision };
+      }
+      if (current) freezeCostPlusPrices(current.book);
+      const next = change(current);
+      freezeCostPlusPrices(next.book);
+      const storedBook = structuredClone(next.book);
+      const revision = (current?.revision ?? 0) + 1;
+      const entry: DrawsHistoryEntry = {
+        requestId: request.requestId,
+        operation: request.meta.operation,
+        revision,
+        actor: request.meta.actor,
+        at: request.meta.at,
+      };
+      const serializedBook = JSON.stringify(storedBook);
+      const serializedEntry = JSON.stringify(entry);
+      const serializedData = JSON.stringify(next.data === undefined ? null : next.data);
+      if (current) {
+        storage.sql.exec(
+          'UPDATE draws_books SET revision = ?, book_json = ?, updated_at = ? WHERE job_id = ?',
+          revision,
+          serializedBook,
+          request.meta.at,
+          jobId,
+        );
+      } else {
+        storage.sql.exec(
+          'INSERT INTO draws_books (job_id, revision, book_json, updated_at) VALUES (?, ?, ?, ?)',
+          jobId,
+          revision,
+          serializedBook,
+          request.meta.at,
+        );
+      }
+      storage.sql.exec(
+        'INSERT INTO draws_revisions (job_id, revision, book_json, history_entry_json) VALUES (?, ?, ?, ?)',
+        jobId,
+        revision,
+        serializedBook,
+        serializedEntry,
+      );
+      storage.sql.exec(
+        'INSERT INTO draws_requests (job_id, request_id, operation, payload_hash, base_revision, revision, data_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        jobId,
+        request.requestId,
+        request.meta.operation,
+        request.contentHash,
+        baseRevision,
+        revision,
+        serializedData,
+        request.meta.at,
+      );
+      return {
+        status: 'accepted',
+        replayed: false,
+        requestId: request.requestId,
+        baseRevision,
+        revision,
+        latestRevision: revision,
+        entry,
+        data: next.data,
+        book: storedBook,
+        bookRevision: revision,
+      };
+    });
+  }
+
+  const draws: DrawsStorePort = {
+    read: readDrawsRecord,
+    jobIds() {
+      return storage.sql.exec<{ job_id: string }>('SELECT job_id FROM draws_books ORDER BY job_id ASC').toArray().map((row) => row.job_id);
+    },
+    readRevision(jobId, revision) {
+      requireDrawsId(jobId);
+      if (!Number.isSafeInteger(revision) || revision < 1) return null;
+      const record = readDrawsRecord(jobId);
+      if (!record) return null;
+      const book = revisionBook(record, revision);
+      if (!book) return null;
+      return { revision, book, entry: record.history.find((item) => item.revision === revision) ?? null };
+    },
+    create(jobId, request, build) {
+      return writeDraws(jobId, request, null, () => build());
+    },
+    apply(jobId, request, next) {
+      return writeDraws(jobId, request, request.baseRevision, (current) => next((current as DrawsRecord).book));
+    },
+    writeBillDocument() {
+      throw new OperationFailure('operation_not_hosted_yet', 'Uploading vendor bill or history files is not enabled in the hosted workspace yet.');
+    },
+    readBillDocument() {
+      return null;
+    },
+  };
+
+  function readKeptPaperRecord(sha256: string): StoredKeptPaperRecord | null {
+    requireSha256(sha256);
+    const row = storage.sql.exec<KeptPaperRow>(
+      'SELECT sha256, file_name, media_type, byte_length, layout_json, preview_sha256, preview_json, r2_key, created_at FROM kept_papers WHERE sha256 = ?',
+      sha256,
+    ).toArray()[0];
+    if (!row) return null;
+    if (row.media_type !== 'application/pdf') {
+      throw new OperationFailure('paper_file_damaged', 'The kept paper record has an unexpected media type.', { sha256 });
+    }
+    try {
+      return {
+        sha256: row.sha256,
+        fileName: row.file_name,
+        mediaType: 'application/pdf',
+        byteLength: row.byte_length,
+        layout: JSON.parse(row.layout_json) as PaperLayout,
+        previewSha256: row.preview_sha256,
+        preview: row.preview_json === null ? null : (JSON.parse(row.preview_json) as PaperPreviewSource),
+        r2Key: row.r2_key,
+        createdAt: row.created_at,
+      };
+    } catch {
+      throw new OperationFailure('paper_file_damaged', 'The kept paper metadata is damaged.', { sha256 });
+    }
+  }
+
+  function commitKeptPaperRecord(record: StoredKeptPaperRecord): StoredKeptPaperRecord {
+    requireSha256(record.sha256);
+    if (record.previewSha256 !== null) requireSha256(record.previewSha256);
+    return transaction(() => {
+      const existing = readKeptPaperRecord(record.sha256);
+      if (existing) {
+        const same = existing.mediaType === record.mediaType
+          && existing.byteLength === record.byteLength
+          && canonicalJson(existing.layout) === canonicalJson(record.layout)
+          && existing.previewSha256 === record.previewSha256
+          && (existing.preview === null ? null : JSON.stringify(existing.preview))
+            === (record.preview === null ? null : JSON.stringify(record.preview))
+          && existing.r2Key === record.r2Key;
+        if (!same) {
+          throw new OperationFailure('paper_file_damaged', 'The kept paper metadata does not match the stored file.', { sha256: record.sha256 });
+        }
+        return existing;
+      }
+      storage.sql.exec(
+        'INSERT INTO kept_papers (sha256, file_name, media_type, byte_length, layout_json, preview_sha256, preview_json, r2_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        record.sha256,
+        record.fileName,
+        record.mediaType,
+        record.byteLength,
+        JSON.stringify(record.layout),
+        record.previewSha256,
+        record.preview === null ? null : JSON.stringify(record.preview),
+        record.r2Key,
+        record.createdAt,
+      );
+      return record;
+    });
+  }
+
+  function readDrawsFileRecord(jobId: string, sha256: string): StoredDrawsFileRecord | null {
+    requireDrawsId(jobId);
+    requireSha256(sha256);
+    const row = storage.sql.exec<DrawsFileRow>(
+      'SELECT job_id, sha256, byte_length, r2_key, created_at FROM draws_files WHERE job_id = ? AND sha256 = ?',
+      jobId,
+      sha256,
+    ).toArray()[0];
+    if (!row) return null;
+    return {
+      jobId: row.job_id,
+      sha256: row.sha256,
+      byteLength: row.byte_length,
+      r2Key: row.r2_key,
+      createdAt: row.created_at,
+    };
+  }
+
+  function commitDrawsFileRecord(
+    jobId: string,
+    sha256: string,
+    byteLength: number,
+    r2Key: string,
+    at: string,
+  ): StoredDrawsFileRecord {
+    requireDrawsId(jobId);
+    requireSha256(sha256);
+    return transaction(() => {
+      const existing = readDrawsFileRecord(jobId, sha256);
+      if (existing) {
+        if (existing.byteLength !== byteLength || existing.r2Key !== r2Key) {
+          throw new Error('store_damaged');
+        }
+        return existing;
+      }
+      storage.sql.exec(
+        'INSERT INTO draws_files (job_id, sha256, byte_length, r2_key, created_at) VALUES (?, ?, ?, ?, ?)',
+        jobId,
+        sha256,
+        byteLength,
+        r2Key,
+        at,
+      );
+      return { jobId, sha256, byteLength, r2Key, createdAt: at };
+    });
+  }
+
   return {
     directory: `cloudflare-do:${workspaceId}`,
+    transaction,
     createJob(jobId, snapshot, meta, warranty) {
       requireId(jobId);
-      return storage.transactionSync(() => {
+      return transaction(() => {
         const existing = readJobRow(jobId);
         if (existing) {
           return {
@@ -735,6 +1179,11 @@ export function createHostedWorkspaceStore(storage: TransactionalStorageLike, wo
     },
     readDocumentRecord,
     commitDocumentRecord,
+    draws,
+    readKeptPaperRecord,
+    commitKeptPaperRecord,
+    readDrawsFileRecord,
+    commitDrawsFileRecord,
     schedules,
     listAppearance(): ThemeList {
       const state = readAppearanceState();
@@ -744,7 +1193,7 @@ export function createHostedWorkspaceStore(storage: TransactionalStorageLike, wo
       if (!themeModes.includes(write.mode)) {
         throw new OperationFailure('invalid_input', 'mode must be system, light or dark.');
       }
-      return storage.transactionSync(() => {
+      return transaction(() => {
         const state = readAppearanceState();
         const prior = Object.hasOwn(state.journal, write.requestId) ? state.journal[write.requestId] : undefined;
         if (prior) {

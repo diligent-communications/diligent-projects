@@ -15,14 +15,14 @@
  * records no acceptance date. A job that already has a Draw book, including one from `estimate.accept`, is refused.
  */
 import { buildHistoryBook, historyDigest, type StoredOriginal } from '../src/draws/history-transfer.ts';
-import { findDraw } from '../src/draws/engine.ts';
-import { isFiledOriginal, maxBillDocumentBytes, type CarriedOriginal } from '../src/draws/model.ts';
+import { maxBillDocumentBytes } from '../src/draws/model.ts';
 import { jobIdField, readJobOrThrow, requestIdField, type FieldSchema, type OperationContext, type OperationDefinition, type Workflow } from './catalog.ts';
 import {
-  bookFromEstimate, chargeIdFor, decodeBillDocument, drawsContext, drawsFailure, DrawsRefusal, guarded, heldDrawsSave, maxBase64Length, readOperation,
+  bookFromEstimate, chargeIdFor, decodeBillDocument, drawsContext, drawsFailure, DrawsRefusal, guarded, heldDrawsSave, maxBase64Length,
   requireOwner, storeBillBytes, writeAnswer, writeRequest,
 } from './draws-operations.ts';
-import { sha256Bytes, type DrawsStore } from './draws-store.ts';
+import { drawsStoreFor, sha256Bytes, type DrawsStore } from './draws-store.ts';
+import { createReadHistoryOriginalOperation } from './hosted-reads.ts';
 import type { StoredJob } from './job-store.ts';
 
 const sha256Field: FieldSchema = { type: 'string', pattern: '^[a-f0-9]{64}$', description: 'SHA-256 of the file bytes, 64 lowercase hex characters.' };
@@ -183,51 +183,7 @@ const importHistory: OperationDefinition = {
   },
 };
 
-/**
- * The original a Draw refers to: its current submission, or the earlier version with this SHA-256. The current
- * submission can be one the source records hold no file for; an earlier version without a file has no SHA-256 to ask by.
- */
-function referencedOriginal(draw: ReturnType<typeof findDraw>, sha256: string | undefined): { version: 'current' | 'earlier'; submittedOn: string; original: CarriedOriginal } | null {
-  const current = draw.issue?.original;
-  if (!current) return null;
-  if (sha256 === undefined || (isFiledOriginal(current) && sha256 === current.sha256)) return { version: 'current', submittedOn: draw.issue!.snapshot.issueDate, original: current };
-  const earlier = (draw.priorIssues ?? []).find((prior) => isFiledOriginal(prior.original) && prior.original.sha256 === sha256);
-  return earlier ? { version: 'earlier', submittedOn: earlier.issueDate, original: earlier.original! } : null;
-}
-
-const readOriginal = readOperation(
-  'draws.read_history_original',
-  'Read a filed Draw original',
-  'Read the filed original of a Draw carried from earlier records, or of one of its earlier versions by sha256, with its bytes (base64) checked against the SHA-256. Refused with unknown_document when the Draw has no such original, and history_original_unavailable when its file is missing or does not match, or (reason not_in_source) when the Draw was carried without one.',
-  'Draws: a carried Draw’s Packet view, Open or Download the filed original',
-  { drawId: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$', description: 'Draw ID.' }, sha256: { ...sha256Field, description: 'An earlier version’s SHA-256. Left out, the current submission.' } },
-  (record, input, context) => {
-    const draw = findDraw(record.book, input.drawId as string);
-    const found = referencedOriginal(draw, input.sha256 as string | undefined);
-    if (!found) throw new DrawsRefusal('unknown_document', 'This Draw has no filed original with that SHA-256.', { drawId: draw.drawId, sha256: input.sha256 ?? null });
-    const { original, version, submittedOn } = found;
-    if (!isFiledOriginal(original)) {
-      throw new DrawsRefusal('history_original_unavailable', `Draw ${draw.issue!.drawNumber} was carried without its original: the source records hold no file for revision ${original.sourceRevision}. Projects keeps no copy and makes none in its place.`,
-        { drawId: draw.drawId, drawNumber: draw.issue!.drawNumber, sourceRevision: original.sourceRevision, reason: 'not_in_source' });
-    }
-    const details = { drawId: draw.drawId, drawNumber: draw.issue!.drawNumber, fileName: original.fileName, sha256: original.sha256 };
-    let bytes: Uint8Array | null;
-    try {
-      bytes = context.store.readBillDocument(record.book.jobId, original.sha256);
-    } catch {
-      throw new DrawsRefusal('history_original_unavailable', `The filed original ${original.fileName} of Draw ${details.drawNumber} does not match its SHA-256, so it is not shown. Restore it from a backup.`, { ...details, reason: 'damaged' });
-    }
-    if (!bytes) throw new DrawsRefusal('history_original_unavailable', `The filed original ${original.fileName} of Draw ${details.drawNumber} is not stored. Restore it from a backup.`, { ...details, reason: 'missing' });
-    if (bytes.byteLength !== original.byteLength) {
-      throw new DrawsRefusal('history_original_unavailable', `The filed original ${original.fileName} of Draw ${details.drawNumber} is not the recorded size, so it is not shown. Restore it from a backup.`, { ...details, reason: 'damaged' });
-    }
-    return {
-      ...details, version, submittedOn, document: original,
-      mediaType: original.mediaType, byteLength: original.byteLength, bytesBase64: Buffer.from(bytes).toString('base64'),
-    };
-  },
-  ['drawId'],
-);
+const readOriginal = createReadHistoryOriginalOperation({ drawsFor: drawsStoreFor });
 
 export const historyTransferOperations: readonly OperationDefinition[] = [keepOriginal, checkHistory, importHistory, readOriginal];
 

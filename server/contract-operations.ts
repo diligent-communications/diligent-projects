@@ -13,6 +13,7 @@ import { drawsStoreFor, ownValue, sha256Bytes, type DrawsRecord } from './draws-
 import { estimateLockState } from './estimate-lock.ts';
 import { contractTemplateIdPattern, maxRenderedAgreementPdfBytes } from './contract-template-store.ts';
 import { finishProposalPaper, keepContractPaper, parseProofOptions, parseTemplateInputs, verifyKeptContractPaper } from './paper-operations.ts';
+import { createContractReadOperation } from './hosted-reads.ts';
 
 function acceptedEstimate(context: OperationContext, record: DrawsRecord | null, jobId: string): ContractAcceptance {
   const job = readJobOrThrow(context.store, jobId);
@@ -90,9 +91,7 @@ function writeOperation(
 }
 
 export const contractOperations: readonly OperationDefinition[] = [
-  readOperation('contract.read', 'Read contract standing', 'Read the current contract status, accepted estimate revision, packet digest and signing history. On a job whose carried billing is held, billingHeld is true and billingHold explains the hold.', {},
-    (record, acceptance) => ({ ...readContract(record?.book ?? null, acceptance),
-      ...(record?.book.ownerItemAdjustments?.length ? { ownerContract: ownerContractAmounts(record.book) } : {}) })),
+  createContractReadOperation({ drawsFor: drawsStoreFor }),
   writeOperation('contract.record_signed', 'Record a contract signing', 'Record a customer’s signing of the latest accepted contract. Optionally bind exact packetDigest and contractPaperSha256 so a stale or damaged candidate cannot sign a different paper. A signed copy can be included now or attached later. Refused with carried_billing_held when carried billing is held.', {
     signedBy: { type: 'string', description: 'Name of the customer who signed, up to 200 characters.' },
     signedOn: { type: 'string', description: 'Actual signing date (YYYY-MM-DD), today or earlier.' },

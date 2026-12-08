@@ -2,37 +2,115 @@
  * Hosted Cloudflare catalog runner.
  *
  * Runs enabled operations through the exact shared catalog workflows (`server/job-workflow.ts`,
- * `server/estimate-workflow.ts`, `server/draws-read.ts`, `server/schedule-workflow.ts`, `server/theme-workflow.ts`)
- * using small concrete runtime ports for the hosted Durable Object + R2 environment and a narrow
- * operation allowlist. Operations outside the allowlist fail closed with HTTP 501 (`operation_not_hosted_yet`).
+ * `server/estimate-workflow.ts`, `server/draws-workflow.ts`, `server/paper-read-workflow.ts`,
+ * `server/hosted-reads.ts`, `server/schedule-workflow.ts`, `server/theme-workflow.ts`)
+ * using small concrete runtime ports for the hosted Durable Object + R2 + Static Assets environment
+ * and a narrow operation allowlist. Operations outside the allowlist fail closed with HTTP 501
+ * (`operation_not_hosted_yet`).
+ *
+ * Async custody boundary (`runHostedOperationAsync`):
+ * - `estimate.accept` runs in 3 strict phases:
+ *   1. Synchronous DO SQLite replay check, source/revision pinning, pure `buildAcceptEstimatePlan`,
+ *      and synchronous proposal framing (catching unsupported Unicode before any async I/O).
+ *   2. Async `ASSETS` font prefetch, bounded PDF render, write-once R2 put, and mandatory R2 readback
+ *      verifying exact byteLength, `%PDF-` header, and SHA-256 digest (no byte substitution).
+ *   3. One single synchronous SQLite transaction (`store.transaction`) re-checking replay, revalidating
+ *      source job, schedule, and draws revisions, and committing `kept_papers`, `draws_books`,
+ *      `draws_revisions`, and `draws_requests` atomically.
+ * - `paper.estimate`, `paper.draw`, and `draws.read_history_original` prefetch only the bounded
+ *   verified R2 blobs or `ASSETS` fonts needed for that single request, then execute the exact
+ *   shared synchronous catalog operation.
  */
 import type { Actor, JobSnapshot, SubmitResult } from '../src/jobs/revision.ts';
+import { drawPaper, drawPaperTextMode, drawPaperUnsupportedTextMessage, frameDrawPaper } from '../src/documents/draw-paper.ts';
+import type { KeptDrawPaper, PaperFile } from '../src/documents/paper.ts';
+import { paperFallbackFaces } from '../src/documents/paper-frame.ts';
+import { UnsupportedPaperText } from '../src/documents/paper-text.ts';
+import {
+  frameProposalPaper,
+  proposalPaperFileName,
+  proposalPaperIdentity,
+  proposalTextMode,
+  type ProposalPaperDocument,
+} from '../src/documents/proposal-paper.ts';
+import type { DrawCommandType } from '../src/draws/commands.ts';
+import { isBillingHeld, isFiledOriginal, maxBillDocumentBytes } from '../src/draws/model.ts';
+import { buildDraftPacketPreview } from '../src/draws/packet.ts';
 import {
   OperationFailure,
   executeOperation,
   formatCatalogView,
+  validActor,
+  validateInput,
   workflowHttpStatus,
   type OperationAnswer,
+  type OperationContext,
   type OperationDefinition,
+  type OperationRefusal,
   type Workflow,
 } from '../server/catalog.ts';
-import { createDrawsGetBookOperation, createEstimateLockStatusOperation } from '../server/draws-read.ts';
+import {
+  DrawsRefusal,
+  buildAcceptEstimatePlan,
+  createDrawsWorkflow,
+  drawsRefusals,
+  writeRequest,
+} from '../server/draws-workflow.ts';
 import { badSnapshot } from '../server/estimate-core.ts';
 import { createEstimateWorkflow } from '../server/estimate-workflow.ts';
-import type { JobStore } from '../server/job-store-types.ts';
+import {
+  createBillingGetSettingsOperation,
+  createContractReadOperation,
+  createDocumentsReadOperations,
+  createReadHistoryOriginalOperation,
+  defaultReadOnlyBillingSettings,
+  defaultReadOnlyWordingDatabase,
+  referencedHistoryOriginal,
+} from '../server/hosted-reads.ts';
+import { hashBytes, type JobStore } from '../server/job-store-types.ts';
 import { createJobWorkflow } from '../server/job-workflow.ts';
-import type {
-  DatedScheduleReadPort,
-  DrawsReadPort,
-  PreviewSettingsPort,
-  ScheduleStorePort,
-  StoredDocumentVerifyPort,
-  ThemeStorePort,
+import { acceptedPacketByDigest, buildWorkingProposalPaper, createPaperDrawOperation, createPaperEstimateOperation } from '../server/paper-read-workflow.ts';
+import { bytesToBase64, previewDigest, renderProposalPaperFile } from '../server/paper-render.ts';
+import {
+  ownValue,
+  type DatedScheduleReadPort,
+  type DrawsReadPort,
+  type DrawsStorePort,
+  type KeptProposalPaperPort,
+  type PaperFontPort,
+  type PaperProfilePort,
+  type PreviewSettingsPort,
+  type ScheduleStorePort,
+  type StoredDocumentVerifyPort,
+  type ThemeStorePort,
 } from '../server/runtime-ports.ts';
 import { readDatedScheduleFromPort } from '../server/schedule-read.ts';
 import { createScheduleWorkflow } from '../server/schedule-workflow.ts';
 import { createThemeWorkflow } from '../server/theme-workflow.ts';
+import { loadHostedPaperFonts } from './paper-fonts.ts';
+import { DEFAULT_WORKSPACE_TIMEZONE, resolveWorkspaceTimeZone, workspaceBusinessDate } from './timezone.ts';
+import type { AssetFetcher, R2BucketLike } from './types.ts';
 import type { HostedWorkspaceStore } from './workspace-store.ts';
+
+/** Bounded maximum size of a rendered or read kept paper PDF (16 MiB). */
+export const MAX_KEPT_PAPER_BYTES = 16 * 1024 * 1024;
+
+const HOSTED_DRAW_COMMANDS: readonly DrawCommandType[] = [
+  'create_draft',
+  'remove_draft',
+  'mark_draw_final',
+  'set_line_amount',
+  'apply_percent_complete',
+  'bill_remainder',
+  'apply_suggestion',
+  'set_line_note',
+  'set_manual_cost',
+  'set_cost_override',
+  'set_markup',
+  'mark_line_done',
+  'finish_line',
+  'reopen_line',
+];
 
 /** Narrow hosted operation allowlist. Unlisted operations fail closed with 501 `operation_not_hosted_yet`. */
 export const HOSTED_OPERATION_ALLOWLIST: ReadonlySet<string> = new Set([
@@ -69,8 +147,33 @@ export const HOSTED_OPERATION_ALLOWLIST: ReadonlySet<string> = new Set([
   'proposal.set_schedule_template',
   'proposal.set_plans',
   'preview.read',
+  'estimate.accept',
   'estimate.lock_status',
   'draws.get_book',
+  'draws.get_draw',
+  'draws.history',
+  'draws.line_finish_quote',
+  'draws.read_history_original',
+  'draws.create_draft',
+  'draws.remove_draft',
+  'draws.mark_draw_final',
+  'draws.set_line_amount',
+  'draws.apply_percent_complete',
+  'draws.bill_remainder',
+  'draws.apply_suggestion',
+  'draws.set_line_note',
+  'draws.set_manual_cost',
+  'draws.set_cost_override',
+  'draws.set_markup',
+  'draws.mark_line_done',
+  'draws.finish_line',
+  'draws.reopen_line',
+  'paper.estimate',
+  'paper.draw',
+  'billing.get_settings',
+  'documents.wording_status',
+  'documents.read_wording',
+  'contract.read',
   'schedule.templates',
   'schedule.read',
   'schedule.calendar',
@@ -93,18 +196,94 @@ export const HOSTED_OPERATION_ALLOWLIST: ReadonlySet<string> = new Set([
 ]);
 
 export type HostedRuntimePorts = {
-  drawsFor: (store: JobStore) => DrawsReadPort;
+  drawsFor: (store: JobStore) => DrawsReadPort | DrawsStorePort;
   schedulesFor: (store: JobStore) => ScheduleStorePort;
   readBillingSettings: PreviewSettingsPort;
   readDatedSchedule: DatedScheduleReadPort;
   verifyStoredDocument: StoredDocumentVerifyPort;
   themeStoreFor: (store: JobStore) => ThemeStorePort;
+  paperProfile?: PaperProfilePort;
+  fonts?: () => PaperFontPort;
+  keptProposals?: KeptProposalPaperPort;
+  timeZone?: string;
 };
 
-const emptyDrawsPort: DrawsReadPort = {
-  read: () => null,
-  jobIds: () => [],
+export type HostedAsyncContext = {
+  bucket: R2BucketLike;
+  workspaceId: string;
+  assets?: AssetFetcher;
+  timeZone?: string;
 };
+
+type RequestScopedState = {
+  timeZone: string;
+  fonts?: PaperFontPort;
+  stagedProposal?: {
+    reference: KeptDrawPaper;
+    expectedPreviewSha256: string;
+  };
+  prefetchedProposals: Map<string, { file: PaperFile; preview: ProposalPaperDocument }>;
+  prefetchedHistoryOriginals: Map<string, Uint8Array | 'damaged'>;
+};
+
+function hasPdfHeader(bytes: Uint8Array): boolean {
+  return bytes.byteLength >= 5
+    && bytes[0] === 0x25
+    && bytes[1] === 0x50
+    && bytes[2] === 0x44
+    && bytes[3] === 0x46
+    && bytes[4] === 0x2d;
+}
+
+function base64ToBytes(encoded: string): Uint8Array {
+  if (typeof Buffer !== 'undefined') return new Uint8Array(Buffer.from(encoded, 'base64'));
+  const binary = atob(encoded);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) out[i] = binary.charCodeAt(i);
+  return out;
+}
+
+function unsupportedProposalFailure(error: UnsupportedPaperText): OperationFailure {
+  const hex = error.codePoint.toString(16).toUpperCase().padStart(4, '0');
+  return new OperationFailure(
+    'proposal_text_unsupported',
+    `The proposal PDF cannot print Unicode U+${hex}. The source text is still saved.`,
+    { ...(error.field ? { field: error.field } : {}), codePoint: error.codePoint, unicode: `U+${hex}` },
+  );
+}
+
+function unsupportedDrawFailure(error: UnsupportedPaperText): OperationFailure {
+  const hex = error.codePoint.toString(16).toUpperCase().padStart(4, '0');
+  return new OperationFailure(
+    'draw_text_unsupported',
+    drawPaperUnsupportedTextMessage(error),
+    { ...(error.field ? { field: error.field } : {}), codePoint: error.codePoint, unicode: `U+${hex}` },
+  );
+}
+
+function isDrawsStorePort(port: DrawsReadPort | DrawsStorePort): port is DrawsStorePort {
+  return typeof (port as DrawsStorePort).create === 'function' && typeof (port as DrawsStorePort).apply === 'function';
+}
+
+function asDrawsStorePort(port: DrawsReadPort | DrawsStorePort): DrawsStorePort {
+  if (isDrawsStorePort(port)) return port;
+  const unsupported = (): never => {
+    throw new OperationFailure('operation_not_hosted_yet', 'Draws write store is not configured on this read-only port.');
+  };
+  return {
+    read: port.read,
+    jobIds: port.jobIds,
+    readRevision: () => null,
+    create: unsupported,
+    apply: unsupported,
+    writeBillDocument: unsupported,
+    readBillDocument: () => null,
+  };
+}
+
+function hostedDrawsStore(store: JobStore): DrawsStorePort {
+  return (store as HostedWorkspaceStore).draws;
+}
 
 function hostedScheduleStore(store: JobStore): ScheduleStorePort {
   return (store as HostedWorkspaceStore).schedules;
@@ -124,10 +303,32 @@ function hostedThemeStore(store: JobStore): ThemeStorePort {
   };
 }
 
+function defaultHostedPaperProfile(): { business: ReturnType<typeof defaultReadOnlyBillingSettings>['business']; logo?: undefined } {
+  return { business: defaultReadOnlyBillingSettings().business, logo: undefined };
+}
+
+const unprefetchedFonts: PaperFontPort = {
+  signatureFont() {
+    throw new OperationFailure('paper_render_failed', 'Paper fonts must be prefetched from static assets before rendering.');
+  },
+  fallbackFont(id) {
+    throw new OperationFailure('paper_render_failed', `Fallback paper font ${id} must be prefetched from static assets before rendering.`);
+  },
+};
+
+const unprefetchedProposals: KeptProposalPaperPort = {
+  stageProposal() {
+    throw new OperationFailure('paper_not_saved', 'Accepted proposal PDFs must be staged to private R2 custody before SQLite commit.');
+  },
+  readProposal() {
+    throw new OperationFailure('paper_file_damaged', 'Kept proposal PDFs must be prefetched and verified from private R2 custody.');
+  },
+};
+
 export const defaultHostedPorts: HostedRuntimePorts = {
-  drawsFor: () => emptyDrawsPort,
+  drawsFor: hostedDrawsStore,
   schedulesFor: hostedScheduleStore,
-  readBillingSettings: () => undefined,
+  readBillingSettings: () => defaultReadOnlyBillingSettings(),
   readDatedSchedule: (store, jobId, damagedMessage) => readDatedScheduleFromPort(hostedScheduleStore(store), jobId, damagedMessage),
   verifyStoredDocument(store, jobId, document) {
     const workspace = store as HostedWorkspaceStore;
@@ -140,11 +341,128 @@ export const defaultHostedPorts: HostedRuntimePorts = {
     }
   },
   themeStoreFor: hostedThemeStore,
+  paperProfile: defaultHostedPaperProfile,
+  fonts: () => unprefetchedFonts,
+  keptProposals: unprefetchedProposals,
 };
 
 const hostedRefusalOverrides: Record<string, number> = {
   operation_not_hosted_yet: 501,
+  invalid_workspace_timezone: 500,
 };
+
+const paperWorkflowRefusals: Record<string, number> = {
+  paper_file_damaged: 500,
+  logo_digest_mismatch: 500,
+  paper_render_failed: 500,
+  paper_not_saved: 503,
+  invoice_face_mismatch: 503,
+  paper_not_kept: 404,
+  unknown_draw: 404,
+  unknown_invoice: 404,
+  estimate_not_accepted: 409,
+  estimate_unlocked: 409,
+  estimate_tax_inclusive_required: 422,
+  carried_billing_held: 422,
+  invoice_text_unsupported: 422,
+  proposal_text_unsupported: 422,
+  contract_text_unsupported: 422,
+  draw_text_unsupported: 422,
+  packet_digest_mismatch: 422,
+  legacy_packet_unsupported: 422,
+  mixed_pricing_unsupported: 422,
+  cost_plus_allowances_unsupported: 422,
+  cost_plus_fee_missing: 422,
+  cost_plus_fee_ambiguous: 422,
+  cost_plus_lines_mismatch: 422,
+  allowance_mismatch: 422,
+  proposal_damaged: 422,
+  proposal_mismatch: 422,
+  logo_conflict: 422,
+  wording_invalid: 422,
+  acceptance_invalid: 422,
+  composed_document_invalid: 422,
+  notice_form_unavailable: 409,
+  notice_form_value_too_long: 422,
+  details_required: 409,
+  estimate_not_started: 409,
+  accepted_revision_unavailable: 409,
+  forbidden: 403,
+  billing_save_busy: 423,
+  wording_not_loaded: 409,
+  wording_is_sample: 409,
+  waiver_confirmation_changed: 409,
+  waiver_already_kept: 409,
+  waiver_receipt_changed: 409,
+  waiver_source_damaged: 503,
+  waiver_source_ineligible: 422,
+  waiver_payment_unconfirmed: 422,
+  waiver_full_payment_required: 422,
+  waiver_layout_invalid: 422,
+  unknown_document: 404,
+  document_integrity_mismatch: 503,
+};
+
+const historyTransferRefusals: Record<string, number> = {
+  book_exists: 409,
+  forbidden: 403,
+  history_job_changed: 409,
+  history_review_changed: 409,
+  history_original_unavailable: 404,
+  unknown_draw: 404,
+  unknown_document: 404,
+  document_too_large: 413,
+  document_write_unverified: 503,
+  document_write_busy: 423,
+  draws_save_busy: 423,
+};
+
+const documentsWorkflowRefusals: Record<string, number> = {
+  wording_not_loaded: 404,
+  waiver_text_invalid: 422,
+  contract_text_invalid: 422,
+  wording_save_busy: 423,
+  approved_form_unverified: 422,
+  approved_form_save_busy: 423,
+  notice_form_unavailable: 409,
+};
+
+const contractWorkflowRefusals: Record<string, number> = {
+  unknown_document: 404,
+  notice_form_unavailable: 409,
+  estimate_not_accepted: 409,
+  estimate_unlocked: 409,
+  accepted_revision_unavailable: 409,
+  contract_already_signed: 409,
+  contract_paper_exists: 409,
+  proposal_missing: 409,
+  estimate_revision_changed: 409,
+  contract_not_signed: 409,
+  contract_document_exists: 409,
+  document_too_large: 413,
+  paper_file_damaged: 500,
+  logo_digest_mismatch: 500,
+  paper_render_failed: 500,
+  paper_not_saved: 503,
+  document_write_unverified: 503,
+  document_write_busy: 423,
+  draws_save_busy: 423,
+};
+
+function refusalAnswer(operation: string, error: unknown): OperationAnswer {
+  if (error instanceof OperationFailure) {
+    const refusal: OperationRefusal = { code: error.code, message: error.message };
+    if (error.details) refusal.details = error.details;
+    return { ok: false, operation, error: refusal };
+  }
+  if (error instanceof Error && error.message === 'store_damaged') {
+    return { ok: false, operation, error: { code: 'store_damaged', message: 'The local store could not be read. It was not replaced.' } };
+  }
+  if (error instanceof Error && error.message === 'invalid_id') {
+    return { ok: false, operation, error: { code: 'invalid_input', message: 'An ID has characters IDs do not allow.' } };
+  }
+  throw error;
+}
 
 /**
  * Assemble the hosted catalog from the shared workflows over concrete runtime ports.
@@ -153,12 +471,72 @@ const hostedRefusalOverrides: Record<string, number> = {
  */
 export function createHostedCatalog(portOverrides?: Partial<HostedRuntimePorts>) {
   const schedulesFor = portOverrides?.schedulesFor ?? defaultHostedPorts.schedulesFor;
+  const rawDrawsFor = portOverrides?.drawsFor ?? defaultHostedPorts.drawsFor;
+  const paperProfile = portOverrides?.paperProfile ?? defaultHostedPaperProfile;
+  const baseFonts = portOverrides?.fonts ?? defaultHostedPorts.fonts!;
+  const baseKeptProposals = portOverrides?.keptProposals ?? defaultHostedPorts.keptProposals!;
+  const defaultTimeZone = resolveWorkspaceTimeZone(portOverrides?.timeZone ?? DEFAULT_WORKSPACE_TIMEZONE);
+
+  // Active request-scoped state while one synchronous operation executes inside the single-threaded DO.
+  let activeRequest: RequestScopedState | null = null;
+
+  const activeTimeZone = () => activeRequest?.timeZone ?? defaultTimeZone;
+  const activeBusinessDate = (at: string) => workspaceBusinessDate(at, activeTimeZone());
+  const activeFonts = (): PaperFontPort => activeRequest?.fonts ?? baseFonts();
+
+  const drawsStoreFor = (store: JobStore): DrawsStorePort => {
+    const base = asDrawsStorePort(rawDrawsFor(store));
+    if (!activeRequest) return base;
+    const prefetched = activeRequest.prefetchedHistoryOriginals;
+    return {
+      ...base,
+      readBillDocument(jobId: string, sha256: string): Uint8Array | null {
+        const key = `${jobId}\u0000${sha256}`;
+        const hit = prefetched.get(key);
+        if (hit === 'damaged') throw new Error('store_damaged');
+        if (hit) return hit;
+        return base.readBillDocument(jobId, sha256);
+      },
+    };
+  };
+
+  const keptProposalsPort: KeptProposalPaperPort = {
+    stageProposal(store, preview, jobId, acceptedAt) {
+      if (activeRequest?.stagedProposal) {
+        const expected = activeRequest.stagedProposal.expectedPreviewSha256;
+        if (previewDigest(preview) !== expected) {
+          throw new OperationFailure(
+            'estimate_revision_changed',
+            'The proposal preview changed before acceptance committed. Retry acceptance.',
+            { jobId },
+          );
+        }
+        return { reference: activeRequest.stagedProposal.reference };
+      }
+      return baseKeptProposals.stageProposal(store, preview, jobId, acceptedAt);
+    },
+    readProposal(store, reference, options) {
+      const hit = activeRequest?.prefetchedProposals.get(`${reference.sha256}\u0000${reference.previewSha256}`);
+      if (hit) return hit;
+      return baseKeptProposals.readProposal(store, reference, options);
+    },
+  };
+
   const ports: HostedRuntimePorts = {
     ...defaultHostedPorts,
     ...portOverrides,
+    drawsFor: drawsStoreFor,
     schedulesFor,
     readDatedSchedule: portOverrides?.readDatedSchedule
       ?? ((store, jobId, damagedMessage) => readDatedScheduleFromPort(schedulesFor(store), jobId, damagedMessage)),
+    paperProfile,
+    fonts: activeFonts,
+    keptProposals: keptProposalsPort,
+  };
+
+  const readOnlySettingsPort = {
+    readSettings: () => defaultReadOnlyBillingSettings(),
+    readWording: () => defaultReadOnlyWordingDatabase(),
   };
 
   const jobWorkflow = createJobWorkflow({ drawsFor: ports.drawsFor });
@@ -168,19 +546,76 @@ export function createHostedCatalog(portOverrides?: Partial<HostedRuntimePorts>)
     readDatedSchedule: ports.readDatedSchedule,
     verifyStoredDocument: ports.verifyStoredDocument,
   });
-  const drawsReadWorkflow: Workflow = {
-    name: 'draws',
-    refusals: { estimate_not_accepted: 409, packet_digest_mismatch: 422 },
+  const drawsWorkflow = createDrawsWorkflow({
+    drawsFor: drawsStoreFor,
+    settings: readOnlySettingsPort,
+    paperProfile,
+    readDatedSchedule: ports.readDatedSchedule,
+    keptProposals: keptProposalsPort,
+    businessDate: activeBusinessDate,
+    ownerItemTimeZone: activeTimeZone,
+    commandTypes: HOSTED_DRAW_COMMANDS,
+  });
+  const historyTransferWorkflow: Workflow = {
+    name: 'history-transfer',
+    refusals: historyTransferRefusals,
     defaultRefusalStatus: 422,
+    operations: [createReadHistoryOriginalOperation({ drawsFor: drawsStoreFor })],
+  };
+  const billingWorkflow: Workflow = {
+    name: 'billing',
+    refusals: {},
+    operations: [createBillingGetSettingsOperation({ readSettings: readOnlySettingsPort.readSettings })],
+  };
+  const documentsWorkflow: Workflow = {
+    name: 'documents',
+    refusals: documentsWorkflowRefusals,
+    operations: createDocumentsReadOperations({ readWording: readOnlySettingsPort.readWording }),
+  };
+  const contractWorkflow: Workflow = {
+    name: 'contract',
+    refusals: contractWorkflowRefusals,
+    defaultRefusalStatus: 422,
+    operations: [createContractReadOperation({ drawsFor: ports.drawsFor })],
+  };
+  const paperWorkflow: Workflow = {
+    name: 'paper',
+    refusals: paperWorkflowRefusals,
     operations: [
-      createEstimateLockStatusOperation({ drawsFor: ports.drawsFor }),
-      createDrawsGetBookOperation({ drawsFor: ports.drawsFor, readInvoices: () => ({}) }),
+      createPaperEstimateOperation({
+        drawsFor: drawsStoreFor,
+        keptProposals: keptProposalsPort,
+        paperProfile,
+        readWording: readOnlySettingsPort.readWording,
+        fonts: activeFonts,
+        resolvePreviewRead: (context, input, options) => estimate.resolvePreviewRead(context, input, options),
+      }),
+      createPaperDrawOperation({
+        drawsFor: drawsStoreFor,
+        paperProfile,
+        readWording: readOnlySettingsPort.readWording,
+        fonts: activeFonts,
+        readIssuedDrawPaper() {
+          throw new OperationFailure('operation_not_hosted_yet', 'Reading issued Draw PDFs is not enabled in the hosted workspace yet.');
+        },
+      }),
     ],
   };
   const scheduleWorkflow = createScheduleWorkflow({ scheduleStoreFor: ports.schedulesFor });
   const themeWorkflow = createThemeWorkflow({ themeStoreFor: ports.themeStoreFor });
 
-  const workflows: readonly Workflow[] = [jobWorkflow, estimate.workflow, drawsReadWorkflow, scheduleWorkflow, themeWorkflow];
+  const workflows: readonly Workflow[] = [
+    jobWorkflow,
+    estimate.workflow,
+    scheduleWorkflow,
+    drawsWorkflow,
+    historyTransferWorkflow,
+    billingWorkflow,
+    contractWorkflow,
+    documentsWorkflow,
+    themeWorkflow,
+    paperWorkflow,
+  ];
   const allOperations: readonly OperationDefinition[] = workflows.flatMap((workflow) => workflow.operations);
   const hostedOperations: readonly OperationDefinition[] = allOperations.filter((op) => HOSTED_OPERATION_ALLOWLIST.has(op.name));
   const workflowByOperation = new Map<string, Workflow>(
@@ -191,14 +626,29 @@ export function createHostedCatalog(portOverrides?: Partial<HostedRuntimePorts>)
     return workflowHttpStatus(workflows, workflowByOperation, answer, hostedRefusalOverrides);
   }
 
+  function findHostedOperation(name: string): OperationDefinition | undefined {
+    return hostedOperations.find((op) => op.name === name || op.tool === name);
+  }
+
+  function withRequestState<T>(state: RequestScopedState, fn: () => T): T {
+    const previous = activeRequest;
+    activeRequest = state;
+    try {
+      return fn();
+    } finally {
+      activeRequest = previous;
+    }
+  }
+
   function runOperation(
     store: HostedWorkspaceStore,
     name: string,
     rawInput: unknown,
     actor: Actor,
     now: () => string = () => new Date().toISOString(),
+    timeZone?: string,
   ): OperationAnswer {
-    const definition = hostedOperations.find((op) => op.name === name || op.tool === name);
+    const definition = findHostedOperation(name);
     if (!definition) {
       return {
         ok: false,
@@ -209,7 +659,459 @@ export function createHostedCatalog(portOverrides?: Partial<HostedRuntimePorts>)
         },
       };
     }
-    return executeOperation(definition, store, rawInput, actor, { now, today: () => now().slice(0, 10), owner: true });
+    let resolvedZone: string;
+    try {
+      resolvedZone = resolveWorkspaceTimeZone(timeZone ?? defaultTimeZone);
+    } catch (error) {
+      return refusalAnswer(definition.name, error);
+    }
+    const state: RequestScopedState = {
+      timeZone: resolvedZone,
+      prefetchedProposals: new Map(),
+      prefetchedHistoryOriginals: new Map(),
+    };
+    return withRequestState(state, () =>
+      executeOperation(definition, store, rawInput, actor, {
+        now,
+        today: () => workspaceBusinessDate(now(), resolvedZone),
+        owner: true,
+      }),
+    );
+  }
+
+  async function prefetchKeptProposal(
+    store: HostedWorkspaceStore,
+    bucket: R2BucketLike,
+    reference: KeptDrawPaper,
+  ): Promise<{ file: PaperFile; preview: ProposalPaperDocument }> {
+    const kept = store.readKeptPaperRecord(reference.sha256);
+    if (!kept) {
+      throw new OperationFailure('paper_file_damaged', 'The kept proposal PDF record is missing from workspace storage.', {
+        sha256: reference.sha256,
+      });
+    }
+    if (kept.previewSha256 !== reference.previewSha256 || !kept.preview) {
+      throw new OperationFailure('paper_file_damaged', 'The kept proposal preview metadata does not match the accepted reference.', {
+        sha256: reference.sha256,
+      });
+    }
+    if (previewDigest(kept.preview) !== reference.previewSha256) {
+      throw new OperationFailure('paper_file_damaged', 'The kept proposal preview content no longer matches its fingerprint.', {
+        sha256: reference.sha256,
+      });
+    }
+    let obj;
+    try {
+      obj = await bucket.get(kept.r2Key);
+    } catch {
+      throw new OperationFailure('paper_file_damaged', 'The kept proposal PDF could not be read from object storage.', {
+        sha256: reference.sha256,
+      });
+    }
+    if (!obj) {
+      throw new OperationFailure('paper_file_damaged', 'The kept proposal PDF bytes are missing from object storage.', {
+        sha256: reference.sha256,
+      });
+    }
+    if (obj.size > MAX_KEPT_PAPER_BYTES) {
+      throw new OperationFailure('paper_file_damaged', 'The kept proposal PDF exceeds the allowed size bound.', {
+        sha256: reference.sha256,
+      });
+    }
+    let bytes: Uint8Array;
+    try {
+      bytes = new Uint8Array(await obj.arrayBuffer());
+    } catch {
+      throw new OperationFailure('paper_file_damaged', 'The kept proposal PDF bytes could not be read from object storage.', {
+        sha256: reference.sha256,
+      });
+    }
+    if (bytes.byteLength !== kept.byteLength || hashBytes(bytes) !== kept.sha256 || !hasPdfHeader(bytes)) {
+      throw new OperationFailure('paper_file_damaged', 'The kept proposal PDF bytes no longer match their stored SHA-256.', {
+        sha256: reference.sha256,
+      });
+    }
+    const file: PaperFile = {
+      fileName: kept.fileName,
+      mediaType: 'application/pdf',
+      byteLength: kept.byteLength,
+      sha256: kept.sha256,
+      bytesBase64: bytesToBase64(bytes),
+      layout: kept.layout,
+    };
+    return { file, preview: kept.preview as ProposalPaperDocument };
+  }
+
+  /**
+   * Async hosted operation executor with bounded R2/ASSETS prefetch and 3-phase `estimate.accept` custody.
+   */
+  async function runOperationAsync(
+    store: HostedWorkspaceStore,
+    name: string,
+    rawInput: unknown,
+    actor: Actor,
+    asyncContext: HostedAsyncContext,
+    now: () => string = () => new Date().toISOString(),
+  ): Promise<OperationAnswer> {
+    const definition = findHostedOperation(name);
+    if (!definition) {
+      return {
+        ok: false,
+        operation: name,
+        error: {
+          code: 'operation_not_hosted_yet',
+          message: `Operation ${name} is not enabled in the hosted workspace yet.`,
+        },
+      };
+    }
+
+    const checkedActor = validActor(actor);
+    if (!checkedActor) {
+      return {
+        ok: false,
+        operation: definition.name,
+        error: { code: 'invalid_input', message: 'actor must be { "kind": "person" | "agent", "label"?: string }.', details: { field: 'actor' } },
+      };
+    }
+
+    let resolvedZone: string;
+    try {
+      resolvedZone = resolveWorkspaceTimeZone(asyncContext.timeZone ?? defaultTimeZone);
+    } catch (error) {
+      return refusalAnswer(definition.name, error);
+    }
+
+    let input: Record<string, unknown>;
+    try {
+      input = validateInput(definition, rawInput ?? {});
+    } catch (error) {
+      return refusalAnswer(definition.name, error);
+    }
+
+    const pinnedAt = now();
+    const pinnedNow = () => pinnedAt;
+    const today = () => workspaceBusinessDate(pinnedAt, resolvedZone);
+    const state: RequestScopedState = {
+      timeZone: resolvedZone,
+      prefetchedProposals: new Map(),
+      prefetchedHistoryOriginals: new Map(),
+    };
+
+    try {
+      if (definition.name === 'estimate.accept') {
+        const jobId = input.jobId as string;
+        const req = writeRequest({ actor: checkedActor, now: pinnedNow }, 'estimate.accept', input);
+        const draws = drawsStoreFor(store);
+        const existing = draws.read(jobId);
+
+        // Phase 1a: Exact replay or requestId reuse resolves synchronously with zero fonts/rendering/R2 I/O.
+        if (existing && ownValue(existing.journal, req.requestId)) {
+          return withRequestState(state, () =>
+            executeOperation(definition, store, input, checkedActor, { now: pinnedNow, today, owner: true }),
+          );
+        }
+
+        // Phase 1b: Pin source revisions and run pure domain dry-run before any async work.
+        const sourceJobRevision = store.readJob(jobId)?.revision ?? null;
+        const sourceScheduleRevision = schedulesFor(store).read(jobId)?.revision ?? null;
+        const sourceDrawsRevision = existing?.revision ?? null;
+
+        const opCtx: OperationContext = { store, actor: checkedActor, now: pinnedNow, today, owner: true };
+        const plan = withRequestState(state, () =>
+          buildAcceptEstimatePlan(opCtx, input, existing, existing?.book, pinnedAt, {
+            settings: readOnlySettingsPort,
+            paperProfile,
+            readDatedSchedule: ports.readDatedSchedule,
+            businessDate: activeBusinessDate,
+          }),
+        );
+
+        // Unchanged reacceptance needs no new proposal PDF; commit atomically right away.
+        if (plan.unchanged || !plan.newPacket) {
+          return store.transaction(() =>
+            withRequestState(state, () =>
+              executeOperation(definition, store, input, checkedActor, { now: pinnedNow, today, owner: true }),
+            ),
+          );
+        }
+
+        // Phase 1c: Frame proposal synchronously to validate Unicode and identify exact fallback fonts needed.
+        let neededFaces;
+        try {
+          const framed = frameProposalPaper(plan.newPacket.proposalDoc, proposalTextMode(plan.newPacket.proposalDoc));
+          neededFaces = paperFallbackFaces(framed.pages);
+        } catch (error) {
+          if (error instanceof UnsupportedPaperText) throw unsupportedProposalFailure(error);
+          throw error;
+        }
+
+        // Phase 2: Async font prefetch, bounded PDF render, write-once R2 put, and mandatory R2 readback.
+        const fonts = await loadHostedPaperFonts(asyncContext.assets, neededFaces);
+        const file = renderProposalPaperFile(
+          plan.newPacket.proposalDoc,
+          proposalPaperFileName(jobId, plan.newPacket.proposalDoc.preliminary),
+          proposalPaperIdentity(plan.newPacket.proposalDoc),
+          fonts,
+        );
+        const bytes = base64ToBytes(file.bytesBase64);
+        if (
+          bytes.byteLength !== file.byteLength
+          || bytes.byteLength < 5
+          || bytes.byteLength > MAX_KEPT_PAPER_BYTES
+          || !hasPdfHeader(bytes)
+          || hashBytes(bytes) !== file.sha256
+        ) {
+          throw new OperationFailure('paper_render_failed', 'The rendered proposal PDF failed integrity validation.');
+        }
+
+        const previewSha = previewDigest(plan.newPacket.proposalDoc);
+        const r2Key = `${asyncContext.workspaceId}/papers/${file.sha256}.pdf`;
+
+        try {
+          await asyncContext.bucket.put(r2Key, bytes, {
+            onlyIf: { etagDoesNotMatch: '*' },
+            httpMetadata: { contentType: 'application/pdf' },
+            customMetadata: { sha256: file.sha256, previewSha256: previewSha },
+            sha256: file.sha256,
+          });
+        } catch {
+          throw new OperationFailure(
+            'paper_not_saved',
+            'The accepted proposal PDF could not be saved to object storage. The estimate was not accepted.',
+          );
+        }
+
+        // Mandatory readback verification: catches missing objects, transient failures, and byte substitution.
+        let readBack;
+        try {
+          readBack = await asyncContext.bucket.get(r2Key);
+        } catch {
+          throw new OperationFailure(
+            'paper_not_saved',
+            'The accepted proposal PDF could not be read back from object storage. The estimate was not accepted.',
+          );
+        }
+        if (!readBack || readBack.size > MAX_KEPT_PAPER_BYTES) {
+          throw new OperationFailure(
+            'paper_not_saved',
+            'The accepted proposal PDF could not be verified in object storage. The estimate was not accepted.',
+          );
+        }
+        let verifiedBytes: Uint8Array;
+        try {
+          verifiedBytes = new Uint8Array(await readBack.arrayBuffer());
+        } catch {
+          throw new OperationFailure(
+            'paper_not_saved',
+            'The accepted proposal PDF could not be verified in object storage. The estimate was not accepted.',
+          );
+        }
+        if (
+          verifiedBytes.byteLength !== bytes.byteLength
+          || hashBytes(verifiedBytes) !== file.sha256
+          || !hasPdfHeader(verifiedBytes)
+        ) {
+          throw new OperationFailure(
+            'paper_not_saved',
+            'The stored proposal PDF bytes did not match the rendered digest. The estimate was not accepted.',
+          );
+        }
+
+        // Phase 3: Single synchronous SQLite transaction re-checking replay, source revisions, and committing metadata + book + receipt.
+        return store.transaction(() => {
+          const latestDraws = draws.read(jobId);
+          if (latestDraws && ownValue(latestDraws.journal, req.requestId)) {
+            return withRequestState(state, () =>
+              executeOperation(definition, store, input, checkedActor, { now: pinnedNow, today, owner: true }),
+            );
+          }
+
+          const latestJob = store.readJob(jobId);
+          if (!latestJob || latestJob.revision !== sourceJobRevision) {
+            throw new DrawsRefusal('estimate_revision_changed', undefined, { serverRevision: latestJob?.revision ?? null });
+          }
+          const latestScheduleRevision = schedulesFor(store).read(jobId)?.revision ?? null;
+          if (latestScheduleRevision !== sourceScheduleRevision) {
+            throw new DrawsRefusal(
+              'estimate_revision_changed',
+              'The saved Schedule changed while accepting the estimate. Retry acceptance.',
+              { serverRevision: latestJob.revision },
+            );
+          }
+          const latestDrawsRevision = latestDraws?.revision ?? null;
+          if (latestDrawsRevision !== sourceDrawsRevision) {
+            if (sourceDrawsRevision === null && latestDrawsRevision !== null) {
+              throw new DrawsRefusal('book_exists', 'This estimate is already accepted. Unlock it in Settings before accepting again.');
+            }
+            throw new DrawsRefusal(
+              'stale_base_revision',
+              'These Draws changed while accepting the estimate. Retry acceptance.',
+              { baseRevision: sourceDrawsRevision, serverRevision: latestDrawsRevision },
+            );
+          }
+
+          store.commitKeptPaperRecord({
+            sha256: file.sha256,
+            fileName: file.fileName,
+            mediaType: 'application/pdf',
+            byteLength: file.byteLength,
+            layout: file.layout,
+            previewSha256: previewSha,
+            preview: plan.newPacket!.proposalDoc,
+            r2Key,
+            createdAt: plan.acceptedAt,
+          });
+
+          state.stagedProposal = {
+            reference: { sha256: file.sha256, previewSha256: previewSha },
+            expectedPreviewSha256: previewSha,
+          };
+
+          const answer = withRequestState(state, () =>
+            executeOperation(definition, store, input, checkedActor, { now: pinnedNow, today, owner: true }),
+          );
+          if (!answer.ok) {
+            // Roll back kept_papers if the shared operation refused for any reason.
+            throw new OperationFailure(answer.error.code, answer.error.message, answer.error.details);
+          }
+          return answer;
+        });
+      }
+
+      if (definition.name === 'paper.estimate') {
+        const jobId = input.jobId as string;
+        const requestedDigest = input.packetDigest as string | undefined;
+        const requestedRevision = input.revision as number | undefined;
+        if (input.readOnly && requestedDigest === undefined) {
+          throw new OperationFailure('invalid_input', 'readOnly needs packetDigest.', { field: 'readOnly' });
+        }
+
+        if (requestedDigest !== undefined) {
+          const draws = drawsStoreFor(store);
+          const record = draws.read(jobId);
+          if (record && store.readJob(jobId)) {
+            const entry = acceptedPacketByDigest(record.book, jobId, requestedDigest, requestedRevision, 'proposal');
+            if (entry.proposalPaper) {
+              const prefetched = await prefetchKeptProposal(store, asyncContext.bucket, entry.proposalPaper);
+              state.prefetchedProposals.set(
+                `${entry.proposalPaper.sha256}\u0000${entry.proposalPaper.previewSha256}`,
+                prefetched,
+              );
+            }
+          }
+        } else {
+          const opCtx: OperationContext = { store, actor: checkedActor, now: pinnedNow, today, owner: true };
+          const resolved = withRequestState(state, () =>
+            estimate.resolvePreviewRead(opCtx, input, { includeExplicitCurrentWorkingDatedSchedule: true }),
+          );
+          if (resolved.frozen || resolved.currentAcceptance || (!resolved.working && resolved.accepted)) {
+            const entry = resolved.frozen ? resolved.acceptedEntry : null;
+            if (entry?.proposalPaper) {
+              const prefetched = await prefetchKeptProposal(store, asyncContext.bucket, entry.proposalPaper);
+              state.prefetchedProposals.set(
+                `${entry.proposalPaper.sha256}\u0000${entry.proposalPaper.previewSha256}`,
+                prefetched,
+              );
+            }
+          } else {
+            const { business, logo } = paperProfile(store);
+            const wording = resolved.packet.allowances?.length
+              ? readOnlySettingsPort.readWording()
+              : undefined;
+            const paper = buildWorkingProposalPaper(resolved.packet, business, logo, today(), wording);
+            let neededFaces;
+            try {
+              const framed = frameProposalPaper(paper, proposalTextMode(paper));
+              neededFaces = paperFallbackFaces(framed.pages);
+            } catch (error) {
+              if (error instanceof UnsupportedPaperText) throw unsupportedProposalFailure(error);
+              throw error;
+            }
+            state.fonts = await loadHostedPaperFonts(asyncContext.assets, neededFaces);
+          }
+        }
+        return withRequestState(state, () =>
+          executeOperation(definition, store, input, checkedActor, { now: pinnedNow, today, owner: true }),
+        );
+      }
+
+      if (definition.name === 'paper.draw') {
+        const jobId = input.jobId as string;
+        const drawId = input.drawId as string;
+        const invoiceId = input.invoiceId as string | undefined;
+        const record = drawsStoreFor(store).read(jobId);
+        const draw = record?.book.draws.find((item) => item.drawId === drawId);
+        if (record && draw && draw.status === 'draft' && !invoiceId && !isBillingHeld(record.book) && record.book.amountsIncludeTax) {
+          const { business, logo } = paperProfile(store);
+          const wordings = defaultReadOnlyWordingDatabase().papers;
+          const wording = wordings['draw.authorization'];
+          const orderWording = wordings['change_order.authorization'];
+          const packet = buildDraftPacketPreview(
+            record.book,
+            drawId,
+            wording && { body: wording.slots.body, sample: wording.sample },
+            orderWording && { body: orderWording.slots.body, sample: orderWording.sample },
+          );
+          const paper = drawPaper(packet, business, logo);
+          let neededFaces;
+          try {
+            const framed = frameDrawPaper(paper, drawPaperTextMode(paper));
+            neededFaces = paperFallbackFaces(framed.pages);
+          } catch (error) {
+            if (error instanceof UnsupportedPaperText) throw unsupportedDrawFailure(error);
+            throw error;
+          }
+          state.fonts = await loadHostedPaperFonts(asyncContext.assets, neededFaces);
+        }
+        return withRequestState(state, () =>
+          executeOperation(definition, store, input, checkedActor, { now: pinnedNow, today, owner: true }),
+        );
+      }
+
+      if (definition.name === 'draws.read_history_original') {
+        const jobId = input.jobId as string;
+        const drawId = input.drawId as string;
+        const requestedSha = input.sha256 as string | undefined;
+        const record = drawsStoreFor(store).read(jobId);
+        const draw = record?.book.draws.find((item) => item.drawId === drawId);
+        if (record && draw) {
+          const found = referencedHistoryOriginal(draw, requestedSha);
+          if (found && isFiledOriginal(found.original)) {
+            const targetSha = found.original.sha256;
+            const fileRecord = store.readDrawsFileRecord(jobId, targetSha);
+            if (fileRecord) {
+              const key = `${jobId}\u0000${targetSha}`;
+              try {
+                const obj = await asyncContext.bucket.get(fileRecord.r2Key);
+                if (obj) {
+                  if (obj.size > maxBillDocumentBytes) {
+                    state.prefetchedHistoryOriginals.set(key, 'damaged');
+                  } else {
+                    const bytes = new Uint8Array(await obj.arrayBuffer());
+                    if (bytes.byteLength !== fileRecord.byteLength || hashBytes(bytes) !== targetSha) {
+                      state.prefetchedHistoryOriginals.set(key, 'damaged');
+                    } else {
+                      state.prefetchedHistoryOriginals.set(key, bytes);
+                    }
+                  }
+                }
+              } catch {
+                state.prefetchedHistoryOriginals.set(key, 'damaged');
+              }
+            }
+          }
+        }
+        return withRequestState(state, () =>
+          executeOperation(definition, store, input, checkedActor, { now: pinnedNow, today, owner: true }),
+        );
+      }
+
+      return withRequestState(state, () =>
+        executeOperation(definition, store, input, checkedActor, { now: pinnedNow, today, owner: true }),
+      );
+    } catch (error) {
+      return refusalAnswer(definition.name, error);
+    }
   }
 
   function checkAppCreate(store: HostedWorkspaceStore, jobId: string, value: unknown): JobSnapshot {
@@ -231,6 +1133,7 @@ export function createHostedCatalog(portOverrides?: Partial<HostedRuntimePorts>)
     catalogView: () => formatCatalogView(hostedOperations),
     httpStatus,
     runOperation,
+    runOperationAsync,
     checkAppCreate,
     saveAppSnapshot,
     checkSnapshotTransition: estimate.checkSnapshotTransition,
@@ -243,6 +1146,7 @@ export const hostedOperations = defaultHostedCatalog.operations;
 export const hostedCatalogView = defaultHostedCatalog.catalogView;
 export const hostedHttpStatus = defaultHostedCatalog.httpStatus;
 export const runHostedOperation = defaultHostedCatalog.runOperation;
+export const runHostedOperationAsync = defaultHostedCatalog.runOperationAsync;
 export const checkHostedAppCreate = defaultHostedCatalog.checkAppCreate;
 export const saveHostedAppSnapshot = defaultHostedCatalog.saveAppSnapshot;
 export const checkHostedSnapshotTransition = defaultHostedCatalog.checkSnapshotTransition;

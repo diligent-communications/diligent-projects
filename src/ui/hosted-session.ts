@@ -1,10 +1,22 @@
 const hostedSessionSeenKey = 'projects.hostedSessionSeen';
 
+export type HostedSessionMode = 'local' | 'cloudflare_access' | 'offline';
+
 export type HostedSessionState =
   | { status: 'checking' }
-  | { status: 'open'; mode: 'local' | 'cloudflare_access' | 'offline'; email?: string }
+  | { status: 'open'; mode: HostedSessionMode; email?: string }
   | { status: 'signin'; mode: 'cloudflare_access'; error?: string }
   | { status: 'blocked'; reason: string };
+
+export function isHostedSessionSeen(
+  storage: Pick<Storage, 'getItem'> | null = typeof localStorage === 'undefined' ? null : localStorage,
+): boolean {
+  try {
+    return storage?.getItem(hostedSessionSeenKey) === '1';
+  } catch {
+    return false;
+  }
+}
 
 export async function probeHostedSession(
   fetcher: typeof fetch = fetch,

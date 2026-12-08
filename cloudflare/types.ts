@@ -64,6 +64,8 @@ export interface HostedEnv {
   PROJECTS_WORKSPACE: DurableObjectNamespaceLike;
   PROJECTS_FILES: R2BucketLike;
   WORKSPACE_ID?: string;
+  /** IANA business timezone for workspace calendar dates (default: America/Los_Angeles). */
+  WORKSPACE_TIMEZONE?: string;
   /** Comma-separated allowlisted owner email addresses (case-insensitive). */
   OWNER_EMAILS?: string;
   /** Cloudflare Access team domain, e.g. https://<team>.cloudflareaccess.com */
