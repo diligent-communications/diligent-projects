@@ -66,12 +66,26 @@ const contractCompositionFallbackCodes = new Set([
   'cost_plus_fee_ambiguous',
 ]);
 
-/** Server validation refusals that depend on operator-editable inputs and must not repeat-loop on focus until edited. */
+/**
+ * Server refusals that depend on operator-editable inputs or server converter/verification failures
+ * and must not automatically reattempt on focus until edited or explicitly refreshed.
+ */
 const templateValidationRefusalCodes = new Set([
   'invalid_input',
   'template_text_unsupported',
   'reconciliation_mismatch',
   'contract_text_unsupported',
+  'contract_converter_unavailable',
+  'contract_converter_busy',
+  'contract_converter_timeout',
+  'contract_converter_failed',
+  'docx_digest_mismatch',
+  'pdf_digest_mismatch',
+  'rendered_agreement_pdf_invalid',
+  'rendered_agreement_pdf_stale',
+  'unsupported_extraction_evidence',
+  'rendered_agreement_pdf_unverifiable',
+  'rendered_agreement_pdf_incomplete',
 ]);
 
 function pruneRecovery(recovery: ContractTemplateDraftRecovery | undefined): ContractTemplateDraftRecovery | undefined {

@@ -44,6 +44,11 @@ export const nodeDocxCodecs = {
 
 const inflatePdf = (bytes: Uint8Array, maxOutputLength = maxPdfStreamUncompressedBytes) =>
   new Uint8Array(inflateSync(bytes, { maxOutputLength: Math.min(maxOutputLength, maxPdfStreamUncompressedBytes) }));
+
+export const nodeContractConverterCodecs = {
+  inflateRaw: nodeDocxCodecs.inflateRaw,
+  inflatePdf,
+};
 const digest = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 
 export type ContractTemplateSummary = {

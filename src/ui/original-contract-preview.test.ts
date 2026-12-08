@@ -1474,3 +1474,190 @@ test('F4 & F5 UI: recovers stored 4,001-char, over-10,000-char, and invalid fiel
   assert.equal(keepStd.template!.selectedTemplateId, '');
   assert.equal(keepStd.canKeep, true, 'Ordinary Standard-only job stays keepable');
 });
+
+test('ContractPaperPreview and ContractBar render verified working preview honestly with original L&I fields, manual attachment preserved, and Keep blocked', async (t) => {
+  const formPin = pinSyntheticNoticeForm(t);
+  const directory = mkdtempSync(join(tmpdir(), 'projects-orig-ui-verified-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const store = createJobStore(directory);
+  const actor = { kind: 'agent', label: 'Verified UI test' } as const;
+  const call = (name: string, input: Record<string, unknown> = {}) =>
+    runOperation(store, name, input, actor, () => '2026-12-08T12:00:00.000Z', () => '2026-12-08');
+
+  const settings = (call('billing.get_settings') as { result: { revision: number } }).result;
+  call('billing.update_settings', { baseRevision: settings.revision, requestId: 'biz', business: syntheticContractBusiness });
+  call('documents.load_wording', {
+    baseRevision: 1,
+    requestId: 'wording',
+    pack: {
+      schema: 'wording-pack/v1',
+      source: 'Synthetic notices',
+      sample: false,
+      papers: {
+        'contract.defect_notice': {
+          title: syntheticContractWording.defectNotice.title,
+          citation: syntheticContractWording.defectNotice.citation,
+          body: syntheticContractWording.defectNotice.body,
+        },
+      },
+    },
+  });
+  call('documents.load_form', { form: 'F625-030-000', bytesBase64: formPin.base64 });
+  const { docxBase64, pin } = syntheticOriginalContractTemplate();
+  call('documents.load_contract_template', { templateId: 'sample-remodel-contract-v1', pin, docxBase64 });
+
+  const jobId = 'SAMPLE-UI-VERIFIED';
+  call('job.create', { jobId, customerName: 'Alder Creek Sample Household', siteLabel: '118 Maple Court, Sampleburg, WA' });
+  let rev = (call('estimate.start', { jobId, baseRevision: 1, requestId: 'start' }) as { result: { revision: number } }).result.revision;
+  rev = (call('estimate.set_tax_rate', { jobId, baseRevision: rev, requestId: 'tax', taxRateBps: 850 }) as { result: { revision: number } }).result.revision;
+  const estimate = (call('estimate.read', { jobId }) as { result: { rows: Array<{ kind: string; lineId?: string }> } }).result;
+  for (const [idx, row] of estimate.rows.filter((r) => r.kind === 'line').entries()) {
+    rev = (call('estimate.set_quantity', { jobId, baseRevision: rev, requestId: `q${idx}`, lineId: row.lineId, quantity: 1 }) as { result: { revision: number } }).result.revision;
+  }
+  call('estimate.accept', { jobId, estimateRevision: rev, requestId: 'accept' });
+
+  const explicitInputs = syntheticZeroAllowanceInputs();
+  const base = (call('paper.contract', {
+    jobId, preview: true, templateId: 'sample-remodel-contract-v1', templateInputs: explicitInputs, cancellationNoticeApplies: false,
+  }) as {
+    result: {
+      preview: ContractPacketDocument;
+      readiness: ContractPacketDocument['readiness'];
+      originalTemplate: {
+        templateId: string;
+        title: string;
+        templateSha256: string;
+        pinDigest: string;
+        bindingDigest: string;
+        filledDocx: { sha256: string; bytesBase64: string; fileName: string; mediaType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'; byteLength: number };
+        report: import('../documents/original-contract-template.ts').TemplateReadinessReport;
+      };
+    };
+  }).result;
+
+  const { verifiedWorkingPreviewKeepBlockedIssue } = await import('../documents/contract-packet.ts');
+  const { renderedContractCompletenessSchema } = await import('../documents/rendered-contract-completeness.ts');
+  const receiptDigest = '1'.repeat(64);
+  const renderedPdfSha256 = '2'.repeat(64);
+  const verifiedReceipt = {
+    schema: renderedContractCompletenessSchema,
+    templateSha256: base.originalTemplate.templateSha256,
+    filledDocxSha256: base.originalTemplate.filledDocx.sha256,
+    renderedPdfSha256,
+    bindingDigest: base.originalTemplate.bindingDigest,
+    planSha256: '3'.repeat(64),
+    evidenceSha256: '4'.repeat(64),
+    extractor: {
+      name: 'pypdfium2',
+      version: '5.15.2/pdfium-159.0.8149.0@sourcebuild-toolchained',
+      clipAware: true as const,
+      visibilityAware: true as const,
+      rasterVisibilityVerified: true,
+      clipGeometryVerified: true,
+    },
+    pageCount: 3,
+    paragraphsVerified: 14,
+    tablesVerified: 5,
+    rowsVerified: 20,
+    linesVerified: 50,
+    headerFooterLinesIsolated: 3,
+    splitCantSplitRows: [],
+    receiptDigest,
+  };
+
+  const verifiedPaper: ContractPacketDocument = {
+    ...base.preview,
+    readiness: {
+      customerReady: false,
+      draft: false,
+      sample: false,
+      issues: [verifiedWorkingPreviewKeepBlockedIssue],
+    },
+    originalTemplate: {
+      ...base.preview.originalTemplate!,
+      renderedPdfSha256,
+      pdfVerification: 'verified_working_preview',
+      verificationReceipt: verifiedReceipt,
+      pageCount: 3,
+    },
+  };
+
+  const { ContractPaperPreview } = await vite.ssrLoadModule('/src/documents/ContractPaperPreview.tsx') as typeof import('../documents/ContractPaperPreview.tsx');
+  const previewHtml = renderToStaticMarkup(createElement(ContractPaperPreview, { paper: verifiedPaper, logoUrl: null }));
+  assert.match(previewHtml, /Working preview page 1 of 3/);
+  assert.match(previewHtml, /Working preview page 3 of 3/);
+  assert.match(previewHtml, /Verified working preview — checked against filled DOCX \(receipt 111111111111\); not eligible for Keep or signing\./);
+  assert.match(previewHtml, /Construction defect notice/);
+  assert.match(previewHtml, /The original agency page prints here in the PDF, unchanged, with these fields filled in:/);
+  assert.doesNotMatch(previewHtml, /DRAFT PLACEHOLDER - NOT THE AGENCY FORM/);
+  assert.doesNotMatch(previewHtml, /SAMPLE BOLD CLAUSE P4/, 'Screen preview never flattens or retypes template prose');
+
+  const { ContractBar } = await vite.ssrLoadModule('/src/ui/ContractBar.tsx') as typeof import('./ContractBar.tsx');
+  const barHtml = renderToStaticMarkup(createElement(ContractBar, {
+    jobId, refreshKey: 1, locked: true, acceptedRevision: rev, signingLock: null,
+    paper: null, verifiedPaper: null, draft: null, setDraft: () => {},
+    contractKeep: {
+      kept: false,
+      verified: false,
+      projectName: '118 Maple Court, Sampleburg, WA',
+      defaultProjectName: '118 Maple Court, Sampleburg, WA',
+      readiness: verifiedPaper.readiness,
+      previewUpdating: false,
+      busy: false,
+      canKeep: false,
+      retryable: false,
+      error: null,
+      onProjectNameChange: () => {},
+      onProjectNameCommit: () => {},
+      onKeep: () => {},
+      template: {
+        templates: [{
+          templateId: 'sample-remodel-contract-v1',
+          title: base.originalTemplate.title,
+          templateSha256: base.originalTemplate.templateSha256,
+          pinDigest: base.originalTemplate.pinDigest,
+          templateByteLength: 4096,
+          bodyParagraphs: 14,
+          tables: 5,
+          places: 36,
+          state: 'verified',
+          verificationScope: 'installed_pin',
+        }],
+        selectedTemplateId: 'sample-remodel-contract-v1',
+        selectionIssue: null,
+        templatesReadError: null,
+        onTemplateChange: () => {},
+        templateInputs: explicitInputs,
+        onTemplateInputChange: () => {},
+        onTemplateInputsCommit: () => {},
+        cancellationNoticeApplies: false,
+        onCancellationNoticeChange: () => {},
+        renderedPdfName: null,
+        renderedPdfPageCount: 3,
+        onAttachRenderedPdf: () => {},
+        onClearRenderedPdf: () => {},
+        onDownloadFilledDocx: () => {},
+        preview: {
+          templateId: base.originalTemplate.templateId,
+          title: base.originalTemplate.title,
+          templateSha256: base.originalTemplate.templateSha256,
+          pinDigest: base.originalTemplate.pinDigest,
+          bindingDigest: base.originalTemplate.bindingDigest,
+          binding: null,
+          pdfVerification: 'verified_working_preview',
+          verificationReceipt: verifiedReceipt,
+          keepEligible: false,
+          filledDocx: base.originalTemplate.filledDocx,
+          renderedPdfSha256,
+          renderedPageCount: 3,
+          report: base.originalTemplate.report,
+        },
+      },
+    },
+  }));
+  assert.match(barHtml, /data-contract-verified-preview/);
+  assert.match(barHtml, /Verified working preview PDF \(3 pages · receipt 111111111111\) — checked against filled DOCX; working preview only, cannot be kept or signed\./);
+  assert.match(barHtml, /Attach preview PDF \(unverified\)/, 'Manual attachment control stays available');
+  assert.match(barHtml, /Download filled DOCX/);
+  assert.match(barHtml, /<button type="button" class="button button-main" disabled="">Keep contract<\/button>/, 'Keep contract stays disabled');
+});

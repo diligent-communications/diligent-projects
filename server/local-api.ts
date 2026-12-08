@@ -7,13 +7,14 @@ import { readEstimateSnapshot, sameJobSnapshot, type Actor, type JobDocument } f
 import { isDocumentId, isStorageId, type JobStore } from './job-store.ts';
 import { deviceMailboxFor, handleDevicePage } from './device-edits-mailbox.ts';
 import { isDevicePageOrigin } from '../src/offline/device-edits.ts';
+import type { ContractConverterService } from './contract-converter.ts';
 import {
   OperationFailure,
   catalogView,
   checkAppCreate,
   decodeDocumentBase64,
   httpStatus,
-  runOperation,
+  runOperationAsync,
   saveAppSnapshot,
   storeDocument,
   validActor,
@@ -179,7 +180,17 @@ async function downloadBackup(store: JobStore, response: ServerResponse) {
   }
 }
 
-export async function handleApi(store: JobStore, request: IncomingMessage, response: ServerResponse) {
+export type LocalApiOptions = {
+  /** Optional injected server-owned internal contract converter service (never taken from requests). */
+  contractConverter?: ContractConverterService;
+};
+
+export async function handleApi(
+  store: JobStore,
+  request: IncomingMessage,
+  response: ServerResponse,
+  options: LocalApiOptions = {},
+) {
   const guard = loopbackRejection(request.method, request.headers);
   if (guard) return rejectGuard(response, guard);
   const url = new URL(request.url || '/', 'http://127.0.0.1');
@@ -232,7 +243,9 @@ export async function handleApi(store: JobStore, request: IncomingMessage, respo
           error: { code: 'invalid_input', message: 'actor must be { "kind": "person" | "agent", "label"?: string }.', details: { field: 'actor' } },
         });
       }
-      const answer = runOperation(store, operationName, body.input ?? {}, actor);
+      const answer = await runOperationAsync(store, operationName, body.input ?? {}, actor, {
+        ...(options.contractConverter ? { contractConverter: options.contractConverter } : {}),
+      });
       return sendJson(response, httpStatus(answer), answer);
     }
     if (request.method === 'POST' && url.pathname === '/api/jobs') {
