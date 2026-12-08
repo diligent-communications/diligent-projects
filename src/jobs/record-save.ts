@@ -8,6 +8,7 @@ export type SavePurpose = 'edit' | 'resolution' | 'sync' | 'refresh';
 export type SaveOutcome = { status: 'stored'; record: LocalRecord } | { status: 'stale'; stored: LocalRecord };
 
 function asStored(record: LocalRecord, previous: LocalRecord | null): LocalRecord {
+  const hostedWorkspace = previous?.hostedWorkspace ?? record.hostedWorkspace;
   return {
     ...record,
     stored: true,
@@ -15,6 +16,7 @@ function asStored(record: LocalRecord, previous: LocalRecord | null): LocalRecor
     writerId: record.writerId || previous?.writerId || '',
     expectedStoredRevision: record.localRevision,
     createOrigin: record.createOrigin === undefined ? previous?.createOrigin ?? null : record.createOrigin,
+    ...(hostedWorkspace ? { hostedWorkspace } : {}),
   };
 }
 

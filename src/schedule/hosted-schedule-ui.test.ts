@@ -14,6 +14,7 @@ import { createHostedWorkspaceStore } from '../../cloudflare/workspace-store.ts'
 import { taskById, type ScheduleDocument } from './model.ts';
 import { editLocal, localFromServer, markSending, type LocalSchedule } from './offline-draft.ts';
 import { createScheduleDraftStorage } from './storage.ts';
+import { resetHostedSessionForTests } from '../ui/hosted-session.ts';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const window = new Window({ url: 'https://projects.synthetic.test/#/job/SYN-UI-1/schedule', settings: { enableJavaScriptEvaluation: false } });
@@ -191,7 +192,9 @@ async function hostedFixture(t: TestContext) {
   });
 
   window.localStorage.clear();
+  resetHostedSessionForTests();
   t.after(() => {
+    resetHostedSessionForTests();
     window.localStorage.clear();
     sqlite.close();
     rmSync(dir, { recursive: true, force: true });
@@ -446,7 +449,7 @@ test('phone (360px) hosted Schedule UI: quick Start date edit, Done toggle, read
   assert.ok(screen.container.querySelector('.schedule-calendar'), 'Calendar view should render');
   assert.equal(fx.readSchedule(jobId)!.revision, revBeforeCal, 'browsing Calendar must never write');
 
-  // 4. Switch back to Sheet, simulate expired Access session (401 unauthorized), make an edit -> RefusedPanel appears without losing edits.
+  // 4. Switch back to Sheet, simulate expired Access session (401 unauthorized), make an edit -> hosted sign-in alert pauses sync without losing edits.
   const sheetBtn = [...screen.container.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Sheet') as HTMLButtonElement;
   await act(async () => { sheetBtn.click(); });
   await settle();
@@ -455,16 +458,19 @@ test('phone (360px) hosted Schedule UI: quick Start date edit, Done toggle, read
   await act(async () => { confirmExc.click(); });
   await settle();
 
-  assert.ok(screen.container.querySelector('.sync-panel.is-refused'), '401 save should surface RefusedPanel cleanly');
-  const refusedLocal = fx.storage.peek(jobId) as LocalSchedule;
-  assert.equal(refusedLocal.saveState, 'refused');
-  assert.equal(refusedLocal.refusal?.code, 'unauthorized');
-  assert.equal(taskById(refusedLocal.document, 'excavation').confirmed, true, 'device edit is preserved during 401 refusal');
+  assert.ok(screen.container.querySelector('[data-hosted-session-alert="auth_required"]'), '401 save should surface hosted sign-in alert cleanly');
+  assert.equal(screen.container.querySelector('.sync-panel.is-refused'), null, '401 save must not show a content refusal panel');
+  const pausedLocal = fx.storage.peek(jobId) as LocalSchedule;
+  assert.equal(pausedLocal.saveState, 'uncertain');
+  assert.equal(pausedLocal.retryScheduled, false);
+  assert.equal(pausedLocal.refusal, null);
+  assert.equal(taskById(pausedLocal.document, 'excavation').confirmed, true, 'device edit is preserved during 401 session expiry');
 
-  // 5. Restore Access session and click Send again -> edit saves cleanly to DO SQLite.
+  // 5. Restore Access session and click Check session -> verified session resumes sync and saves cleanly to DO SQLite.
   fx.setUnauthorized(false);
-  const sendAgain = [...screen.container.querySelectorAll('.sync-panel.is-refused button')].find((b) => b.textContent?.trim() === 'Send again') as HTMLButtonElement;
-  await act(async () => { sendAgain.click(); });
+  const checkSession = [...screen.container.querySelectorAll('[data-hosted-session-alert="auth_required"] button')].find((b) => b.textContent?.trim() === 'Check session') as HTMLButtonElement;
+  assert.ok(checkSession, 'hosted sign-in alert should offer Check session');
+  await act(async () => { checkSession.click(); });
   await settle();
   const savedAfterRetry = fx.readSchedule(jobId)!;
   assert.equal(taskById(savedAfterRetry.document, 'excavation').confirmed, true);

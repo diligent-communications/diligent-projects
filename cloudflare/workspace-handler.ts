@@ -401,10 +401,12 @@ export async function handleHostedFetch(
       return jsonResponse(503, { authenticated: false, error: 'auth_not_configured', reason: outcome.reason });
     }
     if (outcome.status === 'authenticated') {
+      const workspaceId = (env.WORKSPACE_ID ?? 'default').trim() || 'default';
       return jsonResponse(200, {
         authenticated: true,
         mode: 'cloudflare_access',
         owner: { email: outcome.email },
+        workspaceId,
       });
     }
     if (outcome.status === 'forbidden') {

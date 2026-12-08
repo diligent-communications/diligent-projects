@@ -38,6 +38,8 @@ import { AppShell } from '../shell/AppShell';
 import { areaTitle } from '../shell/nav';
 import { jobHref, routeFromHash, type JobRoute, type Route } from '../shell/routes';
 import { estimateStatus, removeStatusItem, setStatusItem } from '../shell/status';
+import { isHostedOffline, isHostedSyncPaused, subscribeHostedResume } from './hosted-session';
+import { useHostedRuntimeStatus, useHostedSessionActions } from './HostedAuthGate';
 
 
 export function estimateLockFooterLabel(estimateLock: { locked: boolean; billingHeld?: boolean } | null | undefined): string {
@@ -151,11 +153,14 @@ export function JobApp() {
     const refresh = () => {
       if (reading || document.visibilityState === 'hidden') return;
       reading = true;
-      void Promise.allSettled([readJobs().then((jobs) => {
-        if (!live) return;
-        if (jobs) setSavedJobs(jobs);
-        setListChecked(true);
-      }), listJobRecords().then((records) => {
+      const jobsRead = isHostedSyncPaused() || isHostedOffline()
+        ? Promise.resolve()
+        : readJobs().then((jobs) => {
+          if (!live) return;
+          if (jobs) setSavedJobs(jobs);
+          setListChecked(true);
+        });
+      void Promise.allSettled([jobsRead, listJobRecords().then((records) => {
         if (!live) return;
         setDeviceRecords(records);
         const pending = records.filter((record) => recordNeedsSync(recordAfterOnline(record)));
@@ -169,12 +174,14 @@ export function JobApp() {
     refresh();
     // Agents can create a job while Jobs is open. Refresh the visible list without a browser action.
     const timer = route.name === 'home' ? window.setInterval(refresh, 3000) : undefined;
+    const unsubResume = subscribeHostedResume(refresh);
     window.addEventListener('focus', refresh);
     window.addEventListener('online', refresh);
     document.addEventListener('visibilitychange', refresh);
     return () => {
       live = false;
       window.clearInterval(timer);
+      unsubResume();
       window.removeEventListener('focus', refresh);
       window.removeEventListener('online', refresh);
       document.removeEventListener('visibilitychange', refresh);
@@ -301,6 +308,9 @@ function JobWorkspace({ jobId, route, jobCount, jobStage, jobContractStage, init
 }) {
   // Whether the estimate is accepted (the job has a Draw book), read from the local API on each screen change. The
   // navigation opens Draws only then.
+  const hostedRuntime = useHostedRuntimeStatus();
+  const hostedActions = useHostedSessionActions();
+  const hostedPaused = isHostedSyncPaused(hostedRuntime);
   const [drawsStanding, setDrawsStanding] = useState<DrawsStanding | null>(null);
   const [drawsReads, setDrawsReads] = useState(0);
   const screen = route?.name;
@@ -315,6 +325,10 @@ function JobWorkspace({ jobId, route, jobCount, jobStage, jobContractStage, init
   const [schedule, setSchedule] = useState<JobScheduleFacts>('loading');
   useEffect(() => {
     if (screen !== 'job') return;
+    if (isHostedSyncPaused()) {
+      setSchedule('unavailable');
+      return;
+    }
     let live = true;
     setSchedule('loading');
     void httpScheduleTransport().read(jobId).then(
@@ -322,8 +336,8 @@ function JobWorkspace({ jobId, route, jobCount, jobStage, jobContractStage, init
       () => { if (live) setSchedule('unavailable'); },
     );
     return () => { live = false; };
-  }, [jobId, screen]);
-  const reloadDraws = () => setDrawsReads((count) => count + 1);
+  }, [jobId, screen, drawsReads]);
+  const reloadDraws = useCallback(() => setDrawsReads((count) => count + 1), []);
   const [record, setRecord] = useState(initialRecord);
   const estimateLock = useEstimateLock(jobId, screen === 'preview' ? undefined : screen, record, drawsReads);
   const hasEstimate = Boolean(record?.snapshot.draft);
@@ -337,6 +351,7 @@ function JobWorkspace({ jobId, route, jobCount, jobStage, jobContractStage, init
   // The page reads the local API once when it loads; Preview pins only after that read has settled.
   const [loadRefreshSettled, setLoadRefreshSettled] = useState(Boolean(initialRecord));
   const [checkingApi, setCheckingApi] = useState(false);
+  const [onlineResumeTick, setOnlineResumeTick] = useState(0);
   const checkingApiRef = useRef(false);
   const recordRef = useRef<LocalRecord | null>(null);
   const unsavedEdit = record?.snapshot.draft ? pendingEditsBlockPreview(pendingEdits, template, record.snapshot.draft) : false;
@@ -371,7 +386,7 @@ function JobWorkspace({ jobId, route, jobCount, jobStage, jobContractStage, init
    */
   const refreshSavedCopy = useCallback(async () => {
     // Typed input that is not in the draft yet (a manual cost or quantity) holds the refresh, so it is never dropped.
-    if (unsavedEditRef.current) return;
+    if (unsavedEditRef.current || isHostedSyncPaused()) return;
     await refreshFromApi(jobId, { writerId, hold: () => unsavedEditRef.current }).then((refresh) => {
       setRecord((current) => {
         if (!current) return current;
@@ -392,20 +407,30 @@ function JobWorkspace({ jobId, route, jobCount, jobStage, jobContractStage, init
       try {
         const stored = await loadRecord(jobId);
         if (!live) return;
-        const loaded = stored ?? await loadApiJob(jobId, writerId);
+        const loaded = stored ?? (isHostedSyncPaused() ? 'auth_required' as const : await loadApiJob(jobId, writerId));
         if (!live) return;
         if (typeof loaded === 'string') {
-          setStoreError(loaded === 'unreachable' ? 'Could not reach the server to check for this job.' : 'The server could not load this job.');
+          setStoreError(
+            loaded === 'auth_required'
+              ? 'Your Cloudflare Access session ended. Sign in with Cloudflare Access to load this job.'
+              : loaded === 'forbidden'
+                ? 'Access to this job was refused.'
+                : loaded === 'unreachable'
+                  ? 'Could not reach the server to check for this job.'
+                  : 'The server could not load this job.',
+          );
           setLoadRefreshSettled(true);
           return;
         }
         const chosen = recordForOpenJob(recordRef.current, loaded);
         if (chosen) {
-          const opened = chosen.saveState === 'offline' ? { ...chosen, saveState: 'local' as const } : chosen;
+          const opened = !isHostedSyncPaused() && chosen.saveState === 'offline' && chosen.syncError !== 'forbidden'
+            ? { ...chosen, saveState: 'local' as const, syncError: undefined, syncRefusal: undefined }
+            : chosen;
           const visible = { ...opened, writerId };
           recordRef.current = visible;
           setRecord(visible);
-          if (stored) {
+          if (stored && !isHostedSyncPaused()) {
             void refreshSavedCopy().finally(() => live && setLoadRefreshSettled(true));
             return;
           }
@@ -424,20 +449,27 @@ function JobWorkspace({ jobId, route, jobCount, jobStage, jobContractStage, init
     if (!recordRef.current) void openCopy();
     // Returning to the tab checks the local API again.
     const onFocus = () => {
-      if (document.visibilityState === 'hidden') return;
+      if (document.visibilityState === 'hidden' || isHostedSyncPaused()) return;
       if (recordRef.current) void refreshSavedCopy();
       else void openCopy();
     };
+    const onResume = () => {
+      reloadDraws();
+      if (recordRef.current) void refreshSavedCopy();
+      else void openCopy();
+    };
+    const unsubResume = subscribeHostedResume(onResume);
     window.addEventListener('focus', onFocus);
     window.addEventListener('online', onFocus);
     document.addEventListener('visibilitychange', onFocus);
     return () => {
       live = false;
+      unsubResume();
       window.removeEventListener('focus', onFocus);
       window.removeEventListener('online', onFocus);
       document.removeEventListener('visibilitychange', onFocus);
     };
-  }, [jobId, writerId, refreshSavedCopy]);
+  }, [jobId, writerId, refreshSavedCopy, reloadDraws]);
 
   const active = route !== null && screen !== 'preview';
   useEffect(() => {
@@ -447,8 +479,8 @@ function JobWorkspace({ jobId, route, jobCount, jobStage, jobContractStage, init
   useEffect(() => {
     const onUnload = (event: BeforeUnloadEvent) => {
       const current = recordRef.current;
-      // A typed quantity or manual cost not yet in the draft also warns. A valid quantity is saved on pagehide, but the browser may not finish that save.
-      if (!unsavedEditRef.current && (!current || (!current.tabNotice && !current.browserSaveError))) return;
+      // A typed quantity or manual cost not yet in the draft also warns. An edit still saving to IndexedDB (!stored) also warns.
+      if (!unsavedEditRef.current && (!current || (current.stored && !current.tabNotice && !current.browserSaveError))) return;
       event.preventDefault();
       event.returnValue = 'Reloading or closing this tab loses the unsaved edit on this tab.';
     };
@@ -499,7 +531,7 @@ function JobWorkspace({ jobId, route, jobCount, jobStage, jobContractStage, init
   }, [unsavedEdit]);
 
   useEffect(() => {
-    if (!record || !recordNeedsSync(record)) return undefined;
+    if (!record || !recordNeedsSync(record) || hostedPaused || isHostedOffline(hostedRuntime)) return undefined;
     const applyFlush = (next: LocalRecord) => {
       setRecord((current) => {
         if (!current) return next;
@@ -509,25 +541,34 @@ function JobWorkspace({ jobId, route, jobCount, jobStage, jobContractStage, init
       });
     };
     const timer = window.setTimeout(() => {
+      if (isHostedSyncPaused() || isHostedOffline()) return;
       void flushJob(jobId, applyFlush).then((next) => {
         if (!next) return;
         applyFlush(next);
       });
     }, 250);
     return () => window.clearTimeout(timer);
-  }, [jobId, record]);
+  }, [jobId, record, hostedPaused, hostedRuntime, onlineResumeTick]);
 
   useEffect(() => {
-    const retry = () => {
+    const resumePending = () => {
+      if (isHostedSyncPaused() || isHostedOffline()) return;
       const current = recordRef.current;
       if (!current) return;
       const next = recordAfterOnline(current);
-      if (next === current) return;
-      recordRef.current = next;
-      setRecord(next);
+      if (next !== current) {
+        recordRef.current = next;
+        setRecord(next);
+      } else if (recordNeedsSync(current)) {
+        setOnlineResumeTick((count) => count + 1);
+      }
     };
-    window.addEventListener('online', retry);
-    return () => window.removeEventListener('online', retry);
+    const unsubResume = subscribeHostedResume(resumePending);
+    window.addEventListener('online', resumePending);
+    return () => {
+      unsubResume();
+      window.removeEventListener('online', resumePending);
+    };
   }, []);
 
   const commit = useCallback(async (next: LocalRecord, purpose: 'edit' | 'resolution' = 'edit') => {
@@ -747,7 +788,15 @@ function JobWorkspace({ jobId, route, jobCount, jobStage, jobContractStage, init
       if (recordRef.current === seen) await run(workspace);
     });
   }
-  const retrySync = () => chooseOnScreen(retryJobSync);
+  const retrySync = () => {
+    if (isHostedSyncPaused()) {
+      void hostedActions.recheck().then(() => {
+        if (!isHostedSyncPaused()) chooseOnScreen(retryJobSync);
+      });
+      return;
+    }
+    chooseOnScreen(retryJobSync);
+  };
   const keepThisCopy = () => chooseOnScreen(keepJobCopy);
   const useOther = () => chooseOnScreen(useOtherJobCopy);
 
@@ -770,7 +819,10 @@ function JobWorkspace({ jobId, route, jobCount, jobStage, jobContractStage, init
   screenOpenRef.current = jobRecordOpen;
   useEffect(() => {
     if (!record || !jobRecordOpen) return;
-    const status = estimateStatus(record, !jobPage && unsavedEdit, onEstimateScreen, retrySync, jobPage);
+    const hostedAuthAction = hostedRuntime.kind === 'auth_required'
+      ? { label: 'Sign in with Cloudflare Access', run: () => void hostedActions.reenter() }
+      : undefined;
+    const status = estimateStatus(record, !jobPage && unsavedEdit, onEstimateScreen, retrySync, jobPage, hostedAuthAction);
     setStatusItem(onEstimateScreen && hasEstimate
       ? { ...status, short: `${lockLabel} · ${status.short}`, detail: `${lockLabel}. ${status.detail}` }
       : status);

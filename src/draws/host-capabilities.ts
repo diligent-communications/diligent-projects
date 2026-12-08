@@ -7,7 +7,14 @@
  * unhosted customer Draw commands without adding new routes, authorization, or allowlist entries.
  */
 import type { DrawCommand } from './commands.ts';
-import { isHostedSessionSeen, type HostedSessionMode } from '../ui/hosted-session.ts';
+import {
+  classifyHostedResponse,
+  classifyHostedResponseWithBody,
+  isHostedSessionSeen,
+  readOptionalJsonBody,
+  reportHostedSessionExpired,
+  type HostedSessionMode,
+} from '../ui/hosted-session.ts';
 
 const capabilityCacheKey = 'projects.draws.customerDrawCapabilities.v1';
 const capabilityTimeoutMs = 8_000;
@@ -105,8 +112,18 @@ export async function readCustomerDrawCapabilities(
     const response = await fetcher('/api/operations', {
       method: 'GET',
       cache: 'no-store',
+      redirect: 'manual',
       signal: AbortSignal.timeout(capabilityTimeoutMs),
     });
+    const preBody = classifyHostedResponse(response);
+    if (preBody) {
+      if (preBody.kind === 'auth_required') {
+        const body = await readOptionalJsonBody(response);
+        const classified = classifyHostedResponseWithBody(response, body) ?? preBody;
+        if (classified.kind === 'auth_required') reportHostedSessionExpired(classified);
+      }
+      return null;
+    }
     if (!response.ok) return null;
     const operations = parseOperationCatalog(await response.json());
     if (!operations) return null;

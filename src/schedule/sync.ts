@@ -9,6 +9,17 @@
  */
 import { createSyncController, type SyncAccess, type SyncController, type SyncControllerOptions, type SyncStep } from '../offline/sync-controller.ts';
 export { retryDelaysMs, type SyncStep, type Timers } from '../offline/sync-controller.ts';
+import {
+  classifyHostedResponse,
+  classifyHostedResponseWithBody,
+  HostedAuthRequiredError,
+  HostedForbiddenError,
+  readOptionalJsonBody,
+  reportHostedSessionExpired,
+  reportHostedSessionForbidden,
+  verifyHostedDraftWorkspace,
+  type HostedWorkspaceIdentity,
+} from '../ui/hosted-session.ts';
 
 import { documentProblem, type IsoDate, type ScheduleDocument } from './model.ts';
 import {
@@ -51,9 +62,29 @@ export async function sendScheduleStart(request: ScheduleStartRequest, fetcher: 
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ input: request, actor: { kind: 'person' } }),
+    redirect: 'manual',
     signal: AbortSignal.timeout(30_000),
   });
+  const preBody = classifyHostedResponse(response);
+  if (preBody) {
+    const body = await readOptionalJsonBody(response);
+    const classified = classifyHostedResponseWithBody(response, body) ?? preBody;
+    if (classified.kind === 'auth_required') {
+      reportHostedSessionExpired(classified);
+      throw new HostedAuthRequiredError(classified.message, classified.source);
+    }
+    if (classified.kind === 'forbidden') {
+      reportHostedSessionForbidden(classified);
+      return { kind: 'refused', code: classified.code, message: classified.message };
+    }
+    return { kind: 'refused', code: 'unexpected_redirect', message: classified.message };
+  }
   const answer = await response.json();
+  const postBody = classifyHostedResponseWithBody(response, answer);
+  if (postBody?.kind === 'auth_misconfigured') {
+    reportHostedSessionForbidden(postBody);
+    return { kind: 'refused', code: 'auth_not_configured', message: postBody.message };
+  }
   // An explicit 501 unhosted refusal committed nothing and should surface directly instead of retrying.
   const explicitUnhosted = response.status === 501 && answer?.ok === false
     && answer?.operation === 'schedule.start' && answer?.error?.code === 'operation_not_hosted_yet';
@@ -112,8 +143,14 @@ async function syncQueuedStart(
   if (current.saveState === 'uncertain') {
     try {
       await transport.read(current.jobId);
-    } catch {
+    } catch (error) {
       const latest = access.get();
+      if (error instanceof HostedAuthRequiredError || error instanceof HostedForbiddenError) {
+        if (latest?.pending?.requestId === requestId && latest.retryScheduled) {
+          access.set({ ...latest, retryScheduled: false });
+        }
+        return 'paused';
+      }
       if (latest?.pending?.requestId === requestId && latest.retryScheduled !== options.retryScheduled) {
         access.set({ ...latest, retryScheduled: options.retryScheduled });
       }
@@ -137,8 +174,12 @@ async function syncQueuedStart(
     else if (saved) access.set(applySaveConflict(record, requestId, { serverRevision: saved.revision, serverDocument: saved.document }));
     else access.set(applySaveRefused(record, requestId, answer));
     return 'sent';
-  } catch {
+  } catch (error) {
     const latest = access.get();
+    if (error instanceof HostedAuthRequiredError) {
+      if (latest) access.set(applySaveUnknown(latest, requestId, { retryScheduled: false }));
+      return 'paused';
+    }
     if (latest) access.set(applySaveUnknown(latest, requestId, options));
     return 'unknown';
   }
@@ -154,8 +195,9 @@ async function syncQueuedStart(
 export async function syncScheduleOnce(
   access: Access,
   transport: ScheduleTransport,
-  options: { retryScheduled: boolean; newId?: () => string; now?: () => number; start?: typeof sendScheduleStart },
+  options: { retryScheduled: boolean; newId?: () => string; now?: () => number; start?: typeof sendScheduleStart; draftWorkspace?: () => HostedWorkspaceIdentity | null },
 ): Promise<SyncStep> {
+  if (!verifyHostedDraftWorkspace(options.draftWorkspace?.())) return 'paused';
   const current: ScheduleDraft = access.get();
   if (current.startRequestId && current.pending?.requestId === current.startRequestId
     && (current.saveState === 'local' || current.saveState === 'uncertain')) {
@@ -167,8 +209,12 @@ export async function syncScheduleOnce(
       const read = await transport.read(current.jobId);
       // No schedule on the server yet: a create (baseRevision 0) did not land.
       server = read ?? { revision: 0, document: current.document, history: [] };
-    } catch {
+    } catch (error) {
       const latest = access.get();
+      if (error instanceof HostedAuthRequiredError || error instanceof HostedForbiddenError) {
+        if (latest.retryScheduled) access.set({ ...latest, retryScheduled: false });
+        return 'paused';
+      }
       if (latest.retryScheduled !== options.retryScheduled) access.set({ ...latest, retryScheduled: options.retryScheduled });
       return 'unreachable';
     }
@@ -181,7 +227,11 @@ export async function syncScheduleOnce(
   let answer: ScheduleSaveAnswer;
   try {
     answer = await transport.save({ jobId: current.jobId, ...request });
-  } catch {
+  } catch (error) {
+    if (error instanceof HostedAuthRequiredError) {
+      access.set(applySaveUnknown(access.get(), request.requestId, { retryScheduled: false }));
+      return 'paused';
+    }
     access.set(applySaveUnknown(access.get(), request.requestId, { retryScheduled: options.retryScheduled }));
     return 'unknown';
   }
@@ -271,12 +321,14 @@ export async function readWhenMissing(
   access: { get: () => LocalSchedule | null; set: (next: LocalSchedule) => void },
   jobId: string,
   transport: ScheduleTransport,
-): Promise<'present' | 'found' | 'none' | 'unreachable'> {
+): Promise<'present' | 'found' | 'none' | 'unreachable' | 'auth_required' | 'forbidden'> {
   if (access.get()) return 'present';
   let server: ServerSchedule | null;
   try {
     server = await transport.read(jobId);
-  } catch {
+  } catch (error) {
+    if (error instanceof HostedAuthRequiredError) return 'auth_required';
+    if (error instanceof HostedForbiddenError) return 'forbidden';
     return 'unreachable';
   }
   if (access.get()) return 'present';
@@ -291,11 +343,15 @@ export type ScheduleSyncController = SyncController;
 export function createScheduleSyncController(
   access: { get: () => LocalSchedule | null; set: (next: LocalSchedule) => void },
   transport: ScheduleTransport,
-  options: SyncControllerOptions & { newId?: () => string } = {},
+  options: SyncControllerOptions & { newId?: () => string; draftWorkspace?: () => HostedWorkspaceIdentity | null } = {},
 ): ScheduleSyncController {
   return createSyncController(access, {
     needsWork: (record) => record.saveState === 'local' || record.saveState === 'uncertain',
-    step: (recordAccess, stepOptions) => syncScheduleOnce(recordAccess, transport, { ...stepOptions, newId: options.newId }),
+    step: (recordAccess, stepOptions) => syncScheduleOnce(recordAccess, transport, {
+      ...stepOptions,
+      newId: options.newId,
+      draftWorkspace: options.draftWorkspace,
+    }),
     isSending: (record) => record.saveState === 'sending',
     sendingAt: (record) => record.sendingAt,
     recoverStaleSending,

@@ -4,10 +4,12 @@
  * Accept estimate, src/ui/AcceptEstimateDialog.tsx).
  */
 import { ViewHead } from '../shell/AppShell.tsx';
+import { useHostedSessionActions } from '../ui/HostedAuthGate.tsx';
 import { DrawsWorkspace } from './DrawsWorkspace.tsx';
 import type { DrawsStanding } from './http-transport.ts';
 
 export function DrawsRoute({ jobId, standing, onReload, drawId = null }: { jobId: string; standing: DrawsStanding | null; onReload: () => void; drawId?: string | null }) {
+  const hostedActions = useHostedSessionActions();
   if (!standing) return <><ViewHead title="Draws" /><p className="page-state" role="status">Opening Draws…</p></>;
   if (standing.kind === 'unknown') {
     return (
@@ -15,6 +17,11 @@ export function DrawsRoute({ jobId, standing, onReload, drawId = null }: { jobId
         <ViewHead title="Draws" />
         <div className="sheet-alert" role="alert">
           <span>{standing.message}</span>
+          {standing.reason === 'auth_required' && (
+            <button type="button" className="button button-main" onClick={() => void hostedActions.reenter()}>
+              Sign in with Cloudflare Access
+            </button>
+          )}
           <button type="button" className="button" onClick={onReload}>Try again</button>
         </div>
       </>

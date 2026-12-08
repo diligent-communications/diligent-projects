@@ -5,7 +5,8 @@ import {
   adoptNewerServer, applyAccepted, applyRefused, applyStale, applyUnknown, canRunOnline, markSending, nextSend,
   recoverStaleSending, type DrawsBase, type DrawsSend, type LocalDraws,
 } from './offline-draft.ts';
-import { createSyncController, type SyncController, type SyncControllerOptions } from '../offline/sync-controller.ts';
+import { createSyncController, type SyncController, type SyncControllerOptions, type SyncStep } from '../offline/sync-controller.ts';
+import { HostedAuthRequiredError, HostedForbiddenError, verifyHostedDraftWorkspace, type HostedWorkspaceIdentity } from '../ui/hosted-session.ts';
 
 export type DrawsTransport = {
   send: (request: DrawsSend) => Promise<CommandResult>;
@@ -19,7 +20,6 @@ export type DrawsTransport = {
 export type DrawsWrite = { requestId: string; revision: number };
 
 type Access = { get: () => LocalDraws; set: (record: LocalDraws) => void };
-type SyncStep = 'idle' | 'sent' | 'checked' | 'unknown' | 'unreachable';
 
 /**
  * Perform one write or finish reading a competing save. The driver persists `set` synchronously,
@@ -29,8 +29,9 @@ type SyncStep = 'idle' | 'sent' | 'checked' | 'unknown' | 'unreachable';
 export async function syncDrawsOnce(
   access: Access,
   transport: DrawsTransport,
-  options: { retryScheduled: boolean; now?: () => number },
+  options: { retryScheduled: boolean; now?: () => number; draftWorkspace?: () => HostedWorkspaceIdentity | null },
 ): Promise<SyncStep> {
+  if (!verifyHostedDraftWorkspace(options.draftWorkspace?.())) return 'paused';
   const current = access.get();
   if (current.saveState === 'conflict' && !current.conflict) {
     return readCompetingSave(access, transport, current, options.retryScheduled);
@@ -43,8 +44,10 @@ export async function syncDrawsOnce(
   let answer: CommandResult;
   try {
     answer = await transport.send(request);
-  } catch {
-    answer = { ok: false, code: 'server_unreachable' };
+  } catch (error) {
+    answer = error instanceof HostedAuthRequiredError
+      ? { ok: false, code: 'unauthorized', message: error.message }
+      : { ok: false, code: 'server_unreachable' };
   }
   const latest = access.get();
   if (latest.jobId !== request.jobId || latest.saveState !== 'sending'
@@ -60,6 +63,11 @@ export async function syncDrawsOnce(
     }
     access.set(accepted);
     return 'sent';
+  }
+  // An expired hosted session pauses sync cleanly while preserving the queued edit and its exact requestId.
+  if (!answer.ok && answer.code === 'unauthorized') {
+    access.set(applyUnknown(latest, request.requestId, false));
+    return 'paused';
   }
   // A held draws.json (423 draws_save_busy) committed nothing: it takes the same check-then-retry with this request ID.
   if (answer.ok || answer.code === 'server_unreachable' || answer.code === 'store_damaged' || answer.code === 'draws_save_busy') {
@@ -77,14 +85,20 @@ export async function syncDrawsOnce(
 
 async function readCompetingSave(access: Access, transport: DrawsTransport, expected: LocalDraws, retryScheduled: boolean): Promise<SyncStep> {
   let server: DrawsBase | null;
+  let paused = false;
   try {
     server = await transport.read(expected.jobId);
-  } catch {
+  } catch (error) {
     server = null;
+    if (error instanceof HostedAuthRequiredError || error instanceof HostedForbiddenError) paused = true;
   }
   const latest = access.get();
   if (latest.jobId !== expected.jobId || latest.base.revision !== expected.base.revision || latest.saveState !== expected.saveState
       || latest.queue[0]?.requestId !== expected.queue[0]?.requestId || latest.conflict !== null) return 'idle';
+  if (paused) {
+    if (latest.saveState === 'conflict' && latest.retryScheduled) access.set({ ...latest, retryScheduled: false });
+    return 'paused';
+  }
   if (!server || server.book.jobId !== latest.jobId || server.revision <= latest.base.revision) {
     if (latest.saveState === 'conflict' && latest.retryScheduled !== retryScheduled) access.set({ ...latest, retryScheduled });
     return 'unreachable';
@@ -101,7 +115,14 @@ export function drawsDraftTransport(fetcher?: typeof fetch): DrawsTransport {
     },
     async read(jobId) {
       const { name, input } = reloadRequestFor(jobId);
-      const state = stateFromReadAnswer(await callDrawsOperation(name, input, fetcher));
+      const answer = await callDrawsOperation(name, input, fetcher);
+      if (!answer.ok) {
+        if (answer.error.code === 'unauthorized') throw new HostedAuthRequiredError(answer.error.message);
+        if (answer.error.code === 'forbidden' || answer.error.code === 'foreign_origin' || answer.error.code === 'auth_not_configured') {
+          throw new HostedForbiddenError(answer.error.code, answer.error.message);
+        }
+      }
+      const state = stateFromReadAnswer(answer);
       if (!state || state.revision === null || !Number.isSafeInteger(state.revision)) throw new Error('The saved Draw book could not be read.');
       return { book: state.book, revision: state.revision, invoices: state.invoices ?? {}, ownerItemDays: state.ownerItemDays };
     },
@@ -126,7 +147,7 @@ export function createDrawsSyncController(
   jobId: string,
   access: { get: () => LocalDraws; set: (record: LocalDraws) => void },
   transport: DrawsTransport,
-  options?: SyncControllerOptions,
+  options?: SyncControllerOptions & { draftWorkspace?: () => HostedWorkspaceIdentity | null },
 ): SyncController {
   let checkedRevision: number | null = null;
   let live = true;
@@ -134,12 +155,14 @@ export function createDrawsSyncController(
     needsWork: (current) => current.saveState === 'local' || current.saveState === 'uncertain'
       || (current.saveState === 'conflict' && !current.conflict),
     async step(steps, stepOptions) {
+      if (!verifyHostedDraftWorkspace(options?.draftWorkspace?.())) return 'paused';
       const before = steps.get();
       if (before.saveState === 'local' && checkedRevision !== before.base.revision) {
         let saved;
         try {
           saved = await transport.read(jobId);
-        } catch {
+        } catch (error) {
+          if (error instanceof HostedAuthRequiredError || error instanceof HostedForbiddenError) return 'paused';
           return 'unreachable';
         }
         const current = steps.get();
@@ -150,7 +173,7 @@ export function createDrawsSyncController(
           if (next.saveState !== 'local') return 'checked';
         }
       }
-      const outcome = await syncDrawsOnce(steps, transport, stepOptions);
+      const outcome = await syncDrawsOnce(steps, transport, { ...stepOptions, draftWorkspace: options?.draftWorkspace });
       const latest = steps.get();
       checkedRevision = outcome === 'sent' && latest.saveState === 'local' ? latest.base.revision : null;
       return outcome;

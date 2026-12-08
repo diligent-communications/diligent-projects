@@ -1,6 +1,7 @@
 import React from 'react';
 import { readEstimateLock, type EstimateLockStatus } from '../draws/http-transport.ts';
 import type { LocalRecord } from '../jobs/revision.ts';
+import { isHostedSyncPaused, subscribeHostedResume } from './hosted-session.ts';
 
 type EstimateSyncState = Pick<LocalRecord, 'baseRevision' | 'saveState' | 'snapshot'>;
 
@@ -14,16 +15,19 @@ export function useEstimateLock(jobId: string | null, screen: string | undefined
     let current = true;
     let readNumber = 0;
     const refresh = () => {
+      if (isHostedSyncPaused()) return;
       const request = ++readNumber;
       void readEstimateLock(jobId).then((lock) => {
         if (lock && current && request === readNumber) setStatus({ jobId, lock });
       });
     };
     refresh();
+    const unsubResume = subscribeHostedResume(refresh);
     window.addEventListener('focus', refresh);
     window.addEventListener('online', refresh);
     return () => {
       current = false;
+      unsubResume();
       window.removeEventListener('focus', refresh);
       window.removeEventListener('online', refresh);
     };
