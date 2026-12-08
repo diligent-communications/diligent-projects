@@ -1,5 +1,6 @@
 import { existsSync, realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { contractConverterFlag, parseContractConverterTarget } from './contract-converter-local.ts';
 
 /** The local API's own port, and the page port `npm run dev` and `npm run preview` use. Neither is open to a second origin. */
 export const defaultApiPort = 5199;
@@ -14,9 +15,11 @@ export type ListenerOptions = {
   webRoot: string | null;
   /** True when `--port` and `--data` named a second origin and its own store. */
   configured: boolean;
+  /** The owned local converter's loopback origin, named only by `--contract-converter`. Absent means the verified working preview is not configured. */
+  contractConverter?: string;
 };
 
-export const listenerUsage = 'usage: listen.ts [--port <1024-65535> --data <folder>] [--web <built app folder>]';
+export const listenerUsage = 'usage: listen.ts [--port <1024-65535> --data <folder>] [--web <built app folder>] [--contract-converter http://127.0.0.1:<port>]';
 
 function sameFolder(a: string, b: string) {
   const real = (path: string) => (existsSync(path) ? realpathSync.native(path) : path);
@@ -29,18 +32,28 @@ function sameFolder(a: string, b: string) {
  * folder, as `npm run api` has always been. `--port` and `--data` go together, so a second origin always names its
  * own store and the default store keeps the default port. The listener's claim on the resolved folder
  * (server/store-owner.ts), not the port, is what makes it the folder's only writer. `--web` adds the built app on the
- * same origin. Anything else is refused before any file is touched.
+ * same origin. `--contract-converter` names the owned local converter that turns on the verified original-template
+ * working preview (server/contract-converter-local.ts); without it the listener is exactly as it was. Anything else is
+ * refused before any file is touched.
  */
 export function listenerOptions(args: readonly string[], cwd: string): ListenerOptions {
   const values = new Map<string, string>();
   for (let index = 0; index < args.length; index += 2) {
     const flag = args[index]!;
     const value = args[index + 1];
-    if (!['--port', '--data', '--web'].includes(flag) || values.has(flag) || value === undefined || value === '' || value.startsWith('--')) {
+    if (!['--port', '--data', '--web', contractConverterFlag].includes(flag) || values.has(flag) || value === undefined || value === '' || value.startsWith('--')) {
       throw new Error(listenerUsage);
     }
     values.set(flag, value);
   }
+  const base = baseOptions(values, cwd);
+  const converter = values.get(contractConverterFlag);
+  // The converter is checked against the port this listener will bind, so it can never be pointed at itself.
+  return converter === undefined ? base : { ...base, contractConverter: parseContractConverterTarget(converter, [...reservedPorts, base.port]) };
+}
+
+/** The port, data folder and built app the flags name; the converter flag is read by the caller. */
+function baseOptions(values: ReadonlyMap<string, string>, cwd: string): ListenerOptions {
   const defaultDirectory = resolve(cwd, 'data');
   const webRoot = values.has('--web') ? resolve(cwd, values.get('--web')!) : null;
   const portText = values.get('--port');

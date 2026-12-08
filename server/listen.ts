@@ -5,6 +5,7 @@ import { committedPaperDigests } from './backup.ts';
 import { recoverBillDocumentStages, type BillStageRecovery } from './bill-document-stage.ts';
 import { recoverLogoStages, type LogoStageRecovery } from './billing-logo.ts';
 import { billingStoreFor } from './billing-store.ts';
+import { createLocalContractConverter } from './contract-converter-local.ts';
 import { catchUpDrawInvoices } from './draw-invoices.ts';
 import { drawsStoreFor } from './draws-store.ts';
 import { createJobStore } from './job-store.ts';
@@ -24,6 +25,9 @@ const options = listenerOptions(process.argv.slice(2), process.cwd());
 const origin = `http://127.0.0.1:${options.port}`;
 const appFiles = options.webRoot ? createAppFiles(options.webRoot, origin) : null;
 const store = createJobStore(options.directory);
+// The verified original-template working preview is opt-in: only an operator-named loopback converter turns it on, and
+// with none the API is handled exactly as before. Building it opens no connection (server/contract-converter-local.ts).
+const apiOptions = options.contractConverter ? { contractConverter: createLocalContractConverter(options.contractConverter) } : {};
 /** Set once this process holds the data folder's claim and has recovered it. Nothing is served before then. */
 let serving = false;
 /** How often the idle listener retries the attachment, logo, bill-document, paper keep and JSON save stages Windows held. */
@@ -114,7 +118,7 @@ const server = createServer((request, response) => {
     }
     return;
   }
-  handleApi(store, request, response).catch((error: unknown) => {
+  handleApi(store, request, response, apiOptions).catch((error: unknown) => {
     const message = error instanceof Error ? error.message : 'local_api_failed';
     response.writeHead(message === 'body_too_large' ? 413 : 500, { 'content-type': 'application/json; charset=utf-8' });
     response.end(JSON.stringify({ error: message }));
@@ -183,6 +187,7 @@ function ownStore() {
   }
   const named = options.configured ? ` data ${store.directory}` : '';
   const app = options.webRoot ? ` app ${options.webRoot}` : '';
+  const converter = options.contractConverter ? ` contract-converter ${options.contractConverter}` : '';
   serving = true;
-  process.stdout.write(`local api pid ${process.pid} ${origin}${named}${app}\n`);
+  process.stdout.write(`local api pid ${process.pid} ${origin}${named}${app}${converter}\n`);
 }
