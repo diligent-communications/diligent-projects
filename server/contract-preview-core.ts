@@ -123,16 +123,19 @@ export function contractWordingFromEntries(papers: Partial<Record<PaperId, Paper
   const customer = papers['contract.customer_notice'];
   return {
     terms: terms ? { body: terms.slots.body, sample: terms.sample } : null,
+    // Keep the local notice projection's source order when optional slots are present.
     defectNotice: defect ? {
-      body: defect.slots.body, sample: defect.sample,
+      body: defect.slots.body,
       ...(defect.slots.title !== undefined ? { title: defect.slots.title } : {}),
       ...(defect.slots.citation !== undefined ? { citation: defect.slots.citation } : {}),
+      sample: defect.sample,
     } : null,
     customerNotice: customer ? {
-      body: customer.slots.body, sample: customer.sample,
+      body: customer.slots.body,
       ...(customer.slots.title !== undefined ? { title: customer.slots.title } : {}),
       ...(customer.slots.citation !== undefined ? { citation: customer.slots.citation } : {}),
       ...(customer.slots.note !== undefined ? { note: customer.slots.note } : {}),
+      sample: customer.sample,
     } : null,
   };
 }
