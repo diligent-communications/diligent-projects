@@ -56,9 +56,10 @@ import { checkDrawIssue, drawInvoiceFacts, drawInvoiceFactsFor, drawInvoiceId, f
 import { keepDrawPaper, paperProfile, stageDrawInvoicePaper, stageAcceptedProposalPaper, finishJobProposalPapers } from './paper-operations.ts';
 import { drawPaper, drawPaperFileName } from '../src/documents/draw-paper.ts';
 import type { KeptDrawPaper } from '../src/documents/paper.ts';
-import { proposalPaper, proposalPaperReadiness } from '../src/documents/proposal-paper.ts';
 import { readDatedScheduleFromPort } from './schedule-read.ts';
 import { scheduleStoreFor } from './schedule-operations.ts';
+import { createDrawsCoreOperations, drawsCommandChange as sharedDrawsCommandChange } from './draws-workflow.ts';
+import { paperStore } from './paper-store.ts';
 
 // ---------------------------------------------------------------------------------------------------------------
 // Store
@@ -1314,155 +1315,37 @@ const ownerItemOperations: OperationDefinition[] = [
     }),
 ];
 
-const acceptEstimate: OperationDefinition = {
-  name: 'estimate.accept',
-  tool: 'estimate_accept',
-  title: 'Accept the estimate',
-  description:
-    'Accept and lock a saved estimate, freeze its proposal (including saved dated Schedule tasks) and contract, and carry its tax-inclusive line totals, items and cost codes into the Draw book. Taxable prices require a chosen rate, including 0%. Set pricing for the job and optionally name Cost-Plus lines on a fixed-price job. Reacceptance refreshes terms for future cost entries and keeps existing prices, pricing modes, the Contingency pool and billed amounts.',
-  access: 'write',
-  revisioned: false,
-  idempotent: true,
-  destructive: false,
-  subject: 'job',
-  app: 'Estimate: Accept estimate',
-  appRoutes: [],
-  input: {
-    additionalProperties: true,
-    properties: {
-      jobId: jobIdField,
-      requestId: requestIdField,
-      estimateRevision: { type: 'integer', minimum: 1, description: 'Estimate revision being accepted. If omitted, accept the latest saved revision.' },
-      contingencyCents: cents('Approved Contingency pool in cents, entered by hand (often about 5% of the contract). Null or left out: not funded yet.', true),
-      pricing: { type: 'string', enum: ['fixed_price', 'cost_plus'], description: 'Job pricing. New jobs default to fixed_price; later acceptances keep the job’s accepted pricing.' },
-      costPlus: { type: 'object', description: 'Cost-Plus lines on a fixed-price job: { lineIds: [estimate line ID, ...] }. Existing pricing modes are fixed. Reacceptance updates the terms for future cost entries.' },
+const localDrawsCore = createDrawsCoreOperations({
+  drawsFor: drawsStoreFor,
+  settings: {
+    readSettings: (store) => billingStoreFor(store).read().settings,
+    readWording: (store, at) => billingStoreFor(store).wording.read(at),
+    readDrawInvoices: (store, book) => drawInvoiceFacts(billingStoreFor(store), book),
+    readDrawInvoiceFor: (store, draw) => drawInvoiceFactsFor(billingStoreFor(store), draw),
+  },
+  paperProfile,
+  readDatedSchedule: readDatedProposalSchedule,
+  keptProposals: {
+    stageProposal(store, preview, jobId, acceptedAt) {
+      return { reference: stageAcceptedProposalPaper(store.directory, preview, jobId, acceptedAt), staged: true };
     },
-    required: ['jobId', 'requestId'],
+    finishJobProposals(draws, jobId) {
+      finishJobProposalPapers(draws as DrawsStore, jobId);
+    },
+    readProposal(store, reference, options) {
+      const files = paperStore(store.directory);
+      if (options?.readOnly) return files.readProposalStagedOrCanonical(reference);
+      return { file: files.read(reference.sha256), preview: files.readProposalPreview(reference) };
+    },
   },
-  run(operationContext, input) {
-    const context = drawsContext(operationContext);
-    const jobId = input.jobId as string;
-    const existing = context.store.read(jobId);
-    const request = writeRequest(context, 'estimate.accept', input);
-    const accept = (current?: DrawBook): DrawsChange => guarded(() => {
-      if (current && isBillingHeld(current)) {
-        throw new DrawsRefusal('carried_billing_held', messageForCode('carried_billing_held'), { jobId });
-      }
-      const job = readJobOrThrow(operationContext.store, jobId);
-      const lock = estimateLockState(operationContext.store, existing, job);
-      if (lock.locked) throw new DrawsRefusal('book_exists', 'This estimate is already accepted. Unlock it in Settings before accepting again.');
-      if (input.estimateRevision !== undefined && input.estimateRevision !== job.revision) {
-        throw new DrawsRefusal('estimate_revision_changed', undefined, { serverRevision: job.revision });
-      }
-      const { pricing, costPlusIds } = acceptancePricing(input, existing?.book);
-      const previousBook: AcceptedPacketBook | null = existing?.book ?? null;
-      const previousPacket = readAcceptedEstimatePacket(previousBook, job.revision);
-      const { prices, ...proposed } = bookFromEstimate(job, (input.contingencyCents as number | null | undefined) ?? null, pricing, costPlusIds);
-      const previous = lock.acceptedRevision === null ? null : operationContext.store.readRevision(jobId, lock.acceptedRevision);
-      const previousNames = new Map(previous?.snapshot.draft?.lines.map((line) => [line.lineId, line.name]) ??
-        existing?.book.lines.map((line) => [line.lineId, line.label]));
-      const previousDraft = previous?.snapshot.draft && readEstimateDraft(previous.snapshot.draft);
-      const priorPrices = new Map(previousDraft?.lines.map((line) => [
-        line.lineId, projectLine(line, previousDraft.defaultMarkupBps).chargeBeforeTaxCents,
-      ]));
-      if (previousDraft) for (const { id, item, children } of groupedEstimateEntries(previousDraft).values()) {
-        previousNames.set(id, item.name);
-        priorPrices.set(id, groupedEstimateAmounts(previousDraft, children).afterMarkupCents);
-      }
-      const effective = current ? carryOwnerAdjustments(current, proposed, previousDraft, readEstimateDraft(job.snapshot.draft!)) : proposed;
-      const book = existing && current ? mergeAcceptedBook({ ...existing, book: current }, effective, previousNames, prices, priorPrices) : effective;
-      const acceptedAt = request.meta.at;
-      const acceptance = { kind: 'accepted' as const, estimateRevision: job.revision, actor: context.actor, at: acceptedAt };
-      const acceptedPackets = previousBook?.acceptedPackets ?? [];
-      const billing = billingStoreFor(operationContext.store);
-      if (billing.wording.read(acceptedAt).papers['contract.terms']?.sample) {
-        throw new DrawsRefusal('wording_is_sample', 'Wording for contract.terms is sample wording and cannot be accepted.', { paper: 'contract.terms' });
-      }
-      const settings = billing.read().settings;
-      // A same-revision reacceptance can upgrade the live Draw book and keep its original signed paper.
-      // An older acceptance without a packet has only its saved revision as the signing identity.
-      let unchanged = previousPacket === null
-        ? lock.acceptedRevision === job.revision
-        : previousPacket.packet.schema === 'estimate-packet/v1';
-      if (previousPacket?.packet.schema === 'estimate-packet/v2') {
-        // Schedule has its own revisions. Compare against the facts kept with this estimate acceptance.
-        const keptJob = existing ? ownerAcceptanceJob(operationContext.store, job, existing, previousPacket.ownerAdjustmentCount ?? 0) : job;
-        const rebuilt = freezeAcceptedEstimatePacket(keptJob, book, settings, previousPacket.acceptedAt, previousPacket.packet.datedSchedule);
-        // Compare only the facts that were covered by a verified pre-category packet.
-        const { categories: _categories, ...preCategoryContent } = rebuilt;
-        const comparisonDigest = previousPacket.packet.categories === undefined
-          ? estimatePacketDigest(preCategoryContent)
-          : rebuilt.digest;
-        unchanged = comparisonDigest === previousPacket.packet.digest;
-      }
-      const datedSchedule = unchanged ? undefined : readDatedProposalSchedule(operationContext.store, jobId);
-      let nextAcceptedPackets = acceptedPackets;
-      if (!unchanged) {
-        const ownerAdjustmentCount = book.ownerItemAdjustments?.length ?? 0;
-        const acceptedJob = existing ? ownerAcceptanceJob(operationContext.store, job, existing, ownerAdjustmentCount) : job;
-        const frozenPacket = freezeAcceptedEstimatePacket(acceptedJob, book, settings, acceptedAt, datedSchedule);
-        const proposalSource: Packet = { ...frozenPacket, contract: null };
-        const readiness = proposalPaperReadiness({ packet: proposalSource });
-        if (!readiness.acceptable) {
-          const emptyRegularItems = frozenPacket.categories?.flatMap((category) =>
-            category.items.filter((item) => !item.allowance && (item.incomplete || item.pricedTotalCents === null)),
-          ) ?? [];
-          if (emptyRegularItems.length > 0) {
-            const names = emptyRegularItems.map((item) => item.name.trim() || item.itemId);
-            throw new DrawsRefusal(
-              'estimate_incomplete',
-              `Every estimate item needs at least one priced line before the estimate is accepted. Missing: ${names.join(', ')}.`,
-              { itemIds: emptyRegularItems.map((item) => item.itemId) },
-            );
-          }
-          throw new DrawsRefusal('estimate_incomplete', readiness.issues.join(' ') || 'A preliminary proposal cannot be accepted.');
-        }
-        assertBookComputable({ ...book, estimateHistory: [...lock.history, acceptance] });
-        const { business, logo } = paperProfile(operationContext.store);
-        const proposalDoc = proposalPaper({
-          packet: proposalSource,
-          business,
-          logo,
-          date: localBusinessDate(acceptedAt),
-          mode: 'accepted',
-          requireAcceptedReady: true,
-        });
-        const proposalPaperRef = stageAcceptedProposalPaper(operationContext.store.directory, proposalDoc, jobId, acceptedAt);
-        nextAcceptedPackets = [
-          ...acceptedPackets,
-          {
-            estimateRevision: job.revision,
-            acceptedAt,
-            ...(ownerAdjustmentCount > 0 && { ownerAdjustmentCount }),
-            packet: frozenPacket,
-            proposalPaper: proposalPaperRef,
-            proposalPaperStaged: true,
-            proposalLayout: 1,
-          },
-        ];
-      }
-      const next: AcceptedPacketBook = {
-        ...book,
-        estimateHistory: [...lock.history, acceptance],
-        acceptedPackets: nextAcceptedPackets,
-      };
-      assertBookComputable(next);
-      return { book: next, data: null };
-    });
-    const applied = heldDrawsSave(jobId, () => existing
-      ? context.store.apply(jobId, { ...request, baseRevision: existing.revision }, accept)
-      : context.store.create(jobId, request, accept));
-    if (applied.status === 'accepted') {
-      // A committed acceptance owns its record even if publication must resume on a later read, replay, or startup.
-      try {
-        finishJobProposalPapers(context.store, jobId);
-      } catch {
-        // The committed reference and verified staged bytes remain the durable recovery record.
-      }
-    }
-    return writeAnswer(operationContext.store, jobId, applied, input);
-  },
-};
+  requireVoidDrawInvoice: (store, draw) => requireVoidDrawInvoice(billingStoreFor(store), draw),
+  issueDraw: (operationContext, input) => issueDrawWithInvoice(operationContext, drawsContext(operationContext), input),
+});
+
+const localCoreByName = new Map(localDrawsCore.map((op) => [op.name, op] as const));
+const coreOp = (name: string): OperationDefinition => localCoreByName.get(name)!;
+
+const acceptEstimate: OperationDefinition = coreOp('estimate.accept');
 
 const unlockEstimate: OperationDefinition = {
   name: 'estimate.unlock',
@@ -1502,43 +1385,12 @@ const unlockEstimate: OperationDefinition = {
   },
 };
 
-const readEstimateLock: OperationDefinition = createEstimateLockStatusOperation({
-  drawsFor: drawsStoreFor,
-  projectOwnerAcceptanceJob: ownerAcceptanceJob,
-});
+const readEstimateLock: OperationDefinition = coreOp('estimate.lock_status');
 
 // ---------------------------------------------------------------------------------------------------------------
 // The catalog
 
-const destructiveCommands = new Set<DrawCommandType>(['remove_draft', 'remove_contingency_row', 'remove_change_order', 'void_change_order', 'remove_bill', 'detach_bill', 'reject_bill_match', 'reopen_draw']);
-
-const commandOperations: OperationDefinition[] = drawCommandTypes.map((type) => {
-  const spec = commandInputs[type];
-  const text = commandText[type];
-  const name = `draws.${type}`;
-  return {
-    name,
-    tool: `draws_${type}`,
-    title: text.title,
-    description: text.description,
-    access: 'write',
-    revisioned: true,
-    idempotent: true,
-    destructive: destructiveCommands.has(type),
-    subject: 'Draw book',
-    app: text.app,
-    appRoutes: [],
-    input: {
-      properties: { jobId: jobIdField, baseRevision: baseRevisionField, requestId: requestIdField, ...spec.properties },
-      required: ['jobId', 'baseRevision', 'requestId', ...(spec.required ?? Object.keys(spec.properties))],
-    },
-    run(operationContext, input) {
-      const context = drawsContext(operationContext);
-      if (type === 'issue_draw') return issueDrawWithInvoice(operationContext, context, input);
-      return revisionedWrite(operationContext.store, context, name, input, (book) => drawsCommandChange(type, book, input, context));
-    },
-  };
-});
+const commandOperations: OperationDefinition[] = drawCommandTypes.map((type) => coreOp(`draws.${type}`));
 
 /**
  * `draws.issue_draw`: one operation, two store writes in a fixed order. Check Billing first and write nothing; save
@@ -1635,53 +1487,9 @@ export const drawsOperations: readonly OperationDefinition[] = [
   readEstimateLock,
   ...commandOperations,
   finishInvoice,
-  readOperation(
-    'draws.line_finish_quote',
-    'Quote a line finish or reopen',
-    'Read the exact cents and saved revision to show the owner before sending draws.finish_line or draws.reopen_line.',
-    'Draws sheet: Line item finished or Reopen line',
-    { drawId: drawIdField, lineId: lineIdField },
-    (record, input) => {
-      const drawId = input.drawId as string;
-      const line = findLine(record.book, input.lineId as string);
-      return {
-        drawId, lineId: line.lineId, label: line.label,
-        action: line.done ? 'reopen_line' : 'finish_line', confirmedRevision: record.revision,
-        confirmedCents: lineFinishTransferCents(record.book, drawId, line.lineId, !line.done),
-      };
-    },
-  ),
-  createDrawsGetBookOperation({
-    drawsFor: drawsStoreFor,
-    readInvoices: (context, book) => drawInvoiceFacts(billingStoreFor(context.store), book),
-    ownerItemFields: (record) => ({ ownerContract: ownerContractAmounts(record.book), ownerItemDays: ownerItemHostDays(record.book) }),
-  }),
-  readOperation(
-    'draws.get_draw',
-    'Read one Draw',
-    'Read one Draw with accepted item details, including grouped rows with approved cents and taxable gross cents, Note, Final and Difference on each Draw Helper row, whole-job figures, Draw totals, Cost-Plus costs and prices, issue blockers, invoice lines and status, and invoices voided before a reopen. On a job whose carried billing is held, the whole-job figures are null and heldHistory states that its line limits and balances are computed, not available to bill.',
-    'Draws sheet and the Draw Helper pane',
-    { drawId: drawIdField },
-    (record, input, context) => {
-      const drawId = input.drawId as string;
-      const draw = findDraw(record.book, drawId);
-      const rows = drawHelperRows(record.book, drawId);
-      const lines = new Map(record.book.lines.map((line) => [line.lineId, line]));
-      const invoice = drawInvoiceFactsFor(context.billing as BillingStore, draw);
-      return {
-        draw,
-        ...invoice,
-        invoiceLines: draw.status === 'draft' ? buildDraftPacketPreview(record.book, drawId).invoiceLines ?? null : invoice.invoiceLines,
-        costEntries: costPlusEntries(record.book),
-        helperRows: rows.map((row) => ({ ...row, ...lineFinish(row), ...drawItemFields(lines.get(row.lineId) ?? {}) })),
-        wholeJob: wholeJobFigures(record.book, rows),
-        ...(isBillingHeld(record.book) ? { heldHistory: heldHistoryView(record.book) } : {}),
-        totals: drawTotals(record.book, drawId),
-        blockers: issueBlockers(record.book, drawId),
-        contingency: contingencyLedger(record.book),
-      };
-    },
-  ),
+  coreOp('draws.line_finish_quote'),
+  coreOp('draws.get_book'),
+  coreOp('draws.get_draw'),
   readOperation('draws.reprint_packet', 'Reprint an issued packet', 'Reprint an issued Draw packet exactly as issued. A Draw carried from earlier records is refused with draw_transferred_original: read its filed original with draws.read_history_original.', "Draws: an issued Draw's Invoice in the header line (its packet under the face)", { drawId: drawIdField }, (record, input) => {
     const draw = findDraw(record.book, input.drawId as string);
     if (isTransferredDraw(draw)) {
@@ -1747,7 +1555,7 @@ export const drawsOperations: readonly OperationDefinition[] = [
     return { billId: bill.billId, document: bill.document, sha256: bill.documentSha256, bytesBase64: Buffer.from(bytes).toString('base64') };
   }),
   readOperation('draws.unresolved_costs', 'List unresolved costs', 'List vendor bills not yet counted on any line.', 'Vendor bills: unresolved', {}, (record) => unresolvedBills(record.book)),
-  readOperation('draws.history', 'Read Draws history', 'List writes with revision, request id and person or agent.', 'Agents only for now', {}, (record) => record.history),
+  coreOp('draws.history'),
 ];
 
 export const drawsWorkflow: Workflow = { name: 'draws', operations: drawsOperations, refusals: drawsRefusals, defaultRefusalStatus: 422 };

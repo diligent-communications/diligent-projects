@@ -421,7 +421,7 @@ test('hosted Schedule workflow: auth boundaries, empty state, start, quick Start
     assert.equal(protoStart.status, 200);
 
     // 10. Unhosted operations still fail closed with 501 operation_not_hosted_yet (no generic writes exposed).
-    for (const unhosted of ['estimate.accept', 'draws.issue_draw', 'billing.issue_invoice', 'document.attach', 'theme.save']) {
+    for (const unhosted of ['estimate.unlock', 'draws.issue_draw', 'billing.issue_invoice', 'document.attach', 'theme.save']) {
       const refused = await postOp(harness.env, access.authOptions, unhosted, {}, { jwt: access.ownerJwt });
       assert.equal(refused.status, 501, unhosted);
       assert.equal((refused.body.error as { code: string }).code, 'operation_not_hosted_yet');

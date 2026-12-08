@@ -39,11 +39,11 @@ export function applyOwnerItemAdjustment(book: DrawBook, adjustment: OwnerItemAd
  * daylight-saving rule at that instant, that dates an issued Draw. `draws.get_book` derives it on the host for every
  * read; it is never stored. A saved time that is not a readable instant is left out.
  */
-export function ownerItemHostDays(book: DrawBook): Record<string, string> {
+export function ownerItemHostDays(book: DrawBook, timeZone?: string): Record<string, string> {
   const days: Record<string, string> = {};
   for (const { requestId, at } of book.ownerItemAdjustments ?? []) {
     try {
-      days[requestId] = localBusinessDate(at);
+      days[requestId] = localBusinessDate(at, timeZone);
     } catch {
       // Not a readable instant: the change log keeps its saved text.
     }

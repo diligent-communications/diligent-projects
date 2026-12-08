@@ -7,9 +7,32 @@ import { storeBillDocument } from './bill-document-stage.ts';
 import type { JobStore } from './job-store.ts';
 import { stageDrawsDatabase } from './jobs-stage.ts';
 import { isSharingError, renameStoreFile } from './rename-store-file.ts';
-import { ownTable, ownValue, revisionBook, type DrawsRecord, type HistoryEntry, type JournalEntry } from './runtime-ports.ts';
+import {
+  ownTable,
+  ownValue,
+  revisionBook,
+  type DrawsApplyResult,
+  type DrawsChange,
+  type DrawsRecord,
+  type DrawsStorePort,
+  type DrawsWriteMeta,
+  type DrawsWriteRequest,
+  type HistoryEntry,
+  type JournalEntry,
+} from './runtime-ports.ts';
 
-export { ownTable, ownValue, revisionBook, type DrawsRecord, type HistoryEntry, type JournalEntry };
+export {
+  ownTable,
+  ownValue,
+  revisionBook,
+  type DrawsApplyResult,
+  type DrawsChange,
+  type DrawsRecord,
+  type DrawsWriteMeta,
+  type DrawsWriteRequest,
+  type HistoryEntry,
+  type JournalEntry,
+};
 
 /**
  * File-backed Draws store. One JSON file holds every job's Draw book with its revision,
@@ -22,54 +45,8 @@ export { ownTable, ownValue, revisionBook, type DrawsRecord, type HistoryEntry, 
  * process can never interleave inside a change.
  */
 
-/** Who wrote, through which operation, and when. Same fields as the shared job store's write meta. */
-export type DrawsWriteMeta = { actor: Actor; operation: string; at: string };
-
-/** A write request. A repeated requestId with the same contentHash replays; with another, it is refused. */
-export type DrawsWriteRequest = { requestId: string; contentHash: string; meta: DrawsWriteMeta };
-
-/** What a change returns: the next book, and any result a replay must return unchanged (such as an issued charge). */
-export type DrawsChange = { book: DrawBook; data: unknown };
-
-export type DrawsApplyResult =
-  | {
-      status: 'accepted';
-      replayed: boolean;
-      requestId: string;
-      /** The revision the write was based on; null for the create. */
-      baseRevision: number | null;
-      revision: number;
-      latestRevision: number;
-      entry: HistoryEntry | null;
-      data: unknown;
-      /** The book this write saved (for a replay, the book its original write saved, when that revision was kept). */
-      book: DrawBook;
-      bookRevision: number;
-    }
-  | { status: 'conflict'; serverRevision: number }
-  | { status: 'rejected'; reason: 'request_id_reused' | 'unknown_job' | 'book_exists' };
-
-export type DrawsStore = {
+export type DrawsStore = DrawsStorePort & {
   directory: string;
-  read: (jobId: string) => DrawsRecord | null;
-  /** Every job that has a Draw book. */
-  jobIds: () => string[];
-  /** The saved book of one revision, or null when that revision is unknown or was saved before revisions were kept. */
-  readRevision: (jobId: string, revision: number) => { revision: number; book: DrawBook; entry: HistoryEntry | null } | null;
-  /** Create revision 1. Replaying the same request returns its first result; any other create on an existing book is refused. */
-  create: (jobId: string, request: DrawsWriteRequest, build: () => DrawsChange) => DrawsApplyResult;
-  /**
-   * Read, check and write one book in a single step. `next` runs only after the replay and base-revision
-   * checks pass, and may throw to refuse the write; nothing is saved then.
-   */
-  apply: (jobId: string, request: DrawsWriteRequest & { baseRevision: number }, next: (current: DrawBook) => DrawsChange) => DrawsApplyResult;
-  /**
-   * Keep a bill file's bytes under its SHA-256, then read them back and check length and SHA-256.
-   * Returns the digest. Throws `document_write_unverified` if the stored copy does not match.
-   */
-  writeBillDocument: (jobId: string, bytes: Uint8Array) => string;
-  /** The stored bytes for a bill file, checked against its SHA-256, or null when none is stored. */
-  readBillDocument: (jobId: string, sha256: string) => Uint8Array | null;
   /** Clear the pending-stage marker on a committed accepted proposal once its canonical PDF is verified. */
   markProposalPaperPublished: (jobId: string, estimateRevision: number, acceptedAt: string, sha256: string) => void;
 };

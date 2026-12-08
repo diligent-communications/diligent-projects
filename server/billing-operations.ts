@@ -37,6 +37,7 @@ import type { JobStore } from './job-store.ts';
 import { drawsStoreFor, ownValue } from './draws-store.ts';
 import { checkDrawInvoiceVoidable, finishPendingDrawInvoices } from './draw-invoices.ts';
 import { finishInvoicePaper, keepDrawPaper, stageInvoicePaper } from './paper-operations.ts';
+import { createBillingGetSettingsOperation } from './hosted-reads.ts';
 import { paperStore } from './paper-store.ts';
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -932,18 +933,9 @@ const voidInvoice = writeOperation(
 // ---------------------------------------------------------------------------------------------------------------
 // Reads
 
-const getSettings = readOperation(
-  {
-    name: 'billing.get_settings',
-    title: 'Read Billing settings',
-    description: 'Read the invoice number settings, business profile and logo facts, Washington Notice to Customer details, document wording and signer, and settings revision.',
-    app: 'Settings',
-    subject: 'Billing settings',
-    properties: {},
-    required: [],
-  },
-  ({ settings }) => settingsView(settings),
-);
+const getSettings = createBillingGetSettingsOperation({
+  readSettings: (store) => billingStoreFor(store).read().settings,
+});
 
 const listCustomers = readOperation(
   {

@@ -58,8 +58,8 @@ test('the owner-item change log renders the host day and keeps it out of the sav
   const source = readFileSync(new URL('./OwnerItemAdjustment.tsx', import.meta.url), 'utf8');
   assert.match(source, /changeLogDay\(requestId, at, hostDays\)/);
   assert.doesNotMatch(source, /toLocale(Date)?String|displayDate/);
-  const server = readFileSync(new URL('../../server/draws-operations.ts', import.meta.url), 'utf8');
-  assert.match(server, /ownerItemDays: ownerItemHostDays\(record\.book\)/);
+  const server = readFileSync(new URL('../../server/draws-workflow.ts', import.meta.url), 'utf8');
+  assert.match(server, /ownerItemDays:.*ownerItemHostDays\(record\.book/);
 });
 
 test('the device copy keeps the host day of a synced change through offline use, reopening and reconnecting', async () => {

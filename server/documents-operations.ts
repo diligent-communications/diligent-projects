@@ -1,7 +1,8 @@
-import { exclusionsId, isPaperId, paperIds, readWordingPack, WordingPackError, type WordingId, type WordingRead } from '../src/documents/wording.ts';
+import { exclusionsId, paperIds, readWordingPack, WordingPackError, type WordingId } from '../src/documents/wording.ts';
 import { billingStoreFor } from './billing-store.ts';
 import { baseRevisionField, invalid, OperationFailure, requestHash, requestIdField, type FieldSchema, type OperationDefinition, type Workflow } from './catalog.ts';
-import { listStatus, loadEntry, paperStatus, wordingStatus } from './documents-store.ts';
+import { loadEntry } from './documents-store.ts';
+import { createDocumentsReadOperations } from './hosted-reads.ts';
 import { noticeToCustomerForm } from '../src/documents/notice-form.ts';
 import { approvedFormState, formFacts, loadApprovedForm, maxApprovedFormBytes } from './approved-form-store.ts';
 
@@ -42,22 +43,8 @@ function missing(id: WordingId): never {
   throw new OperationFailure('wording_not_loaded', `Wording for ${id} is not loaded.`, { paper: id });
 }
 
-const status = operation('wording_status', 'read', 'Read wording status', 'Read the revision, waiver switch and load facts without the text.', 'Documents status', {}, (context) => {
-  return wordingStatus(billingStoreFor(context.store).wording.read(context.now()));
-});
-
-const read = operation('read_wording', 'read', 'Read a paper or list', 'Read wording and its source information.', 'Documents: View', { paper }, (context, input): WordingRead => {
-  const database = billingStoreFor(context.store).wording.read(context.now());
-  const id = input.paper as string;
-  if (id === exclusionsId) {
-    const entry = database.lists[id];
-    if (!entry) missing(id);
-    return { ...listStatus(entry), ...entry, paper: id };
-  }
-  if (!isPaperId(id)) invalid('paper', 'is not a paper or list ID');
-  const entry = database.papers[id];
-  if (!entry) missing(id);
-  return { ...paperStatus(entry), ...entry, paper: id };
+const [status, read] = createDocumentsReadOperations({
+  readWording: (store, at) => billingStoreFor(store).wording.read(at),
 });
 
 const load = write('load_wording', 'Load a wording pack', 'Load or replace the papers and lists named in a wording-pack/v1 pack. Non-sample conditional waiver wording enables waivers on every Draw.',

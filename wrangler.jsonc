@@ -31,7 +31,8 @@
     }
   ],
   "vars": {
-    "WORKSPACE_ID": "default"
+    "WORKSPACE_ID": "default",
+    "WORKSPACE_TIMEZONE": "America/Los_Angeles"
   },
   "observability": {
     "enabled": true
@@ -54,7 +55,8 @@
         }
       ],
       "vars": {
-        "WORKSPACE_ID": "synthetic-preview"
+        "WORKSPACE_ID": "synthetic-preview",
+        "WORKSPACE_TIMEZONE": "America/Los_Angeles"
       }
     }
   }

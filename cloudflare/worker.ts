@@ -27,7 +27,10 @@ export class ProjectsWorkspaceDO extends DurableObject<HostedEnv> {
   }
 
   async fetch(request: Request): Promise<Response> {
-    return handleWorkspaceApiRequest(this.store, this.env.PROJECTS_FILES, this.workspaceId, request);
+    return handleWorkspaceApiRequest(this.store, this.env.PROJECTS_FILES, this.workspaceId, request, {
+      assets: this.env.ASSETS,
+      timeZone: this.env.WORKSPACE_TIMEZONE,
+    });
   }
 }
 

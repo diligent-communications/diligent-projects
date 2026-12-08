@@ -43,6 +43,8 @@ import { estimateLockState } from './estimate-lock.ts';
 import { resolvePreviewRead } from './estimate-operations.ts';
 import type { JobStore } from './job-store.ts';
 import { paperStore, previewDigest, type ContractPaperBinding } from './paper-store.ts';
+import { createPaperDrawOperation, createPaperEstimateOperation } from './paper-read-workflow.ts';
+import type { PaperFontPort } from './runtime-ports.ts';
 import { isSharingError } from './rename-store-file.ts';
 import { finishProgressWaiver, progressWaiverOperations } from './progress-waiver-operations.ts';
 import { frameProgressWaiver, ProgressWaiverLayoutError } from '../src/documents/progress-waiver-paper.ts';
@@ -59,6 +61,14 @@ function readFallbackFont(id: PaperFallbackFont): Uint8Array {
   }
   return bytes;
 }
+
+const localPaperFonts: PaperFontPort = {
+  signatureFont() {
+    font ??= readFileSync(new URL('../src/documents/fonts/AlexBrush-Regular.ttf', import.meta.url));
+    return font;
+  },
+  fallbackFont: readFallbackFont,
+};
 
 function unsupportedInvoiceText(error: unknown) {
   if (error instanceof UnsupportedPaperText) {
@@ -835,132 +845,25 @@ export const paperWorkflow: Workflow = {
       const paper = letterheadCheck(business, logo);
       return renderFile(paper, letterheadFileName, letterheadIdentity(paper));
     },
-  }, {
-    name: 'paper.estimate', tool: 'paper_estimate', title: 'Read a proposal PDF',
-    description: 'Return the kept Condensed proposal PDF for an accepted estimate revision or render a working Condensed proposal PDF from a saved working revision and current Settings. Default unlocked reads and explicit reads of the current unlocked, unaccepted revision include the live dated Schedule; older working revisions omit live Schedule dates, and earlier acceptances without a kept proposal PDF return paper_not_kept. Pass packetDigest to read the exact kept proposal of one acceptance, including a superseded same-revision reacceptance; an unknown or mismatched digest returns paper_not_kept and never falls back to another acceptance or a working render. Add readOnly: true with packetDigest for a read that writes nothing: a proposal still waiting for its publication is read from its verified stage, and the next ordinary read or startup finishes it.',
-    access: 'read', revisioned: false, idempotent: true, destructive: false,
-    subject: 'job', app: 'Preview → Proposal → Download PDF', appRoutes: [],
-    input: {
-      properties: {
-        jobId: jobIdField,
-        revision: { type: 'integer', minimum: 1, description: 'Saved revision to read. Defaults to the accepted revision while locked or the latest saved working revision while unlocked; passing the current unlocked, unaccepted revision matches the default working read. With packetDigest, the selected acceptance must be of this revision.' },
-        packetDigest: { type: 'string', pattern: '^[a-f0-9]{64}$', description: 'Optional accepted estimate packet SHA-256 digest to select the exact kept proposal of one acceptance, including when the same estimate revision was reaccepted with a different packet.' },
-        preview: { type: 'boolean', description: 'Include the Condensed proposal layout source and revision metadata for the app preview.' },
-        readOnly: { type: 'boolean', description: 'Only with packetDigest: read the exact kept proposal without finishing a pending publication. A proposal still staged is read from its verified stage and nothing is promoted or rewritten. The app uses this for an earlier-acceptance selection.' },
+  }, createPaperEstimateOperation({
+    drawsFor: (store) => drawsStoreFor(store),
+    paperProfile: (store) => paperProfile(store),
+    fonts: () => localPaperFonts,
+    resolvePreviewRead: (context, input, options) => resolvePreviewRead(context, input, options),
+    keptProposals: {
+      stageProposal(store, preview, jobId, acceptedAt) {
+        return { reference: stageAcceptedProposalPaper(store.directory, preview, jobId, acceptedAt), staged: true };
       },
-      required: ['jobId'], additionalProperties: false,
+      finishProposal(draws, jobId, entry) {
+        return finishProposalPaper(draws as DrawsStore, jobId, entry);
+      },
+      readProposal(store, reference, options) {
+        const files = paperStore(store.directory);
+        if (options?.readOnly) return files.readProposalStagedOrCanonical(reference);
+        return { file: files.read(reference.sha256), preview: files.readProposalPreview(reference) };
+      },
     },
-    run(context, input): PaperFile & {
-      preview?: ProposalPaperDocument;
-      revision?: number;
-      packetDigest?: string;
-      accepted?: boolean;
-      currentAcceptance?: boolean;
-    } {
-      const { preview, packetDigest: requestedDigest, revision: requestedRevision, readOnly } = input as {
-        jobId: string;
-        revision?: number;
-        packetDigest?: string;
-        preview?: boolean;
-        readOnly?: boolean;
-      };
-      if (readOnly && requestedDigest === undefined) {
-        throw new OperationFailure('invalid_input', 'readOnly needs packetDigest.', { field: 'readOnly' });
-      }
-      // Verified kept bytes only: finishing promotes already-staged bytes and never renders.
-      const readKept = (jobId: string, entry: AcceptedProposalPaperRecord | null, revision: number, details: Record<string, unknown> = {}) => {
-        const kept = entry ? finishProposalPaper(drawsStoreFor(context.store), jobId, entry) : null;
-        if (!kept) {
-          throw new OperationFailure('paper_not_kept', 'This accepted estimate has no kept proposal PDF.', { jobId, revision, ...details });
-        }
-        const files = paperStore(context.store.directory);
-        return { file: files.read(kept.sha256), keptPreview: files.readProposalPreview(kept) };
-      };
-      if (requestedDigest !== undefined) {
-        const jobId = input.jobId as string;
-        const job = readJobOrThrow(context.store, jobId);
-        const record = drawsStoreFor(context.store).read(jobId);
-        if (!record) {
-          throw new OperationFailure('estimate_not_accepted', 'Accept the estimate before reading a kept proposal PDF.', { jobId });
-        }
-        const entry = acceptedPacketByDigest(record.book, jobId, requestedDigest, requestedRevision, 'proposal');
-        let keptRead: { file: PaperFile; keptPreview: ProposalPaperDocument };
-        if (readOnly) {
-          // A read-only selection (the app's earlier-acceptance view): a proposal still staged after an interrupted
-          // publication is read from its verified stage and is not promoted, and its Draws flag is not rewritten. The
-          // ordinary read and startup keep finishing it.
-          if (!entry.proposalPaper && !entry.proposalLayout) {
-            throw new OperationFailure('paper_not_kept', 'This accepted estimate has no kept proposal PDF.', {
-              jobId, revision: entry.estimateRevision, packetDigest: requestedDigest,
-            });
-          }
-          if (!entry.proposalPaper) {
-            throw new OperationFailure('paper_file_damaged', 'The kept proposal PDF reference is missing.', {
-              jobId, revision: entry.estimateRevision,
-            });
-          }
-          const stagedOrKept = paperStore(context.store.directory).readProposalStagedOrCanonical(entry.proposalPaper);
-          keptRead = { file: stagedOrKept.file, keptPreview: stagedOrKept.preview };
-        } else {
-          keptRead = readKept(jobId, entry, entry.estimateRevision, { packetDigest: requestedDigest });
-        }
-        const file = sourced(keptRead.file, acceptedSource(jobId, entry));
-        const keptPreview = keptRead.keptPreview;
-        if (!preview) return file;
-        const lock = estimateLockState(context.store, record, job);
-        const latestCurrent = lock.locked && lock.acceptedRevision !== null
-          ? readAcceptedEstimatePacket(record.book, lock.acceptedRevision)
-          : null;
-        return {
-          ...file,
-          preview: keptPreview,
-          revision: entry.estimateRevision,
-          packetDigest: entry.packet.digest,
-          accepted: true,
-          currentAcceptance: lock.locked
-            && lock.acceptedRevision === entry.estimateRevision
-            && latestCurrent?.packet.digest === entry.packet.digest,
-        };
-      }
-      const resolved = resolvePreviewRead(context, input, { includeExplicitCurrentWorkingDatedSchedule: true });
-      if (resolved.frozen || resolved.currentAcceptance || (!resolved.working && resolved.accepted)) {
-        const acceptedEntry = resolved.frozen ? resolved.acceptedEntry : null;
-        const kept = readKept(resolved.jobId, acceptedEntry, resolved.revision);
-        const file = sourced(kept.file, acceptedSource(resolved.jobId, acceptedEntry!));
-        const keptPreview = kept.keptPreview;
-        return preview
-          ? {
-              ...file,
-              preview: keptPreview,
-              revision: resolved.revision,
-              accepted: true,
-              currentAcceptance: resolved.currentAcceptance,
-            }
-          : file;
-      }
-      const { business, logo } = paperProfile(context.store);
-      const paper = proposalPaper({
-        packet: resolved.packet,
-        business,
-        logo,
-        date: context.today(),
-        mode: 'working',
-      });
-      const file = sourced(
-        renderProposalFile(paper, proposalPaperFileName(resolved.jobId, paper.preliminary), proposalPaperIdentity(paper)),
-        { kind: 'estimate', status: 'working', jobId: resolved.jobId, revision: resolved.revision },
-      );
-      return preview
-        ? {
-            ...file,
-            preview: paper,
-            revision: resolved.revision,
-            accepted: resolved.working ? false : resolved.accepted,
-            currentAcceptance: resolved.currentAcceptance,
-          }
-        : file;
-    },
-  }, {
+  }), {
     name: 'paper.contract', tool: 'paper_contract', title: 'Read a contract PDF',
     description: 'Return the verified kept contract PDF (contract-composed v1) for an accepted estimate revision, or with preview: true render a non-persisted draft preview identifying missing or sample setup for the current locked acceptance before first keep. Pass packetDigest to read an exact historical acceptance even when the same revision was reaccepted with a different packet. Unkept acceptances return paper_not_kept unless preview: true is requested for the current locked acceptance (or carried_billing_held when carried billing is held); while setup is missing for the current acceptance the refusal names it (details.missing, the form first, then the wording). A DRAFT preview shows a labelled placeholder for the agency page, never the filled original; damaged or mismatched kept files return paper_file_damaged without rebuilding.',
     access: 'read', revisioned: false, idempotent: true, destructive: false,
@@ -1173,69 +1076,33 @@ export const paperWorkflow: Workflow = {
       );
       return preview ? { ...file, preview: paper } : file;
     },
-  }, {
-    name: 'paper.draw', tool: 'paper_draw', title: 'Read a Draw packet PDF',
-    description: 'Render a draft or return the kept PDF of an issued Draw. Supply invoiceId for a particular issue, including a void. Old issues return paper_not_kept; drafts on a book with billing held return carried_billing_held.',
-    access: 'read', revisioned: false, idempotent: true, destructive: false,
-    subject: 'Draw packet', app: 'Draws → Packet → Download PDF', appRoutes: [],
-    input: {
-      properties: { jobId: jobIdField, drawId: { type: 'string', pattern: idPattern, description: 'Draw ID from the job’s Draw book.' },
-        invoiceId: { type: 'string', pattern: idPattern, description: 'Optional invoice of this Draw, to select a particular issue.' },
-        preview: { type: 'boolean', description: 'Include the frozen preview source for a kept PDF.' } },
-      required: ['jobId', 'drawId'], additionalProperties: false,
-    },
-    run({ store, now }, input): DrawPaperFile {
-      const { jobId, drawId, invoiceId, preview } = input as { jobId: string; drawId: string; invoiceId?: string; preview?: boolean };
-      const record = drawsStoreFor(store).read(jobId);
-      if (!record) {
-        if (store.readJob(jobId)) throw new OperationFailure('estimate_not_accepted', 'Accept the estimate before making a Draw packet.', { jobId });
-        throw new OperationFailure('unknown_job', 'This job could not be found.', { jobId });
+  }, createPaperDrawOperation({
+    drawsFor: (store) => drawsStoreFor(store),
+    paperProfile: (store) => paperProfile(store),
+    readWording: (store, at) => billingStoreFor(store).wording.read(at),
+    fonts: () => localPaperFonts,
+    readIssuedDrawPaper({ store }, record, draw, jobId, drawId, invoiceId, preview) {
+      const invoices = billingStoreFor(store).read().invoices;
+      const invoice = ownValue(invoices, invoiceId ?? draw?.issue?.invoiceId ?? '');
+      if (invoiceId && (invoice?.source?.jobId !== jobId || invoice?.source?.drawId !== drawId)) {
+        throw new OperationFailure('unknown_invoice', 'This invoice does not belong to this Draw.', { jobId, drawId, invoiceId });
       }
-      const draw = record.book.draws.find((item) => item.drawId === drawId);
-      if (!draw && !invoiceId) throw new OperationFailure('unknown_draw', 'This Draw could not be found.', { jobId, drawId });
-      if (invoiceId || draw?.status === 'issued') {
-        const invoices = billingStoreFor(store).read().invoices;
-        const invoice = ownValue(invoices, invoiceId ?? draw?.issue?.invoiceId ?? '');
-        if (invoiceId && (invoice?.source?.jobId !== jobId || invoice?.source?.drawId !== drawId)) {
-          throw new OperationFailure('unknown_invoice', 'This invoice does not belong to this Draw.', { jobId, drawId, invoiceId });
-        }
-        const reference = invoice?.status === 'void' ? invoice.void?.packetPaper : invoiceId ? invoice?.packetPaper : draw?.issue?.paper;
-        if (!reference) throw new OperationFailure('paper_not_kept', 'This issued Draw has no kept PDF.', { jobId, drawId });
-        const files = paperStore(store.directory);
-        // The Draw issue this packet was frozen by: the current issue, or the earlier issue a reopen kept by invoice.
-        const selectedInvoiceId = invoiceId ?? draw?.issue?.invoiceId;
-        const issueRequestId = draw?.issue && (!invoiceId || draw.issue.invoiceId === invoiceId)
-          ? draw.issue.requestId
-          : draw?.priorIssues?.find((prior) => prior.invoiceId === selectedInvoiceId)?.requestId;
-        const revision = issueRequestId === undefined ? undefined : ownValue(record.journal, issueRequestId)?.revision;
-        const digest = (invoice?.issue?.face.packet ?? draw?.issue?.snapshot)?.digest;
-        const file = sourced(files.read(reference.sha256), {
-          kind: 'draw', status: invoice?.status === 'void' ? 'void' : 'frozen', jobId, drawId,
-          ...(selectedInvoiceId ? { invoiceId: selectedInvoiceId } : {}),
-          ...(revision !== undefined ? { revision } : {}),
-          ...(digest ? { digest } : {}),
-        });
-        return preview ? { ...file, preview: files.readPreview(reference) } : file;
-      }
-      if (isBillingHeld(record.book)) {
-        const code = 'carried_billing_held';
-        throw new OperationFailure(code, messageForCode(code), { jobId, drawId });
-      }
-      if (!record.book.amountsIncludeTax) {
-        const code = 'estimate_tax_inclusive_required';
-        throw new OperationFailure(code, messageForCode(code), { jobId, drawId });
-      }
-      const { business, logo } = paperProfile(store);
-      const wordings = billingStoreFor(store).wording.read(now()).papers;
-      const wording = wordings['draw.authorization'];
-      const orderWording = wordings['change_order.authorization'];
-      const packet = buildDraftPacketPreview(record.book, drawId,
-        wording && { body: wording.slots.body, sample: wording.sample },
-        orderWording && { body: orderWording.slots.body, sample: orderWording.sample });
-      const paper = drawPaper(packet, business, logo);
-      return sourced(renderFile(paper, drawPaperFileName(packet.drawNumber), drawPaperIdentity(paper)), {
-        kind: 'draw', status: 'working', jobId, drawId, revision: record.revision,
+      const reference = invoice?.status === 'void' ? invoice.void?.packetPaper : invoiceId ? invoice?.packetPaper : draw?.issue?.paper;
+      if (!reference) throw new OperationFailure('paper_not_kept', 'This issued Draw has no kept PDF.', { jobId, drawId });
+      const files = paperStore(store.directory);
+      const selectedInvoiceId = invoiceId ?? draw?.issue?.invoiceId;
+      const issueRequestId = draw?.issue && (!invoiceId || draw.issue.invoiceId === invoiceId)
+        ? draw.issue.requestId
+        : draw?.priorIssues?.find((prior) => prior.invoiceId === selectedInvoiceId)?.requestId;
+      const revision = issueRequestId === undefined ? undefined : ownValue(record.journal, issueRequestId)?.revision;
+      const digest = (invoice?.issue?.face.packet ?? draw?.issue?.snapshot)?.digest;
+      const file = sourced(files.read(reference.sha256), {
+        kind: 'draw', status: invoice?.status === 'void' ? 'void' : 'frozen', jobId, drawId,
+        ...(selectedInvoiceId ? { invoiceId: selectedInvoiceId } : {}),
+        ...(revision !== undefined ? { revision } : {}),
+        ...(digest ? { digest } : {}),
       });
+      return preview ? { ...file, preview: files.readPreview(reference) } : file;
     },
-  }],
+  })],
 };
