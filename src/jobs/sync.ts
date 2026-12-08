@@ -1,4 +1,14 @@
 import { removeProposalPlan } from '../estimate/proposal.ts';
+import {
+  classifyHostedResponse,
+  classifyHostedResponseWithBody,
+  HostedAuthRequiredError,
+  HostedForbiddenError,
+  readOptionalJsonBody,
+  registerBeforeHostedReentry,
+  reportHostedSessionExpired,
+  reportHostedSessionForbidden,
+} from '../ui/hosted-session.ts';
 import { deleteFile as deleteStoredFile, loadFile as loadStoredFile, loadRecord as loadStoredRecord, saveFile as saveStoredFile, saveRecord as saveStoredRecord } from './browser-store.ts';
 import { nonFiniteNumberPath } from './limits.ts';
 import { type SavePurpose } from './record-save.ts';
@@ -31,6 +41,14 @@ const editChains = new Map<string, Promise<unknown>>();
 const pendingByteDeletes = new Map<string, Set<string>>();
 const flushListeners = new Map<string, (record: LocalRecord) => void>();
 const requestTimeoutMs = 8000;
+
+/** Await all queued IndexedDB record writes before navigating away for Access re-entry. */
+export async function waitForPendingJobPersists(): Promise<void> {
+  if (editChains.size === 0) return;
+  await Promise.allSettled([...editChains.values()]);
+}
+
+registerBeforeHostedReentry(waitForPendingJobPersists);
 
 class ApiRejected extends Error {
   /** The API's own code and wording when it refused the content of a sync write. */
@@ -200,20 +218,55 @@ async function apiFetch(url: string, body: unknown): Promise<Response> {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(body),
+    redirect: 'manual',
     signal: AbortSignal.timeout(requestTimeoutMs),
   });
 }
 
 async function readApi(response: Response): Promise<Record<string, unknown>> {
+  const preBody = classifyHostedResponse(response);
+  if (preBody) {
+    const body = await readOptionalJsonBody(response);
+    const classified = classifyHostedResponseWithBody(response, body) ?? preBody;
+    if (classified.kind === 'auth_required') {
+      reportHostedSessionExpired(classified);
+      throw new HostedAuthRequiredError(classified.message, classified.source);
+    }
+    if (classified.kind === 'forbidden') {
+      reportHostedSessionForbidden(classified);
+      throw new HostedForbiddenError(classified.code, classified.message);
+    }
+    throw new ApiRejected('unexpected_redirect', { code: 'unexpected_redirect', message: classified.message });
+  }
   const body = await response.json() as Record<string, unknown>;
+  const postBody = classifyHostedResponseWithBody(response, body);
+  if (postBody?.kind === 'auth_misconfigured') {
+    reportHostedSessionForbidden(postBody);
+    throw new HostedForbiddenError(postBody.code, postBody.message);
+  }
   if (body.error === 'store_damaged') throw new Error('store_damaged');
   return body;
 }
 
 export async function fetchServerDocument(jobId: string, documentId: string): Promise<ArrayBuffer | null> {
   const response = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/documents/${encodeURIComponent(documentId)}`, {
+    redirect: 'manual',
     signal: AbortSignal.timeout(requestTimeoutMs),
   });
+  const preBody = classifyHostedResponse(response);
+  if (preBody) {
+    const body = await readOptionalJsonBody(response);
+    const classified = classifyHostedResponseWithBody(response, body) ?? preBody;
+    if (classified.kind === 'auth_required') {
+      reportHostedSessionExpired(classified);
+      throw new HostedAuthRequiredError(classified.message, classified.source);
+    }
+    if (classified.kind === 'forbidden') {
+      reportHostedSessionForbidden(classified);
+      throw new HostedForbiddenError(classified.code, classified.message);
+    }
+    throw new ApiRejected('unexpected_redirect', { code: 'unexpected_redirect', message: classified.message });
+  }
   if (response.status === 404) return null;
   if (!response.ok) throw new Error('document_failed');
   return response.arrayBuffer();
@@ -377,7 +430,7 @@ export type ApiCopyResult =
   | { status: 'refreshed'; record: LocalRecord }
   | { status: 'edited'; record: LocalRecord }
   | { status: 'busy'; record: LocalRecord }
-  | { status: 'unavailable'; reason: 'unreachable' | 'rejected'; record: LocalRecord };
+  | { status: 'unavailable'; reason: 'unreachable' | 'rejected' | 'auth_required' | 'forbidden'; record: LocalRecord };
 
 const apiCopyChecks = new Set<string>();
 
@@ -401,15 +454,40 @@ export function liveRecordAfterApiCheck(
   };
 }
 
-async function readServerJob(jobId: string): Promise<{ revision: number; snapshot: JobSnapshot } | 'unreachable' | 'rejected' | 'missing'> {
+async function readServerJob(jobId: string): Promise<{ revision: number; snapshot: JobSnapshot } | 'unreachable' | 'rejected' | 'missing' | 'auth_required' | 'forbidden'> {
   let response: Response;
   try {
-    response = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`, { signal: AbortSignal.timeout(requestTimeoutMs) });
+    response = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`, {
+      redirect: 'manual',
+      signal: AbortSignal.timeout(requestTimeoutMs),
+    });
   } catch {
     return 'unreachable';
   }
+  const preBody = classifyHostedResponse(response);
+  if (preBody) {
+    const body = await readOptionalJsonBody(response);
+    const classified = classifyHostedResponseWithBody(response, body) ?? preBody;
+    if (classified.kind === 'auth_required') {
+      reportHostedSessionExpired(classified);
+      return 'auth_required';
+    }
+    if (classified.kind === 'forbidden') {
+      reportHostedSessionForbidden(classified);
+      return 'forbidden';
+    }
+    return 'rejected';
+  }
   if (response.status === 404) return 'missing';
-  if (!response.ok) return 'rejected';
+  if (!response.ok) {
+    const body = await readOptionalJsonBody(response);
+    const postBody = classifyHostedResponseWithBody(response, body);
+    if (postBody?.kind === 'auth_misconfigured') {
+      reportHostedSessionForbidden(postBody);
+      return 'forbidden';
+    }
+    return 'rejected';
+  }
   try {
     const body = await response.json() as Record<string, unknown>;
     if (typeof body.revision !== 'number' || !body.snapshot || typeof body.snapshot !== 'object') return 'rejected';
@@ -428,7 +506,7 @@ export async function readSavedCustomerFurnished(jobId: string): Promise<SavedCu
 }
 
 /** Open an API-only job as a synced browser copy, without replacing another tab's record if it just opened the job. */
-export async function loadApiJob(jobId: string, writerId: string): Promise<LocalRecord | null | 'unreachable' | 'rejected'> {
+export async function loadApiJob(jobId: string, writerId: string): Promise<LocalRecord | null | 'unreachable' | 'rejected' | 'auth_required' | 'forbidden'> {
   const server = await readServerJob(jobId);
   if (server === 'missing') return null;
   if (typeof server === 'string') return server;
@@ -557,11 +635,25 @@ async function flushBody(jobId: string): Promise<LocalRecord | null> {
     const latest = await loadRecord(jobId);
     if (!latest) return null;
     const damaged = error instanceof Error && error.message === 'store_damaged';
+    const syncError: LocalRecord['syncError'] = damaged
+      ? undefined
+      : error instanceof HostedAuthRequiredError
+        ? 'auth_required'
+        : error instanceof HostedForbiddenError
+          ? 'forbidden'
+          : error instanceof ApiRejected
+            ? 'rejected'
+            : 'unreachable';
+    const syncRefusal = error instanceof HostedForbiddenError
+      ? { code: error.code, message: error.message }
+      : error instanceof ApiRejected
+        ? error.refusal
+        : undefined;
     const next = {
       ...latest,
       saveState: damaged ? 'damaged' as const : 'offline' as const,
-      syncError: damaged ? undefined : error instanceof ApiRejected ? 'rejected' as const : 'unreachable' as const,
-      syncRefusal: error instanceof ApiRejected ? error.refusal : undefined,
+      syncError,
+      syncRefusal,
     };
     try {
       return await rememberSync(next);

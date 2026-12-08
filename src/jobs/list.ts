@@ -1,4 +1,11 @@
 import type { JobWarranty, LocalRecord } from './revision.ts';
+import {
+  classifyHostedResponse,
+  classifyHostedResponseWithBody,
+  readOptionalJsonBody,
+  reportHostedSessionExpired,
+  reportHostedSessionForbidden,
+} from '../ui/hosted-session.ts';
 
 export type JobListEntry = {
   jobId: string;
@@ -17,8 +24,17 @@ export async function readJobs(fetcher: typeof fetch = fetch): Promise<JobListEn
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ input: {}, actor: { kind: 'person' } }),
+      redirect: 'manual',
       signal: AbortSignal.timeout(8000),
     });
+    const preBody = classifyHostedResponse(response);
+    if (preBody) {
+      const body = await readOptionalJsonBody(response);
+      const classified = classifyHostedResponseWithBody(response, body) ?? preBody;
+      if (classified.kind === 'auth_required') reportHostedSessionExpired(classified);
+      else if (classified.kind === 'forbidden' || classified.kind === 'auth_misconfigured') reportHostedSessionForbidden(classified);
+      return null;
+    }
     if (!response.ok) return null;
     const answer = await response.json();
     return answer?.ok === true && Array.isArray(answer.result?.jobs) ? answer.result.jobs : null;

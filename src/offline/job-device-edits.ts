@@ -99,7 +99,13 @@ export async function useOther(workspace: JobWorkspace): Promise<UseOtherResult>
   return { kind: 'kept', record: await workspace.commit({ ...next, expectedStoredRevision: compared }, 'resolution') };
 }
 
-function apiCopyUnavailableText(reason: 'unreachable' | 'rejected') {
+function apiCopyUnavailableText(reason: 'unreachable' | 'rejected' | 'auth_required' | 'forbidden') {
+  if (reason === 'auth_required') {
+    return 'Your Cloudflare Access session ended, so the saved copy was not loaded. Both copies are still here. Sign in with Cloudflare Access and try again.';
+  }
+  if (reason === 'forbidden') {
+    return 'Access was refused while reading the saved copy, so nothing was replaced. Both copies are still here.';
+  }
   return reason === 'unreachable'
     ? 'The local API could not be reached, so its copy was not used. Both copies are still here. Try again when the local API is running.'
     : 'The local API did not return its current copy, so nothing was replaced. Both copies are still here. Try again.';
@@ -187,7 +193,7 @@ function recordValue(record: LocalRecord) {
     pending: record.pending && { opId: record.pending.opId, submitted: record.pending.submitted },
     createAttempts: createAttempts(record).length,
     syncError: record.syncError ?? null,
-    refusal: record.saveState === 'offline' && record.syncError === 'rejected' ? record.syncRefusal ?? null : null,
+    refusal: record.saveState === 'offline' && (record.syncError === 'rejected' || record.syncError === 'forbidden') ? record.syncRefusal ?? null : null,
     device: record.snapshot,
     documents: record.snapshot.documents.map((document) => ({
       ...document, upload: uploadState(record, document.id), bytesHere: record.documentLocal[document.id] === true,
@@ -283,6 +289,12 @@ function afterFlush(flushed: LocalRecord | null): DeviceOutcome {
   if (flushed.tabNotice || flushed.conflict) return changed();
   if (flushed.saveState === 'damaged') return deviceRefusal('store_damaged', saveStatusText(flushed));
   if (flushed.saveState === 'offline') {
+    if (flushed.syncError === 'auth_required') {
+      return deviceRefusal('unauthorized', saveStatusText(flushed));
+    }
+    if (flushed.syncError === 'forbidden') {
+      return deviceRefusal(flushed.syncRefusal?.code ?? 'forbidden', flushed.syncRefusal?.message ?? saveStatusText(flushed));
+    }
     if (flushed.syncError === 'rejected') {
       return deviceRefusal(flushed.syncRefusal?.code ?? 'job_save_refused', flushed.syncRefusal?.message ?? saveStatusText(flushed));
     }

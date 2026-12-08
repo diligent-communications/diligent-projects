@@ -45,8 +45,9 @@ function retryableOfflineWork(record: LocalRecord) {
 export function recordAfterOnline(record: LocalRecord): LocalRecord {
   if (record.browserSaveError || record.tabNotice || record.conflict) return record;
   if (record.saveState !== 'offline') return record;
+  if (record.syncError === 'forbidden') return record;
   if (!retryableOfflineWork(record)) return record;
-  return { ...record, saveState: 'local' };
+  return { ...record, saveState: 'local', syncError: undefined, syncRefusal: undefined };
 }
 
 /** Prefer the in-memory warning copy over an older stored record when the job is opened again. */

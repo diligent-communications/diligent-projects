@@ -1,6 +1,13 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react';
 import { maxDetailLength } from '../jobs/limits';
 import { FormDialog } from '../shell/FormDialog';
+import {
+  classifyHostedResponse,
+  classifyHostedResponseWithBody,
+  readOptionalJsonBody,
+  reportHostedSessionExpired,
+  reportHostedSessionForbidden,
+} from './hosted-session';
 import './new-job-dialog.css';
 
 export const emptyJobDetails = { customerName: '', customerPhone: '', siteLabel: '' };
@@ -43,6 +50,7 @@ export async function sendJobCreate(input: JobCreateInput, fetcher: typeof fetch
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ actor: { kind: 'person' }, input }),
+      redirect: 'manual',
       signal: AbortSignal.timeout(8_000),
     });
   } catch (error) {
@@ -53,8 +61,27 @@ export async function sendJobCreate(input: JobCreateInput, fetcher: typeof fetch
   if (response.status === 502 && response.headers.get('content-type')?.startsWith('text/plain')) {
     return { kind: 'created', revision: null };
   }
+  const preBody = classifyHostedResponse(response);
+  if (preBody) {
+    const body = await readOptionalJsonBody(response);
+    const classified = classifyHostedResponseWithBody(response, body) ?? preBody;
+    if (classified.kind === 'auth_required') {
+      reportHostedSessionExpired(classified);
+      return { kind: 'stopped', message: classified.message };
+    }
+    if (classified.kind === 'forbidden' || classified.kind === 'auth_misconfigured') {
+      reportHostedSessionForbidden(classified);
+      return { kind: 'stopped', message: classified.message };
+    }
+    return { kind: 'stopped', message: classified.message };
+  }
   try {
     const answer = await response.json();
+    const postBody = classifyHostedResponseWithBody(response, answer);
+    if (postBody?.kind === 'auth_misconfigured') {
+      reportHostedSessionForbidden(postBody);
+      return { kind: 'stopped', message: postBody.message };
+    }
     if (answer?.ok === true && answer.result?.revision === 1 && answer.result.jobId === input.jobId) {
       return { kind: 'created', revision: 1 };
     }

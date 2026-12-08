@@ -1,3 +1,5 @@
+import { isHostedSyncPaused, subscribeHostedRuntime } from '../ui/hosted-session.ts';
+
 export type Timers = {
   setTimeout: (run: () => void, ms: number) => unknown;
   clearTimeout: (handle: unknown) => void;
@@ -23,8 +25,17 @@ export type SyncController = {
 };
 
 export type SyncAccess<T> = { get: () => T; set: (next: T) => void };
-export type SyncStep = 'idle' | 'sent' | 'checked' | 'unknown' | 'unreachable';
-export type SyncControllerOptions = { timers?: Timers; delays?: readonly number[]; leaseMs?: number; maxSteps?: number };
+export type SyncStep = 'idle' | 'sent' | 'checked' | 'unknown' | 'unreachable' | 'paused';
+export type SyncControllerOptions = {
+  timers?: Timers;
+  delays?: readonly number[];
+  leaseMs?: number;
+  maxSteps?: number;
+  /** Pause automatic sync (for example while hosted Cloudflare Access sign-in is required or workspace is unverified). */
+  isPaused?: () => boolean;
+  /** True while the browser reports no network connection, so failed steps pause instead of spinning on timers. */
+  isOffline?: () => boolean;
+};
 
 type SyncDriver<T> = {
   needsWork: (record: T) => boolean;
@@ -51,6 +62,8 @@ export function createSyncController<T extends object>(
   const delays = options.delays ?? retryDelaysMs;
   const leaseMs = options.leaseMs ?? defaultLeaseMs;
   const maxSteps = options.maxSteps ?? 6;
+  const isPaused = options.isPaused ?? isHostedSyncPaused;
+  const isOffline = options.isOffline ?? (() => typeof navigator !== 'undefined' && navigator.onLine === false);
   let failures = 0;
   let timer: unknown = null;
   let leaseTimer: unknown = null;
@@ -104,8 +117,15 @@ export function createSyncController<T extends object>(
     }, Math.max(0, leaseMs - age));
   };
 
+  const unsubscribeRuntime = options.isPaused ? null : subscribeHostedRuntime(() => {
+    if (isPaused()) clearTimer();
+  });
+
   async function run(): Promise<void> {
-    if (disposed) return;
+    if (disposed || isPaused()) {
+      clearTimer();
+      return;
+    }
     if (running) {
       again = true;
       return;
@@ -116,9 +136,18 @@ export function createSyncController<T extends object>(
       do {
         again = false;
         for (let step = 0; step < maxSteps; step += 1) {
-          if (disposed || !needsWork(access.get())) break;
-          const outcome = await driver.step(recordAccess, { retryScheduled: !disposed, now: timers.now });
+          if (disposed || isPaused() || !needsWork(access.get())) break;
+          const retryScheduled = !disposed && !isPaused() && !isOffline();
+          const outcome = await driver.step(recordAccess, { retryScheduled, now: timers.now });
+          if (outcome === 'paused' || isPaused()) {
+            clearTimer();
+            return;
+          }
           if (outcome === 'unknown' || outcome === 'unreachable') {
+            if (isOffline()) {
+              clearTimer();
+              return;
+            }
             failures += 1;
             if (!disposed) retryIn(delays[Math.min(failures - 1, delays.length - 1)]!);
             return;
@@ -131,9 +160,9 @@ export function createSyncController<T extends object>(
             break;
           }
         }
-      } while (again && !disposed);
+      } while (again && !disposed && !isPaused());
       // Still work after the step budget (edits keep arriving): continue on a timer, never in a tight loop.
-      if (!disposed && needsWork(access.get())) retryIn(delays[0]!);
+      if (!disposed && !isPaused() && !isOffline() && needsWork(access.get())) retryIn(delays[0]!);
     } finally {
       running = false;
       watchForeignSending();
@@ -142,13 +171,13 @@ export function createSyncController<T extends object>(
 
   return {
     kick() {
-      if (disposed) return;
+      if (disposed || isPaused() || isOffline()) return;
       watchForeignSending();
       if (timer !== null || !needsWork(access.get())) return;
       void run();
     },
     async checkNow(checkOptions = {}) {
-      if (disposed) return;
+      if (disposed || isPaused()) return;
       clearTimer();
       failures = 0;
       const record = access.get();
@@ -167,12 +196,13 @@ export function createSyncController<T extends object>(
       }
       await run();
     },
-    retryPending: () => timer !== null,
+    retryPending: () => timer !== null && !isPaused(),
     syncing: () => running,
     dispose() {
       disposed = true;
       clearTimer();
       clearLease();
+      unsubscribeRuntime?.();
     },
   };
 }

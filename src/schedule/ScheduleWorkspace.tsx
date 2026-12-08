@@ -41,6 +41,8 @@ import { StartScheduleDialog, type StartScheduleFields } from './StartScheduleDi
 import type { StartScheduleOutcome } from './start-schedule-form';
 import { registerDeviceAdapter, withDeviceSubjectLock } from '../offline/device-edits-bridge';
 import { createScheduleDeviceActions } from '../offline/schedule-device-edits';
+import { HostedAuthRequiredError, isHostedSyncPaused, subscribeHostedResume } from '../ui/hosted-session';
+import { useHostedRuntimeStatus, useHostedSessionActions } from '../ui/HostedAuthGate';
 
 type Notice = ScheduleNotice;
 
@@ -123,6 +125,8 @@ export function ScheduleWorkspace({
   transport?: ScheduleTransport;
   storage?: ScheduleDraftStorage;
 }) {
+  const hostedRuntime = useHostedRuntimeStatus();
+  const hostedActions = useHostedSessionActions();
   const storage = useMemo(() => givenStorage ?? browserScheduleDraftStorage(), [givenStorage]);
   // Read the device copy once. Loading can move an unreadable entry aside, so it must not run twice.
   // A copy taken from the server is written to the device here, so it survives an offline reload.
@@ -190,6 +194,11 @@ export function ScheduleWorkspace({
     // Nothing on this device and the server state unknown: read it, so a schedule saved elsewhere comes back.
     const missing = async (explicit = false) => {
       if (reading || recordRef.current || startButtonRef.current) return;
+      if (isHostedSyncPaused()) {
+        if (!explicit) return;
+        await hostedActions.recheck();
+        if (!live || isHostedSyncPaused()) return;
+      }
       reading = true;
       setChecking(true);
       const outcome = await readWhenMissing(
@@ -201,29 +210,43 @@ export function ScheduleWorkspace({
       if (!live) return;
       setChecking(false);
       if (outcome === 'none') setKnownEmpty(true);
-      if (outcome === 'unreachable' && explicit) setNotice({ tone: 'warning', text: 'The saved schedule could not be reached. Nothing was changed.' });
+      if (outcome === 'auth_required' && explicit) {
+        setNotice({ tone: 'warning', text: 'Your Cloudflare Access session ended. Sign in with Cloudflare Access to check for a saved schedule.' });
+      } else if (outcome === 'forbidden' && explicit) {
+        setNotice({ tone: 'warning', text: 'Access to this schedule was refused. Nothing was changed.' });
+      } else if (outcome === 'unreachable' && explicit) {
+        setNotice({ tone: 'warning', text: 'The saved schedule could not be reached. Nothing was changed.' });
+      }
       if (outcome === 'found') setNotice(null);
     };
     checkMissing.current = missing;
     sync.kick();
-    if (!recordRef.current && !initial.knownEmpty) void missing();
-    const check = () => void (recordRef.current ? sync.checkNow() : missing());
+    if (!recordRef.current && !initial.knownEmpty && !isHostedSyncPaused()) void missing();
+    const check = () => {
+      if (isHostedSyncPaused()) return;
+      void (recordRef.current ? sync.checkNow() : missing());
+    };
     const visible = () => {
       if (document.visibilityState === 'visible') check();
     };
+    const unsubResume = subscribeHostedResume(() => {
+      if (!live) return;
+      void (recordRef.current ? sync.checkNow() : missing());
+    });
     window.addEventListener('online', check);
     window.addEventListener('focus', check);
     document.addEventListener('visibilitychange', visible);
     return () => {
       live = false;
       sync.dispose();
+      unsubResume();
       if (controller.current === sync) controller.current = null;
       if (checkMissing.current === missing) checkMissing.current = null;
       window.removeEventListener('online', check);
       window.removeEventListener('focus', check);
       document.removeEventListener('visibilitychange', visible);
     };
-  }, [transport, setRecord, jobId]);
+  }, [transport, setRecord, jobId, hostedActions]);
 
   // A new record may have something to send. The controller ignores this while it is running or waiting to retry.
   useEffect(() => {
@@ -256,14 +279,20 @@ export function ScheduleWorkspace({
     let answer;
     try {
       answer = await sendScheduleStart(request);
-    } catch {
+    } catch (error) {
+      if (error instanceof HostedAuthRequiredError) {
+        return { kind: 'refused', code: 'unauthorized', message: error.message };
+      }
       // A reachable API can replay the exact request from the dialog. An unreachable API
       // hands the create to the device draft so sheet edits can continue offline.
       if (transport) {
         try {
           await transport.read(request.jobId);
           return { kind: 'no_answer' };
-        } catch {
+        } catch (readError) {
+          if (readError instanceof HostedAuthRequiredError) {
+            return { kind: 'refused', code: 'unauthorized', message: readError.message };
+          }
           // No readable server copy. Use the known-empty device path below.
         }
       }
@@ -312,20 +341,35 @@ export function ScheduleWorkspace({
     void withDeviceSubjectLock(choices.adapter.subject, () => choices.choose(record, action, () => active.current));
   };
 
+  const hostedAuthNeeded = hostedRuntime.kind === 'auth_required';
+  const hostedAuthAction = hostedAuthNeeded
+    ? { label: 'Sign in with Cloudflare Access', run: () => void hostedActions.reenter() }
+    : undefined;
+
   const saveText = record
-    ? transport || record.saveState === 'synced'
-      ? scheduleSaveText(record)
-      : record.saveState === 'local'
-        ? 'On this device. It will be sent when this screen is connected to the job.'
-        : scheduleSaveText({ ...record, retryScheduled: false })
+    ? hostedAuthNeeded && (record.saveState === 'local' || record.saveState === 'uncertain')
+      ? 'Your Cloudflare Access session ended. Your edits are kept on this device and paused until you sign in.'
+      : transport || record.saveState === 'synced'
+        ? scheduleSaveText(record)
+        : record.saveState === 'local'
+          ? 'On this device. It will be sent when this screen is connected to the job.'
+          : scheduleSaveText({ ...record, retryScheduled: false })
     : undefined;
 
   // The save state is the status footer's Schedule item, not a line on the page. It stays after the screen closes,
   // with no action: sync runs only while this screen is open.
-  const checkNow = transport ? () => choose('check_now') : undefined;
+  const checkNow = transport ? () => {
+    if (isHostedSyncPaused()) {
+      void hostedActions.recheck().then(() => {
+        if (!isHostedSyncPaused()) choose('check_now');
+      });
+      return;
+    }
+    choose('check_now');
+  } : undefined;
   const [cellRefusal, setCellRefusal] = useState('');
   useEffect(() => {
-    if (record && saveText) setStatusItem(scheduleStatus(record, saveText, checkNow, cellRefusal));
+    if (record && saveText) setStatusItem(scheduleStatus(record, saveText, checkNow, cellRefusal, hostedAuthAction));
     else removeStatusItem('schedule');
     setTabCount(`schedule:${jobId}`, record ? needsConfirmation(record.document).length : null);
   });
@@ -344,6 +388,11 @@ export function ScheduleWorkspace({
       )}
       {(record?.saveState === 'uncertain' || record?.saveState === 'sending') && transport && (
         <div className="sync-actions">
+          {hostedAuthNeeded && (
+            <button type="button" className="button button-main" onClick={() => void hostedActions.reenter()}>
+              Sign in with Cloudflare Access
+            </button>
+          )}
           <button type="button" className="button" onClick={checkNow}>Check now</button>
         </div>
       )}

@@ -13,6 +13,7 @@ import { httpScheduleTransport } from './http-transport';
 import { localToday, type ScheduleDocument } from './model';
 import { ScheduleWorkspace } from './ScheduleWorkspace';
 import { ViewHead } from '../shell/AppShell';
+import { isHostedSyncPaused } from '../ui/hosted-session';
 import type { ServerReadState } from './sync';
 import './schedule.css';
 
@@ -28,6 +29,10 @@ export function ScheduleRoute({ jobId }: { jobId: string }) {
 
   useEffect(() => {
     if (!holds) return undefined;
+    if (isHostedSyncPaused()) {
+      setOpened({ server: null, state: 'unknown' });
+      return undefined;
+    }
     let live = true;
     setOpened(null);
     transport.read(jobId).then(

@@ -8,6 +8,7 @@ import { useLayoutEffect, useSyncExternalStore } from 'react';
 import { draftStatusText, screenStatusText, showLocalApiRetry, type LocalRecord } from '../jobs/revision.ts';
 import type { LocalSchedule } from '../schedule/offline-draft.ts';
 import { drawsSaveText, type LocalDraws } from '../draws/offline-draft.ts';
+import type { HostedRuntimeStatus } from '../ui/hosted-session.ts';
 
 export type StatusTone = 'ok' | 'busy' | 'attention';
 
@@ -26,7 +27,7 @@ export type StatusItem = {
   state: string;
 };
 
-const order = ['estimate', 'schedule', 'draws', 'invoice', 'billing-settings'];
+const order = ['hosted-session', 'estimate', 'schedule', 'draws', 'invoice', 'billing-settings'];
 const items = new Map<string, StatusItem>();
 const pendingSheetEdits = new Map<string, number>();
 let snapshot: StatusItem[] = [];
@@ -119,8 +120,54 @@ export function usePendingSheetEdit(key: string | undefined, pending: boolean) {
   }, [key, pending]);
 }
 
+/** Shell status footer item when a hosted Cloudflare Access session needs sign-in, is refused, or mismatched. */
+export function hostedSessionStatus(
+  runtime: HostedRuntimeStatus,
+  actions: { reenter: () => void; recheck: () => void },
+): StatusItem | null {
+  if (runtime.kind === 'active') return null;
+  if (runtime.kind === 'auth_required') {
+    return {
+      key: 'hosted-session',
+      name: 'Session',
+      short: 'Sign in needed',
+      detail: `${runtime.message} Your device drafts stay on this device.`,
+      tone: 'attention',
+      state: 'auth_required',
+      action: { label: 'Sign in with Cloudflare Access', run: actions.reenter },
+    };
+  }
+  if (runtime.kind === 'workspace_mismatch') {
+    return {
+      key: 'hosted-session',
+      name: 'Session',
+      short: 'Different workspace',
+      detail: runtime.message,
+      tone: 'attention',
+      state: 'workspace_mismatch',
+      action: { label: 'Check session', run: actions.recheck },
+    };
+  }
+  return {
+    key: 'hosted-session',
+    name: 'Session',
+    short: 'Access refused',
+    detail: `${runtime.message} Your device drafts stay on this device.`,
+    tone: 'attention',
+    state: 'forbidden',
+    action: { label: 'Check session', run: actions.recheck },
+  };
+}
+
 /** The job record's item: its estimate, or the job's details before there is one. */
-export function estimateStatus(record: LocalRecord, unsavedEdit: boolean, onEstimateScreen: boolean, retry?: () => void, jobPage = false): StatusItem {
+export function estimateStatus(
+  record: LocalRecord,
+  unsavedEdit: boolean,
+  onEstimateScreen: boolean,
+  retry?: () => void,
+  jobPage = false,
+  hostedAuthAction?: StatusItem['action'],
+): StatusItem {
   const detail = `${draftStatusText(record)}. ${screenStatusText(record, unsavedEdit, onEstimateScreen)}`;
   const state = unsavedEdit ? 'unsaved' : record.saveState;
   const base = { key: 'estimate', name: !jobPage && record.snapshot.draft ? 'Estimate' : 'Job', detail, state };
@@ -128,15 +175,39 @@ export function estimateStatus(record: LocalRecord, unsavedEdit: boolean, onEsti
   if (unsavedEdit || record.browserSaveError) return { ...base, short: 'Not saved', tone: 'attention', action };
   if (record.saveState === 'damaged') return { ...base, short: 'Store unreadable', tone: 'attention', action };
   if (record.conflict || record.tabNotice) return { ...base, short: 'Two versions', tone: 'attention', action };
+  if (record.saveState === 'offline' && record.syncError === 'auth_required') {
+    return { ...base, short: 'Sign in needed', tone: 'attention', action: hostedAuthAction ?? action };
+  }
+  if (record.saveState === 'offline' && record.syncError === 'forbidden') {
+    return { ...base, short: 'Access refused', tone: 'attention', action };
+  }
+  if (hostedAuthAction && (record.saveState === 'offline' || record.saveState === 'local' || record.pending || record.baseRevision == null)) {
+    return {
+      ...base,
+      short: 'Sign in needed',
+      detail: `${draftStatusText(record)}. Saved in this browser. Sign in with Cloudflare Access to sync your changes.`,
+      tone: 'attention',
+      action: hostedAuthAction,
+    };
+  }
   if (record.saveState === 'offline') return { ...base, short: 'Waiting to send', tone: 'attention', action };
   if (!record.stored || record.saveState === 'local' || record.pending) return { ...base, short: 'Saving', tone: 'busy', action };
   return { ...base, short: 'Saved', tone: 'ok', action };
 }
 
 /** The schedule's item, from its device record and the words its screen used to show under the toolbar. */
-export function scheduleStatus(record: LocalSchedule, detail: string, checkNow?: () => void, cellRefusal = ''): StatusItem {
+export function scheduleStatus(
+  record: LocalSchedule,
+  detail: string,
+  checkNow?: () => void,
+  cellRefusal = '',
+  hostedAuthAction?: StatusItem['action'],
+): StatusItem {
   const base = { key: 'schedule', name: 'Schedule', detail, state: record.saveState };
   if (cellRefusal) return { ...base, detail: `${cellRefusal} ${detail}`, state: 'unsaved', short: 'Not saved', tone: 'attention' };
+  if (hostedAuthAction && (record.saveState === 'local' || record.saveState === 'uncertain')) {
+    return { ...base, short: 'Sign in needed', tone: 'attention', action: hostedAuthAction };
+  }
   return deviceStatus(base, record.saveState, checkNow);
 }
 
@@ -151,14 +222,24 @@ function deviceStatus(base: Pick<StatusItem, 'key' | 'name' | 'detail' | 'state'
   }
 }
 
-export function drawsDeviceStatus(record: LocalDraws, checkNow: () => void, persistFailed: boolean): StatusItem {
+export function drawsDeviceStatus(
+  record: LocalDraws,
+  checkNow: () => void,
+  persistFailed: boolean,
+  hostedAuthAction?: StatusItem['action'],
+): StatusItem {
   const count = record.queue.length;
-  const saveText = drawsSaveText(record);
+  const saveText = hostedAuthAction && (record.saveState === 'local' || record.saveState === 'uncertain' || (record.saveState === 'conflict' && !record.conflict))
+    ? 'Your Cloudflare Access session ended. Your edits are kept on this device and paused until you sign in.'
+    : drawsSaveText(record);
   const queueDetail = count > 0 && record.saveState !== 'local'
     ? ` ${count} ${count === 1 ? 'edit is' : 'edits are'} waiting on this device.`
     : '';
   const warning = persistFailed && count > 0 ? ' Keep this page open. This device could not store the latest edits.' : '';
   const base = { key: 'draws', name: 'Draws', detail: saveText + queueDetail + warning, state: record.saveState };
+  if (hostedAuthAction && (record.saveState === 'local' || record.saveState === 'uncertain' || (record.saveState === 'conflict' && !record.conflict))) {
+    return { ...base, short: 'Sign in needed', tone: 'attention', action: hostedAuthAction };
+  }
   const status = deviceStatus(base, record.saveState, checkNow);
   return record.saveState === 'local' || (record.saveState === 'conflict' && !record.conflict)
     ? { ...status, action: { label: 'Check now', run: checkNow } }

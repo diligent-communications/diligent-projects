@@ -165,8 +165,8 @@ export type LocalRecord = {
    * Older records hold the first attempt's snapshot alone.
    */
   createOrigin?: JobSnapshot | JobSnapshot[] | null;
-  /** Set when a flush stops. A rejection is an API response; unreachable means the request never completed. */
-  syncError?: 'unreachable' | 'rejected';
+  /** Set when a flush stops. Distinguishes hosted auth expiry and permission/origin refusal from network outage or content rejection. */
+  syncError?: 'unreachable' | 'rejected' | 'auth_required' | 'forbidden';
   /** The local API's code and wording when it refused the content of the last sync write. */
   syncRefusal?: { code: string; message: string };
   /** The latest "Keep this browser's copy", while its write is unanswered or after the API refused it. */
@@ -835,10 +835,20 @@ export function saveStatusText(record: LocalRecord): string {
   if (record.conflict) {
     const offlineNote = record.saveState !== 'offline'
       ? ''
-      : record.syncError === 'rejected'
-        ? ' The local API rejected the save.'
-        : ' The local API is unreachable.';
+      : record.syncError === 'auth_required'
+        ? ' Sign in with Cloudflare Access to sync.'
+        : record.syncError === 'forbidden'
+          ? ' Access was refused.'
+          : record.syncError === 'rejected'
+            ? ' The local API rejected the save.'
+            : ' The local API is unreachable.';
     return `Your edit is still on this browser. The local API has revision ${record.conflict.serverRevision} and was not changed.${offlineNote}`;
+  }
+  if (record.saveState === 'offline' && record.syncError === 'auth_required') {
+    return 'Saved in this browser. Sign in with Cloudflare Access to sync your changes.';
+  }
+  if (record.saveState === 'offline' && record.syncError === 'forbidden') {
+    return `Saved in this browser. Access was refused${record.syncRefusal?.message ? `: ${record.syncRefusal.message}` : '.'}`;
   }
   if (record.saveState === 'offline' && record.syncError === 'rejected') return 'Saved in this browser. The local API rejected the save.';
   if (record.saveState === 'offline') return 'Saved in this browser. The local API is unreachable.';

@@ -13,7 +13,8 @@ import { Icon } from './icons.tsx';
 import { navModel, type JobStage, type NavEntry } from './nav.ts';
 import { HELPER_MIN, SIDEBAR_MAX, SIDEBAR_RAIL, dragPanel, helperMax, helperWidth, loadShellLayout, movePanel, resetPanel, resizeArrow, saveShellLayout, sidebarWidth, writePanelWidths, type ShellLayout } from './resize.ts';
 import type { Route } from './routes.ts';
-import { phoneFooterItems, useStatusItems, useTabCounts, type StatusItem } from './status.ts';
+import { hostedSessionStatus, phoneFooterItems, removeStatusItem, setStatusItem, useStatusItems, useTabCounts, type StatusItem } from './status.ts';
+import { useHostedRuntimeStatus, useHostedSessionActions } from '../ui/HostedAuthGate.tsx';
 
 const HeadSlot = createContext<HTMLElement | null>(null);
 /** Inside a job, the job's own facts that open every screen's header line: its ID and its customer. */
@@ -42,6 +43,17 @@ export function AppShell({ route, jobId, customer, stage, jobCount, title, meta,
   settings?: SettingsAvailability & { backHref?: string; sectionBack?: { label: string; href: string } };
 }) {
   const counts = useTabCounts();
+  const hostedRuntime = useHostedRuntimeStatus();
+  const hostedActions = useHostedSessionActions();
+  useEffect(() => {
+    const item = hostedSessionStatus(hostedRuntime, {
+      reenter: () => void hostedActions.reenter(),
+      recheck: () => void hostedActions.recheck(),
+    });
+    if (item) setStatusItem(item);
+    else removeStatusItem('hosted-session');
+    return () => removeStatusItem('hosted-session');
+  }, [hostedRuntime, hostedActions]);
   const nav = navModel(route, jobId, { ...stage, toConfirm: stage.toConfirm ?? counts[`schedule:${jobId}`] ?? null }, jobCount, settings);
   const [slot, setSlot] = useState<HTMLElement | null>(null);
   const [pane, setPane] = useState<HTMLElement | null>(null);
@@ -207,7 +219,27 @@ export function AppShell({ route, jobId, customer, stage, jobCount, title, meta,
                 {jobTabs.map((entry) => <NavLink key={entry.key} entry={entry} className="job-tab" />)}
               </nav>
             ) : null}
-            <div className="app-content" ref={content}>{children}</div>
+            <div className="app-content" ref={content}>
+              {hostedRuntime.kind === 'auth_required' ? (
+                <div className="alert-strip is-attention no-print" role="status" data-hosted-session-alert="auth_required">
+                  <span>{hostedRuntime.message} Your device drafts are kept on this device.</span>
+                  <button type="button" className="button button-main" onClick={() => void hostedActions.reenter()}>
+                    Sign in with Cloudflare Access
+                  </button>
+                  <button type="button" className="button" onClick={() => void hostedActions.recheck()}>
+                    Check session
+                  </button>
+                </div>
+              ) : hostedRuntime.kind === 'forbidden' || hostedRuntime.kind === 'workspace_mismatch' ? (
+                <div className="alert-strip is-danger no-print" role="alert" data-hosted-session-alert={hostedRuntime.kind}>
+                  <span>{hostedRuntime.message}</span>
+                  <button type="button" className="button" onClick={() => void hostedActions.recheck()}>
+                    Check session
+                  </button>
+                </div>
+              ) : null}
+              {children}
+            </div>
           </main>
           <aside className="helper-pane" id="projects-helper-pane" aria-label="Helper" hidden={!paneOpen} ref={setPane}>
             {paneOpen && !paneRequested ? <HelperContents title="Helper" onClose={() => setPaneOverride(false)} visible /> : null}

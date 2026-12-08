@@ -8,6 +8,15 @@
 import type { ScheduleDocument } from './model.ts';
 import type { ServerSchedule } from './offline-draft.ts';
 import { isScheduleSaveBusy, type ScheduleSaveAnswer, type ScheduleTransport } from './sync.ts';
+import {
+  classifyHostedResponse,
+  classifyHostedResponseWithBody,
+  HostedAuthRequiredError,
+  HostedForbiddenError,
+  readOptionalJsonBody,
+  reportHostedSessionExpired,
+  reportHostedSessionForbidden,
+} from '../ui/hosted-session.ts';
 
 const requestTimeoutMs = 30_000;
 
@@ -22,8 +31,23 @@ async function callOperation(name: string, input: Record<string, unknown>, fetch
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ input, actor: { kind: 'person' } }),
+    redirect: 'manual',
     signal: AbortSignal.timeout(requestTimeoutMs),
   });
+  const preBody = classifyHostedResponse(response);
+  if (preBody) {
+    const body = await readOptionalJsonBody(response);
+    const classified = classifyHostedResponseWithBody(response, body) ?? preBody;
+    if (classified.kind === 'auth_required') {
+      reportHostedSessionExpired(classified);
+      throw new HostedAuthRequiredError(classified.message, classified.source);
+    }
+    if (classified.kind === 'forbidden') {
+      reportHostedSessionForbidden(classified);
+      return { status: response.status, answer: { ok: false, operation: name, error: { code: classified.code, message: classified.message } } };
+    }
+    return { status: response.status, answer: { ok: false, operation: name, error: { code: 'unexpected_redirect', message: classified.message } } };
+  }
   let answer: Answer;
   try {
     answer = await response.json() as Answer;
@@ -31,6 +55,11 @@ async function callOperation(name: string, input: Record<string, unknown>, fetch
     throw new UnknownOutcome(`schedule ${name} answered ${response.status} without an operation result`);
   }
   if (!answer || typeof answer !== 'object' || typeof answer.ok !== 'boolean') throw new UnknownOutcome(`schedule ${name} answered without an operation result`);
+  const postBody = classifyHostedResponseWithBody(response, answer as unknown as Record<string, unknown>);
+  if (postBody?.kind === 'auth_misconfigured') {
+    reportHostedSessionForbidden(postBody);
+    return { status: response.status, answer: { ok: false, operation: name, error: { code: 'auth_not_configured', message: postBody.message } } };
+  }
   return { status: response.status, answer };
 }
 
@@ -42,6 +71,9 @@ export function httpScheduleTransport(fetcher: typeof fetch = (...args) => fetch
       return { revision: result.revision, document: result.schedule, history: result.history.map((entry) => ({ requestId: entry.requestId, revision: entry.revision })) };
     }
     if (answer.error.code === 'unknown_schedule') return null;
+    if (answer.error.code === 'forbidden' || answer.error.code === 'foreign_origin' || answer.error.code === 'auth_not_configured') {
+      throw new HostedForbiddenError(answer.error.code, answer.error.message);
+    }
     throw new UnknownOutcome(`${answer.error.code}: ${answer.error.message}`);
   }
 
@@ -63,8 +95,9 @@ export function httpScheduleTransport(fetcher: typeof fetch = (...args) => fetch
         if (!saved) throw new UnknownOutcome('schedule.save was stale but no saved schedule could be read');
         return { kind: 'conflict', serverRevision: saved.revision, serverDocument: saved.document };
       }
-      // An explicit 501 unhosted refusal committed nothing and will not succeed on automatic retry.
-      if (status === 501 && answer.error.code === 'operation_not_hosted_yet') {
+      // Explicit unhosted or auth-misconfigured refusals committed nothing and will not succeed on automatic retry.
+      if ((status === 501 && answer.error.code === 'operation_not_hosted_yet')
+        || (status === 503 && answer.error.code === 'auth_not_configured')) {
         return { kind: 'refused', code: answer.error.code, message: answer.error.message };
       }
       // A store or server failure says nothing about whether the save landed. A held schedule file (423

@@ -14,6 +14,13 @@ import type { DrawBook, DrawPricing, EstimateLockEvent, HistoryTransfer } from '
 import { sha256HexBytes } from './packet.ts';
 import { browserDrawsDraftStorage } from './draft-storage.ts';
 import { adoptNewerServer, canRunOnline, localFromServer, type DrawsBase } from './offline-draft.ts';
+import {
+  classifyHostedResponse,
+  classifyHostedResponseWithBody,
+  readOptionalJsonBody,
+  reportHostedSessionExpired,
+  reportHostedSessionForbidden,
+} from '../ui/hosted-session.ts';
 
 const requestTimeoutMs = 60_000;
 
@@ -27,10 +34,30 @@ export async function callDrawsOperation(name: string, input: Record<string, unk
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ input, actor: { kind: 'person' } }),
+      redirect: 'manual',
       signal: AbortSignal.timeout(requestTimeoutMs),
     });
+    const preBody = classifyHostedResponse(response);
+    if (preBody) {
+      const body = await readOptionalJsonBody(response);
+      const classified = classifyHostedResponseWithBody(response, body) ?? preBody;
+      if (classified.kind === 'auth_required') {
+        reportHostedSessionExpired(classified);
+        return { ok: false, operation: name, error: { code: 'unauthorized', message: classified.message, details: { authSource: classified.source } } };
+      }
+      if (classified.kind === 'forbidden') {
+        reportHostedSessionForbidden(classified);
+        return { ok: false, operation: name, error: { code: classified.code, message: classified.message } };
+      }
+      return { ok: false, operation: name, error: { code: 'unexpected_redirect', message: classified.message } };
+    }
     const answer = (await response.json()) as DrawsAnswer;
     if (!answer || typeof answer !== 'object' || typeof answer.ok !== 'boolean') throw new Error('no operation answer');
+    const postBody = classifyHostedResponseWithBody(response, answer as unknown as Record<string, unknown>);
+    if (postBody?.kind === 'auth_misconfigured') {
+      reportHostedSessionForbidden(postBody);
+      return { ok: false, operation: name, error: { code: 'auth_not_configured', message: postBody.message } };
+    }
     return answer;
   } catch {
     return { ok: false, operation: name, error: { code: 'server_unreachable', message: 'The local API did not answer. Nothing was confirmed as saved.' } };
@@ -38,7 +65,10 @@ export async function callDrawsOperation(name: string, input: Record<string, unk
 }
 
 /** Where the job stands for Draws: accepted (with its book), still a Prospect, or not known because the API did not answer. */
-export type DrawsStanding = { kind: 'accepted'; state: DrawsBase; source: 'server' | 'device' } | { kind: 'prospect' } | { kind: 'unknown'; message: string };
+export type DrawsStanding =
+  | { kind: 'accepted'; state: DrawsBase; source: 'server' | 'device' }
+  | { kind: 'prospect' }
+  | { kind: 'unknown'; message: string; reason?: 'auth_required' | 'forbidden' | 'unreachable' };
 
 export async function readDrawsStanding(jobId: string, fetcher?: typeof fetch, storage = browserDrawsDraftStorage()): Promise<DrawsStanding> {
   const request = reloadRequestFor(jobId);
@@ -59,10 +89,17 @@ export async function readDrawsStanding(jobId: string, fetcher?: typeof fetch, s
   }
   // The job exists but its estimate is not accepted, or the API has never seen the job: either way there are no Draws.
   if (answer.error.code === 'estimate_not_accepted' || answer.error.code === 'unknown_job') return { kind: 'prospect' };
-  if (answer.error.code === 'server_unreachable' && loaded.status === 'loaded') {
+  if ((answer.error.code === 'server_unreachable' || answer.error.code === 'unauthorized') && loaded.status === 'loaded') {
     return { kind: 'accepted', state: loaded.record.base, source: 'device' };
   }
-  return { kind: 'unknown', message: answer.error.message };
+  const reason = answer.error.code === 'unauthorized'
+    ? 'auth_required'
+    : answer.error.code === 'forbidden' || answer.error.code === 'foreign_origin' || answer.error.code === 'auth_not_configured'
+      ? 'forbidden'
+      : answer.error.code === 'server_unreachable'
+        ? 'unreachable'
+        : undefined;
+  return { kind: 'unknown', message: answer.error.message, ...(reason ? { reason } : {}) };
 }
 
 /**

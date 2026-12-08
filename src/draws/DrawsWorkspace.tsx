@@ -18,7 +18,8 @@ import {
   type CustomerDrawCapabilities,
 } from './host-capabilities.ts';
 import { drawsBillingReads, drawsScreenHooks } from './http-transport.ts';
-import { useHostedSessionMode } from '../ui/HostedAuthGate.tsx';
+import { useHostedRuntimeStatus, useHostedSessionActions, useHostedSessionMode } from '../ui/HostedAuthGate.tsx';
+import { isHostedSyncPaused, subscribeHostedResume } from '../ui/hosted-session.ts';
 import { formatMoney, formatRate } from './model.ts';
 import {
   adoptNewerServer, canRunOnline, drawsDifferences, enqueue, localFromServer,
@@ -56,17 +57,28 @@ function editLabel(command: OfflineDrawCommand, base: DrawsBase) {
   return [draft, line, edit].filter(Boolean).join(' · ');
 }
 
-function ResolutionStrip({ record, check, choose }: {
+function ResolutionStrip({ record, check, choose, hostedAuthNeeded, onReenter }: {
   record: LocalDraws;
   check: () => void;
   choose: (action: DrawsQueueChoice) => void;
+  hostedAuthNeeded?: boolean;
+  onReenter?: () => void;
 }) {
   const [confirm, setConfirm] = useState<'send' | 'drop' | 'saved' | null>(null);
   const { conflict, refusal } = record;
   if (record.saveState === 'conflict' && !conflict) {
     return <section className="sync-panel is-conflict draws-sync no-print" aria-label="Draws have two versions">
-      <p className="sync-title">A revision was saved elsewhere. Reconnect to see the saved copy.</p>
-      <div className="sync-actions"><button type="button" className="button" onClick={check}>Check now</button></div>
+      <p className="sync-title">
+        {hostedAuthNeeded
+          ? 'A revision was saved elsewhere. Sign in with Cloudflare Access to see the saved copy.'
+          : 'A revision was saved elsewhere. Reconnect to see the saved copy.'}
+      </p>
+      <div className="sync-actions">
+        {hostedAuthNeeded && onReenter && (
+          <button type="button" className="button button-main" onClick={onReenter}>Sign in with Cloudflare Access</button>
+        )}
+        <button type="button" className="button" onClick={check}>Check now</button>
+      </div>
     </section>;
   }
   if (!conflict && !refusal) return null;
@@ -140,6 +152,8 @@ export function DrawsWorkspace(props: WorkspaceProps) {
 
 function OwnedDrawsWorkspace({ jobId, base, source, initialDrawId }: WorkspaceProps) {
   const sessionMode = useHostedSessionMode();
+  const hostedRuntime = useHostedRuntimeStatus();
+  const hostedActions = useHostedSessionActions();
   const [customerDrawCaps, setCustomerDrawCaps] = useState<CustomerDrawCapabilities>(() => initialCustomerDrawCapabilities(sessionMode));
   const customerDrawCapsRef = useRef(customerDrawCaps);
   customerDrawCapsRef.current = customerDrawCaps;
@@ -191,13 +205,18 @@ function OwnedDrawsWorkspace({ jobId, base, source, initialDrawId }: WorkspacePr
   useEffect(() => {
     const sync = createDrawsSyncController(jobId, { get: () => recordRef.current, set: setRecord }, transport);
     controller.current = sync;
-    const check = () => void sync.checkNow();
+    const check = () => {
+      if (isHostedSyncPaused()) return;
+      void sync.checkNow();
+    };
     const visible = () => { if (document.visibilityState === 'visible') check(); };
+    const unsubResume = subscribeHostedResume(() => void sync.checkNow());
     window.addEventListener('online', check);
     window.addEventListener('focus', check);
     document.addEventListener('visibilitychange', visible);
     return () => {
       sync.dispose();
+      unsubResume();
       controller.current = null;
       window.removeEventListener('online', check);
       window.removeEventListener('focus', check);
@@ -266,8 +285,20 @@ function OwnedDrawsWorkspace({ jobId, base, source, initialDrawId }: WorkspacePr
     return { ...next.base, book: shownBook(next) };
   };
 
+  const hostedAuthNeeded = hostedRuntime.kind === 'auth_required';
+  const hostedAuthAction = hostedAuthNeeded
+    ? { label: 'Sign in with Cloudflare Access', run: () => void hostedActions.reenter() }
+    : undefined;
   const choose = (action: DrawsQueueChoice) => void choices.chooseHuman(record, action, () => active.current);
-  const check = () => choose('check_now');
+  const check = () => {
+    if (isHostedSyncPaused()) {
+      void hostedActions.recheck().then(() => {
+        if (!isHostedSyncPaused()) choose('check_now');
+      });
+      return;
+    }
+    choose('check_now');
+  };
   const book = useMemo(() => shownBook(record), [record]);
   const resolutionKey = record.conflict?.serverRevision ?? record.refusal?.requestId ?? record.saveState;
   return <DrawsDeviceChoices value={devicePage ? choices : null}><DrawsScreen
@@ -286,8 +317,9 @@ function OwnedDrawsWorkspace({ jobId, base, source, initialDrawId }: WorkspacePr
     queuedCustomerPurchase={record.queue.map(({ command }) => command).find((command) => command.type === 'record_customer_draw')}
     customerDrawCapabilities={customerDrawCaps}
     device={{
-      status: drawsDeviceStatus(record, check, persistFailed),
-      panel: <ResolutionStrip key={resolutionKey} record={record} check={check} choose={choose} />,
+      status: drawsDeviceStatus(record, check, persistFailed, hostedAuthAction),
+      panel: <ResolutionStrip key={resolutionKey} record={record} check={check} choose={choose}
+        hostedAuthNeeded={hostedAuthNeeded} onReenter={() => void hostedActions.reenter()} />,
     }}
   /></DrawsDeviceChoices>;
 }

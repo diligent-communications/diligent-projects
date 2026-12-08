@@ -1,43 +1,146 @@
-import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { appAppearance } from '../theme/appearance.ts';
-import { probeHostedSession, type HostedSessionMode, type HostedSessionState } from './hosted-session.ts';
+import {
+  applyHostedSessionProbe,
+  consumeHostedReturnHash,
+  getHostedRuntimeStatus,
+  isHostedSyncPaused,
+  probeHostedSession,
+  recheckHostedSession,
+  reenterHostedAccess,
+  subscribeHostedRuntime,
+  type HostedRuntimeStatus,
+  type HostedSessionMode,
+  type HostedSessionState,
+} from './hosted-session.ts';
 import './hosted-auth-gate.css';
 
-export { probeHostedSession, type HostedSessionMode, type HostedSessionState };
+export { probeHostedSession, type HostedRuntimeStatus, type HostedSessionMode, type HostedSessionState };
+
+export type HostedSessionActions = {
+  reenter: () => Promise<void>;
+  recheck: () => Promise<HostedSessionState>;
+};
+
+const defaultActions: HostedSessionActions = {
+  reenter: () => reenterHostedAccess(),
+  recheck: () => recheckHostedSession(),
+};
 
 const HostedSessionModeContext = createContext<HostedSessionMode>('local');
+const HostedSessionActionsContext = createContext<HostedSessionActions>(defaultActions);
 
 export function useHostedSessionMode(): HostedSessionMode {
   return useContext(HostedSessionModeContext);
 }
 
-export function HostedAuthGate({ children, fetcher = fetch }: { children: ReactNode; fetcher?: typeof fetch }) {
+export function useHostedRuntimeStatus(): HostedRuntimeStatus {
+  return useSyncExternalStore(subscribeHostedRuntime, getHostedRuntimeStatus, getHostedRuntimeStatus);
+}
+
+export function useHostedSessionActions(): HostedSessionActions {
+  return useContext(HostedSessionActionsContext);
+}
+
+function restoreSavedReturnHash() {
+  if (typeof window === 'undefined') return;
+  const restored = consumeHostedReturnHash(window.location);
+  if (restored) window.location.hash = restored;
+}
+
+export function HostedAuthGate({
+  children,
+  fetcher = fetch,
+  onReenter,
+}: {
+  children: ReactNode;
+  fetcher?: typeof fetch;
+  onReenter?: () => Promise<void> | void;
+}) {
   const [state, setState] = useState<HostedSessionState>({ status: 'checking' });
 
-  const refresh = useCallback(async () => {
-    setState({ status: 'checking' });
-    const next = await probeHostedSession(fetcher);
-    setState(next);
-    if (next.status === 'open' && next.mode === 'cloudflare_access') {
+  const applyProbeResult = useCallback((next: HostedSessionState) => {
+    const runtime = applyHostedSessionProbe(next);
+    if (next.status === 'open' && next.mode === 'cloudflare_access' && runtime.kind === 'active') {
+      restoreSavedReturnHash();
       try {
         void appAppearance()?.revert();
       } catch {
         // Appearance may not be initialized in isolated tests.
       }
     }
+    setState(next);
+  }, []);
+
+  const refresh = useCallback(async () => {
+    setState({ status: 'checking' });
+    const next = await probeHostedSession(fetcher);
+    applyProbeResult(next);
+  }, [fetcher, applyProbeResult]);
+
+  const recheck = useCallback(async () => {
+    const next = await recheckHostedSession(fetcher);
+    if (next.status === 'open' && next.mode === 'cloudflare_access') {
+      setState(next);
+      try {
+        void appAppearance()?.revert();
+      } catch {
+        // Appearance may not be initialized in isolated tests.
+      }
+    }
+    return next;
   }, [fetcher]);
+
+  const reenter = useCallback(async () => {
+    if (onReenter) {
+      await onReenter();
+      return;
+    }
+    await reenterHostedAccess();
+  }, [onReenter]);
+
+  const actions = useMemo<HostedSessionActions>(() => ({ reenter, recheck }), [reenter, recheck]);
 
   useEffect(() => {
     let live = true;
     void probeHostedSession(fetcher).then((next) => {
       if (!live) return;
+      const runtime = applyHostedSessionProbe(next);
+      if (next.status === 'open' && next.mode === 'cloudflare_access' && runtime.kind === 'active') {
+        restoreSavedReturnHash();
+      }
       setState(next);
     });
     return () => { live = false; };
   }, [fetcher]);
 
+  // While open on a hosted origin (offline cold start or expired session), re-verify on reconnect or tab focus
+  // so pending draft sync resumes automatically once the same authenticated owner workspace is verified.
+  const openMode = state.status === 'open' ? state.mode : null;
+  useEffect(() => {
+    if (openMode === null || openMode === 'local') return undefined;
+    const maybeVerify = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      if (!isHostedSyncPaused()) return;
+      void recheck();
+    };
+    window.addEventListener('online', maybeVerify);
+    window.addEventListener('focus', maybeVerify);
+    document.addEventListener('visibilitychange', maybeVerify);
+    return () => {
+      window.removeEventListener('online', maybeVerify);
+      window.removeEventListener('focus', maybeVerify);
+      document.removeEventListener('visibilitychange', maybeVerify);
+    };
+  }, [openMode, recheck]);
+
   if (state.status === 'open') {
-    return <HostedSessionModeContext.Provider value={state.mode}>{children}</HostedSessionModeContext.Provider>;
+    return (
+      <HostedSessionActionsContext.Provider value={actions}>
+        <HostedSessionModeContext.Provider value={state.mode}>{children}</HostedSessionModeContext.Provider>
+      </HostedSessionActionsContext.Provider>
+    );
   }
 
   if (state.status === 'checking') {
@@ -81,7 +184,7 @@ export function HostedAuthGate({ children, fetcher = fetch }: { children: ReactN
         <p className="hosted-auth-copy">Sign in through Cloudflare Access to open your workspace.</p>
         {state.error && <p className="field-error" role="alert">{state.error}</p>}
         <div className="hosted-auth-actions">
-          <button type="button" className="button button-main" onClick={() => window.location.reload()}>
+          <button type="button" className="button button-main" onClick={() => void reenter()}>
             Continue with Cloudflare Access
           </button>
         </div>

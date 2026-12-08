@@ -444,6 +444,7 @@ test('Cloudflare Access auth, CSRF protection, write-once R2 documents, replay/c
       authenticated: true,
       mode: 'cloudflare_access',
       owner: { email: 'owner@synthetic.example' },
+      workspaceId: 'synthetic-test',
     });
     assert.equal(access.getFetchCount(), 1);
 
