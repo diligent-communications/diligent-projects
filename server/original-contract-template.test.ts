@@ -1221,3 +1221,98 @@ test('local HTTP API JSON body loads representative synthetic DOCX above Windows
   assert.equal(body.result?.template.templateSha256, sha(largeDocx));
   assert.equal(body.result?.template.state, 'verified');
 });
+
+test('F5 & F4 server boundary: paper.contract and contract.keep_paper refuse XML 1.0 illegal characters and >4,000-char values with zero writes, while preserving legal Unicode and 4,000-char inputs', (t) => {
+  const formPin = pinSyntheticNoticeForm(t);
+  const { directory, jobId, call, drawRevision, estimateRevision, packetDigest } = setupJob(t, { loadTerms: true });
+  const { docxBase64, pin } = syntheticOriginalContractTemplate();
+  ok(call('documents.load_form', { form: 'F625-030-000', bytesBase64: formPin.base64 }));
+  ok(call('documents.load_contract_template', { templateId: 'sample-remodel-contract-v1', pin, docxBase64 }));
+
+  const baseInputs = syntheticZeroAllowanceInputs();
+  const diskBefore = snapshotDataDir(directory);
+
+  // Regular Office paste characters & noncharacters invalid in XML 1.0 are refused on both paper.contract and contract.keep_paper.
+  for (const [label, badValue, expectedHex] of [
+    ['vertical tab', 'Scope\u000bLine 2', 'U+000B'],
+    ['form feed', 'Scope\u000cPage 2', 'U+000C'],
+    ['U+0001 control', 'Scope\u0001Ref', 'U+0001'],
+    ['U+FFFE noncharacter', 'Scope\ufffeRef', 'U+FFFE'],
+    ['lone surrogate', 'Scope\ud800Ref', 'U+D800'],
+  ] as const) {
+    const previewErr = refused(
+      call('paper.contract', {
+        jobId,
+        preview: true,
+        templateId: 'sample-remodel-contract-v1',
+        templateInputs: { ...baseInputs, 'scope.summary': badValue },
+        cancellationNoticeApplies: false,
+      }),
+      'template_text_unsupported',
+      422,
+    );
+    assert.ok(previewErr.message.includes(expectedHex), `${label}: expected ${expectedHex} in ${previewErr.message}`);
+    assert.match(previewErr.message, /scope\.summary|Scope reference/i);
+
+    const keepErr = refused(
+      call('contract.keep_paper', {
+        jobId,
+        baseRevision: drawRevision,
+        requestId: `keep-bad-xml-${expectedHex.replace('+', '-')}`,
+        estimateRevision,
+        packetDigest,
+        templateId: 'sample-remodel-contract-v1',
+        templateInputs: { ...baseInputs, 'scope.summary': badValue },
+        cancellationNoticeApplies: false,
+      }),
+      'template_text_unsupported',
+      422,
+    );
+    assert.ok(keepErr.message.includes(expectedHex), `${label} keep: expected ${expectedHex}`);
+  }
+
+  // 4,001 characters is refused (400 invalid_input), while 4,000 characters succeeds.
+  const tooLongErr = refused(
+    call('paper.contract', {
+      jobId,
+      preview: true,
+      templateId: 'sample-remodel-contract-v1',
+      templateInputs: { ...baseInputs, 'scope.summary': 'x'.repeat(4001) },
+      cancellationNoticeApplies: false,
+    }),
+    'invalid_input',
+    400,
+  );
+  assert.match(tooLongErr.message, /4,000/);
+
+  assert.deepEqual(snapshotDataDir(directory), diskBefore, 'Refusals must write zero files to disk');
+
+  // Supported synthetic input at exact 4,000 characters and with legal Unicode/whitespace/supplementary code points succeeds.
+  const unicodeValue = 'Café “North” — Tab\tLine\nTools 🔨 & Tile 𠮷 <ok>';
+  const unicodePreview = ok<{
+    originalTemplate: {
+      filledDocx: { bytesBase64: string; sha256: string } | null;
+      bindingDigest: string | null;
+      report: { resolvedValues: Record<string, string> };
+    };
+  }>(call('paper.contract', {
+    jobId,
+    preview: true,
+    templateId: 'sample-remodel-contract-v1',
+    templateInputs: { ...baseInputs, 'scope.summary': unicodeValue, 'client.contact': 'c'.repeat(4000) },
+    cancellationNoticeApplies: false,
+  }));
+  assert.ok(unicodePreview.originalTemplate.filledDocx, 'Legal Unicode + 4,000-char field must produce filled DOCX');
+  assert.match(unicodePreview.originalTemplate.bindingDigest ?? '', /^[0-9a-f]{64}$/);
+  assert.equal(unicodePreview.originalTemplate.report.resolvedValues['scope.summary'], unicodeValue);
+  assert.equal(unicodePreview.originalTemplate.report.resolvedValues['client.contact']?.length, 4000);
+
+  // Verify the produced DOCX contains the exact UTF-8 XML content cleanly.
+  const docxBytes = new Uint8Array(Buffer.from(unicodePreview.originalTemplate.filledDocx.bytesBase64, 'base64'));
+  const docPart = readDocxZip(docxBytes).find((part) => part.name === 'word/document.xml')!;
+  const docXml = new TextDecoder('utf-8', { fatal: true }).decode(extractZipPart(docPart, {
+    inflateRaw: (bytes, max) => new Uint8Array(inflateRawSync(bytes, max !== undefined ? { maxOutputLength: max } : undefined)),
+  }));
+  assert.ok(docXml.includes('Tools 🔨 &amp; Tile 𠮷 &lt;ok&gt;'));
+  assert.ok(docXml.includes('c'.repeat(4000)));
+});

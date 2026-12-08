@@ -335,6 +335,18 @@
   overflow-wrap: anywhere;
 }
 
+.contract-keep-field .input[aria-invalid="true"],
+.contract-template-entry .input[aria-invalid="true"] {
+  border-color: var(--theme-danger-edge);
+}
+
+.contract-template-entry-error {
+  color: var(--theme-danger-text);
+  font-size: var(--base-text-size-xs);
+  font-weight: var(--base-text-weight-semibold);
+  overflow-wrap: anywhere;
+}
+
 .contract-wording { white-space: pre-wrap; }
 .packet-sheet [data-packet="contract"] h3 { margin: 10px 0 4px; font-size: inherit; }
 [data-packet-view="contract"] :is(.packet-identity, .packet-running-head) { overflow-wrap: anywhere; }

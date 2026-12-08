@@ -1223,9 +1223,25 @@ function assertWellFormedXml(xml: string, partName: string): void {
     for (let i = 0; i < text.length; i += 1) {
       const ch = text[i]!;
       const code = text.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        assert.ok(
+          i + 1 < text.length && text.charCodeAt(i + 1) >= 0xdc00 && text.charCodeAt(i + 1) <= 0xdfff,
+          `${partName}: lone UTF-16 high surrogate U+${code.toString(16).toUpperCase().padStart(4, '0')}`,
+        );
+        i += 1;
+        continue;
+      }
       assert.ok(
-        code === 0x09 || code === 0x0a || code === 0x0d || code >= 0x20,
-        `${partName}: forbidden XML 1.0 control character U+${code.toString(16)}`,
+        !(code >= 0xdc00 && code <= 0xdfff),
+        `${partName}: lone UTF-16 low surrogate U+${code.toString(16).toUpperCase().padStart(4, '0')}`,
+      );
+      assert.ok(
+        code === 0x09
+          || code === 0x0a
+          || code === 0x0d
+          || (code >= 0x20 && code <= 0xd7ff)
+          || (code >= 0xe000 && code <= 0xfffd),
+        `${partName}: forbidden XML 1.0 character U+${code.toString(16).toUpperCase().padStart(4, '0')}`,
       );
       if (ch === '<') assert.fail(`${partName}: unescaped "<" in ${inAttr ? 'attribute' : 'text'}`);
       if (ch === '&') {
@@ -1666,4 +1682,105 @@ test('in-repo synthetic fixture DOCX and filled DOCX outputs are well-formed XML
   const filled = fillOriginalContractDocx(docxBytes, pin, report, docxCodecs);
   const filledParts = assertDocxXmlWellFormed(filled.docxBytes);
   assert.deepEqual(filledParts, rawParts);
+});
+
+test('F5: XML 1.0 validation refuses illegal control/noncharacter/surrogate code points before DOCX render and preserves legal Unicode and permitted whitespace verbatim', () => {
+  const { docxBytes, pin } = syntheticOriginalContractTemplate();
+  const { snapshot, accepted, proposal } = buildSyntheticEstimate({ categoriesCount: 1, allowancesCount: 0 });
+  const baseInputs = syntheticZeroAllowanceInputs();
+
+  const illegalCases: Array<{ label: string; sample: string; hex: string }> = [
+    { label: 'vertical tab (Office Shift+Enter)', sample: 'Scope line 1\u000bScope line 2', hex: 'U+000B' },
+    { label: 'form feed (Office page break)', sample: 'Scope line 1\u000cScope line 2', hex: 'U+000C' },
+    { label: 'SOH control character', sample: 'Scope\u0001ref', hex: 'U+0001' },
+    { label: 'NUL character', sample: 'Scope\u0000ref', hex: 'U+0000' },
+    { label: 'unit separator control character', sample: 'Scope\u001fref', hex: 'U+001F' },
+    { label: 'U+FFFE noncharacter', sample: 'Scope\uffferef', hex: 'U+FFFE' },
+    { label: 'U+FFFF noncharacter', sample: 'Scope\uffffref', hex: 'U+FFFF' },
+    { label: 'lone high surrogate', sample: 'Scope\ud800ref', hex: 'U+D800' },
+    { label: 'lone low surrogate', sample: 'Scope\udc00ref', hex: 'U+DC00' },
+  ];
+
+  for (const item of illegalCases) {
+    assert.throws(
+      () => resolveOriginalTemplatePlaces({
+        pin,
+        accepted,
+        acceptedSnapshot: snapshot,
+        proposal,
+        business: syntheticContractBusiness,
+        acceptedDate: '2026-12-05',
+        generationDate: '2026-12-05',
+        explicitInputs: { ...baseInputs, 'scope.summary': item.sample },
+        cancellationNoticeApplies: false,
+      }),
+      (error: unknown) => (
+        error instanceof OriginalTemplateError
+        && error.code === 'template_text_unsupported'
+        && error.message.includes(item.hex)
+      ),
+      `resolveOriginalTemplatePlaces must refuse ${item.label} (${item.hex})`,
+    );
+  }
+
+  // Also refuse illegal XML 1.0 characters in projectName and direct fillOriginalContractDocx calls.
+  assert.throws(
+    () => resolveOriginalTemplatePlaces({
+      pin,
+      accepted,
+      acceptedSnapshot: snapshot,
+      proposal,
+      business: syntheticContractBusiness,
+      acceptedDate: '2026-12-05',
+      generationDate: '2026-12-05',
+      projectName: 'Maple\u000bCourt',
+      explicitInputs: baseInputs,
+      cancellationNoticeApplies: false,
+    }),
+    (error: unknown) => error instanceof OriginalTemplateError && error.code === 'template_text_unsupported' && error.message.includes('U+000B'),
+  );
+
+  const validReport = resolveOriginalTemplatePlaces({
+    pin,
+    accepted,
+    acceptedSnapshot: snapshot,
+    proposal,
+    business: syntheticContractBusiness,
+    acceptedDate: '2026-12-05',
+    generationDate: '2026-12-05',
+    explicitInputs: baseInputs,
+    cancellationNoticeApplies: false,
+  });
+  const tamperedReport = {
+    ...validReport,
+    resolvedValues: { ...validReport.resolvedValues, 'scope.summary': 'Bypassed\u000bCheck' },
+  };
+  assert.throws(
+    () => fillOriginalContractDocx(docxBytes, pin, tamperedReport, docxCodecs),
+    (error: unknown) => error instanceof OriginalTemplateError && error.code === 'template_text_unsupported' && error.message.includes('U+000B'),
+    'fillOriginalContractDocx must refuse XML 1.0 illegal characters even if resolveOriginalTemplatePlaces is bypassed',
+  );
+
+  // Positive control: legal Unicode (accented Latin, curly quotes, em-dash, CJK, supplementary code points U+1F528 & U+20BB7),
+  // permitted whitespace (TAB, LF, CRLF), and XML specials (& < > ") are preserved verbatim and pass strict XML 1.0 parse.
+  const richScope = 'Café “North” — Phase\t1\nLine 2\r\nTools 🔨 & Tile 𠮷 <100%> "Quoted"';
+  const richReport = resolveOriginalTemplatePlaces({
+    pin,
+    accepted,
+    acceptedSnapshot: snapshot,
+    proposal,
+    business: syntheticContractBusiness,
+    acceptedDate: '2026-12-05',
+    generationDate: '2026-12-05',
+    explicitInputs: { ...baseInputs, 'scope.summary': richScope },
+    cancellationNoticeApplies: false,
+  });
+  assert.equal(richReport.customerReady, true, richReport.issues.join('; '));
+  assert.equal(richReport.resolvedValues['scope.summary'], richScope, 'Accepted value must not be altered or stripped');
+  const richFilled = fillOriginalContractDocx(docxBytes, pin, richReport, docxCodecs);
+  assertDocxXmlWellFormed(richFilled.docxBytes);
+  const richXml = readDocumentXml(richFilled.docxBytes);
+  assert.ok(richXml.includes('Café “North” — Phase\t1'), 'Permitted TAB and Unicode preserved verbatim');
+  assert.ok(richXml.includes('<w:br/>'), 'Permitted newlines converted to line breaks');
+  assert.ok(richXml.includes('Tools 🔨 &amp; Tile 𠮷 &lt;100%&gt; "Quoted"'), 'Supplementary code points preserved and XML specials escaped');
 });

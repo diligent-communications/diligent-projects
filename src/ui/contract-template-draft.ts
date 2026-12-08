@@ -1,10 +1,25 @@
 import {
+  maxContractProjectNameLength,
+  maxTemplateInputLength,
+} from '../documents/original-contract-template.ts';
+import {
   createDeviceStorage,
   selectDeviceStorage,
   type DeviceDraftStorage,
   type KeyValueStorage,
 } from '../offline/device-storage.ts';
 import type { InstalledContractTemplate } from './contract-transport.ts';
+
+export type ContractTemplateDraftRecovery = {
+  /** Explicit-input keys whose stored text exceeded the bounded storage cap and was bounded for persistence. */
+  oversizedFields: string[];
+  /** Explicit-input keys whose stored value was not a valid string (or exceeded entry count bounds) and were cleared. */
+  invalidFields: string[];
+  /** True when stored projectName was unreadable or exceeded the storage bound and was recovered. */
+  projectNameRecovered: boolean;
+  /** True when other stored draft metadata was unreadable and defaulted safely. */
+  metadataRecovered: boolean;
+};
 
 export type ContractTemplateDraftEntry = {
   templateId: string;
@@ -29,6 +44,8 @@ export type ContractTemplateDraftEntry = {
    */
   hadAttachedPdf: boolean;
   lastAttachedPdfName: string | null;
+  /** Present when stored fields exceeded bounds or had invalid types and were recovered without dropping the draft. */
+  recovery?: ContractTemplateDraftRecovery;
 };
 
 export type ContractTemplateJobDraft = {
@@ -48,8 +65,11 @@ export type TemplateDraftReviewNotice = {
 export type ContractTemplateDraftStorage = DeviceDraftStorage<ContractTemplateJobDraft>;
 
 const draftPrefix = 'projects.contract-template-draft.v1:';
-const maxEntryStringLength = 10_000;
+export const maxStoredEntryStringLength = 10_000;
 const maxTemplateInputEntries = 200;
+const maxTemplatesPerJob = 20;
+const maxRecordedRecoveryKeys = 20;
+const forbiddenKeys = new Set(['__proto__', 'constructor', 'prototype']);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -67,47 +87,175 @@ function parseNullableWholeNumber(value: unknown): number | null | undefined {
   return undefined;
 }
 
-function parseEntry(expectedTemplateId: string, raw: unknown): ContractTemplateDraftEntry | null {
-  if (!isRecord(raw)) return null;
-  if (typeof raw.templateId !== 'string' || !raw.templateId.trim() || raw.templateId !== expectedTemplateId) return null;
-  const acceptanceKey = parseNullableString(raw.acceptanceKey, 300);
-  const estimateRevision = parseNullableWholeNumber(raw.estimateRevision);
-  const packetDigest = parseNullableString(raw.packetDigest, 128);
-  const pinDigest = parseNullableString(raw.pinDigest, 128);
-  const projectName = parseNullableString(raw.projectName, 200);
-  const lastAttachedPdfName = parseNullableString(raw.lastAttachedPdfName, 300);
+function normalizeRecovery(recovery: ContractTemplateDraftRecovery | undefined): ContractTemplateDraftRecovery | undefined {
+  if (!recovery) return undefined;
+  const oversizedFields = [...new Set(recovery.oversizedFields.filter((key) => typeof key === 'string' && key.length > 0 && key.length <= 120))]
+    .slice(0, maxRecordedRecoveryKeys);
+  const invalidFields = [...new Set(recovery.invalidFields.filter((key) => typeof key === 'string' && key.length > 0 && key.length <= 120))]
+    .slice(0, maxRecordedRecoveryKeys);
   if (
-    acceptanceKey === undefined
-    || estimateRevision === undefined
-    || packetDigest === undefined
-    || pinDigest === undefined
-    || projectName === undefined
-    || lastAttachedPdfName === undefined
+    oversizedFields.length === 0
+    && invalidFields.length === 0
+    && !recovery.projectNameRecovered
+    && !recovery.metadataRecovered
   ) {
-    return null;
-  }
-  if (raw.cancellationNoticeApplies !== null && typeof raw.cancellationNoticeApplies !== 'boolean') return null;
-  if (typeof raw.hadAttachedPdf !== 'boolean') return null;
-  if (!isRecord(raw.templateInputs)) return null;
-  const keys = Object.keys(raw.templateInputs);
-  if (keys.length > maxTemplateInputEntries) return null;
-  const templateInputs: Record<string, string> = {};
-  for (const key of keys) {
-    const val = raw.templateInputs[key];
-    if (typeof val !== 'string' || val.length > maxEntryStringLength) return null;
-    templateInputs[key] = val;
+    return undefined;
   }
   return {
+    oversizedFields,
+    invalidFields,
+    projectNameRecovered: recovery.projectNameRecovered,
+    metadataRecovered: recovery.metadataRecovered,
+  };
+}
+
+function parseEntry(expectedTemplateId: string, raw: unknown): ContractTemplateDraftEntry {
+  const oversizedFields: string[] = [];
+  const invalidFields: string[] = [];
+  let projectNameRecovered = false;
+  let metadataRecovered = false;
+
+  if (!isRecord(raw)) {
+    return {
+      ...createContractTemplateDraftEntry({
+        templateId: expectedTemplateId,
+        acceptanceKey: null,
+        estimateRevision: null,
+        packetDigest: null,
+        pinDigest: null,
+      }),
+      recovery: {
+        oversizedFields: [],
+        invalidFields: [],
+        projectNameRecovered: false,
+        metadataRecovered: true,
+      },
+    };
+  }
+
+  const parsedAcceptanceKey = parseNullableString(raw.acceptanceKey, 300);
+  if (parsedAcceptanceKey === undefined) metadataRecovered = true;
+  const parsedEstimateRevision = parseNullableWholeNumber(raw.estimateRevision);
+  if (parsedEstimateRevision === undefined) metadataRecovered = true;
+  const parsedPacketDigest = parseNullableString(raw.packetDigest, 128);
+  if (parsedPacketDigest === undefined) metadataRecovered = true;
+  const parsedPinDigest = parseNullableString(raw.pinDigest, 128);
+  if (parsedPinDigest === undefined) metadataRecovered = true;
+
+  let projectName: string | null = null;
+  if (raw.projectName === null || raw.projectName === undefined) {
+    projectName = null;
+    if (raw.projectName === undefined) metadataRecovered = true;
+  } else if (typeof raw.projectName === 'string') {
+    if (raw.projectName.length > maxStoredEntryStringLength) {
+      // Bound strictly above the 200-char server limit so it remains visibly invalid & editable rather than silently passing.
+      projectName = raw.projectName.slice(0, maxStoredEntryStringLength);
+      projectNameRecovered = true;
+    } else {
+      projectName = raw.projectName;
+    }
+  } else {
+    projectName = null;
+    projectNameRecovered = true;
+  }
+
+  let cancellationNoticeApplies: boolean | null = null;
+  if (raw.cancellationNoticeApplies === null || typeof raw.cancellationNoticeApplies === 'boolean') {
+    cancellationNoticeApplies = raw.cancellationNoticeApplies;
+  } else {
+    metadataRecovered = true;
+  }
+
+  const hadAttachedPdf = typeof raw.hadAttachedPdf === 'boolean' ? raw.hadAttachedPdf : false;
+  if (typeof raw.hadAttachedPdf !== 'boolean') metadataRecovered = true;
+  const parsedPdfName = parseNullableString(raw.lastAttachedPdfName, 300);
+  const lastAttachedPdfName = hadAttachedPdf && parsedPdfName !== undefined ? parsedPdfName : null;
+
+  const templateInputs: Record<string, string> = {};
+  if (isRecord(raw.templateInputs)) {
+    let keptCount = 0;
+    for (const key of Object.keys(raw.templateInputs)) {
+      if (forbiddenKeys.has(key) || key.length === 0 || key.length > 120) {
+        metadataRecovered = true;
+        continue;
+      }
+      if (keptCount >= maxTemplateInputEntries) {
+        if (invalidFields.length < maxRecordedRecoveryKeys) invalidFields.push(key);
+        continue;
+      }
+      const val = raw.templateInputs[key];
+      if (typeof val !== 'string') {
+        if (invalidFields.length < maxRecordedRecoveryKeys) invalidFields.push(key);
+        continue;
+      }
+      if (val.length > maxStoredEntryStringLength) {
+        // Bound strictly above the 4,000-char server limit so the entry stays editable and cannot silently pass.
+        templateInputs[key] = val.slice(0, maxStoredEntryStringLength);
+        if (oversizedFields.length < maxRecordedRecoveryKeys) oversizedFields.push(key);
+      } else {
+        templateInputs[key] = val;
+      }
+      keptCount += 1;
+    }
+  } else {
+    metadataRecovered = true;
+  }
+
+  // Carry forward prior persisted recovery markers when still relevant (e.g. an oversized entry saved bounded before reload).
+  if (isRecord(raw.recovery)) {
+    if (Array.isArray(raw.recovery.oversizedFields)) {
+      for (const item of raw.recovery.oversizedFields) {
+        if (
+          typeof item === 'string'
+          && Object.hasOwn(templateInputs, item)
+          && templateInputs[item]!.length > maxTemplateInputLength
+          && !oversizedFields.includes(item)
+          && oversizedFields.length < maxRecordedRecoveryKeys
+        ) {
+          oversizedFields.push(item);
+        }
+      }
+    }
+    if (Array.isArray(raw.recovery.invalidFields)) {
+      for (const item of raw.recovery.invalidFields) {
+        if (
+          typeof item === 'string'
+          && item.length > 0
+          && item.length <= 120
+          && !invalidFields.includes(item)
+          && invalidFields.length < maxRecordedRecoveryKeys
+        ) {
+          invalidFields.push(item);
+        }
+      }
+    }
+    if (raw.recovery.projectNameRecovered === true && (projectName === null || projectName.length > maxContractProjectNameLength)) {
+      projectNameRecovered = true;
+    }
+    if (raw.recovery.metadataRecovered === true) {
+      metadataRecovered = true;
+    }
+  }
+
+  const recovery = normalizeRecovery({
+    oversizedFields,
+    invalidFields,
+    projectNameRecovered,
+    metadataRecovered,
+  });
+
+  return {
     templateId: expectedTemplateId,
-    acceptanceKey,
-    estimateRevision,
-    packetDigest,
-    pinDigest,
+    acceptanceKey: parsedAcceptanceKey ?? null,
+    estimateRevision: parsedEstimateRevision ?? null,
+    packetDigest: parsedPacketDigest ?? null,
+    pinDigest: parsedPinDigest ?? null,
     projectName,
     templateInputs,
-    cancellationNoticeApplies: raw.cancellationNoticeApplies,
-    hadAttachedPdf: raw.hadAttachedPdf,
+    cancellationNoticeApplies,
+    hadAttachedPdf,
     lastAttachedPdfName,
+    ...(recovery ? { recovery } : {}),
   };
 }
 
@@ -116,18 +264,27 @@ function parseJobDraft(jobId: string, value: unknown): ContractTemplateJobDraft 
   const rec = value.record;
   if (rec.jobId !== jobId) return null;
   if (typeof rec.selectedTemplateId !== 'string' || rec.selectedTemplateId.length > 120) return null;
-  if (!isRecord(rec.templates)) return null;
-  const templateKeys = Object.keys(rec.templates);
-  if (templateKeys.length > 20) return null;
+  const selectedTemplateId = rec.selectedTemplateId;
   const templates: Record<string, ContractTemplateDraftEntry> = {};
-  for (const templateId of templateKeys) {
-    const parsed = parseEntry(templateId, rec.templates[templateId]);
-    if (!parsed) return null;
-    templates[templateId] = parsed;
+
+  if (isRecord(rec.templates)) {
+    const rawKeys = Object.keys(rec.templates).filter((key) => !forbiddenKeys.has(key) && key.trim().length > 0 && key.length <= 120);
+    // Prioritize the actively selected template first so an oversized template map never evicts active selection intent.
+    const orderedKeys = selectedTemplateId && rawKeys.includes(selectedTemplateId)
+      ? [selectedTemplateId, ...rawKeys.filter((key) => key !== selectedTemplateId)]
+      : rawKeys;
+    for (const templateId of orderedKeys.slice(0, maxTemplatesPerJob)) {
+      templates[templateId] = parseEntry(templateId, rec.templates[templateId]);
+    }
   }
+
+  if (selectedTemplateId && !Object.hasOwn(templates, selectedTemplateId)) {
+    templates[selectedTemplateId] = parseEntry(selectedTemplateId, null);
+  }
+
   return {
     jobId,
-    selectedTemplateId: rec.selectedTemplateId,
+    selectedTemplateId,
     templates,
   };
 }
@@ -210,6 +367,59 @@ export function hasPersistableContractTemplateDraft(draft: ContractTemplateJobDr
   ));
 }
 
+function boundEntryForStorage(entry: ContractTemplateDraftEntry): ContractTemplateDraftEntry {
+  const oversizedFields = new Set(entry.recovery?.oversizedFields ?? []);
+  const invalidFields = [...(entry.recovery?.invalidFields ?? [])];
+  let projectNameRecovered = entry.recovery?.projectNameRecovered ?? false;
+  const metadataRecovered = entry.recovery?.metadataRecovered ?? false;
+
+  let projectName = entry.projectName;
+  if (typeof projectName === 'string' && projectName.length > maxStoredEntryStringLength) {
+    projectName = projectName.slice(0, maxStoredEntryStringLength);
+    projectNameRecovered = true;
+  }
+
+  const templateInputs: Record<string, string> = {};
+  let keptCount = 0;
+  for (const [key, val] of Object.entries(entry.templateInputs)) {
+    if (forbiddenKeys.has(key) || keptCount >= maxTemplateInputEntries) continue;
+    if (val.length > maxStoredEntryStringLength) {
+      templateInputs[key] = val.slice(0, maxStoredEntryStringLength);
+      oversizedFields.add(key);
+    } else {
+      templateInputs[key] = val;
+      if (val.length <= maxTemplateInputLength) oversizedFields.delete(key);
+    }
+    keptCount += 1;
+  }
+  for (const key of [...oversizedFields]) {
+    if (!Object.hasOwn(templateInputs, key) || templateInputs[key]!.length <= maxTemplateInputLength) {
+      oversizedFields.delete(key);
+    }
+  }
+
+  const recovery = normalizeRecovery({
+    oversizedFields: [...oversizedFields],
+    invalidFields,
+    projectNameRecovered,
+    metadataRecovered,
+  });
+
+  return {
+    templateId: entry.templateId,
+    acceptanceKey: entry.acceptanceKey,
+    estimateRevision: entry.estimateRevision,
+    packetDigest: entry.packetDigest,
+    pinDigest: entry.pinDigest,
+    projectName,
+    templateInputs,
+    cancellationNoticeApplies: entry.cancellationNoticeApplies,
+    hadAttachedPdf: entry.hadAttachedPdf,
+    lastAttachedPdfName: entry.lastAttachedPdfName,
+    ...(recovery ? { recovery } : {}),
+  };
+}
+
 export function saveContractTemplateJobDraft(
   storage: ContractTemplateDraftStorage,
   draft: ContractTemplateJobDraft,
@@ -218,7 +428,47 @@ export function saveContractTemplateJobDraft(
     storage.remove(draft.jobId);
     return;
   }
-  storage.save(draft);
+  const templates: Record<string, ContractTemplateDraftEntry> = {};
+  const keys = Object.keys(draft.templates);
+  const orderedKeys = draft.selectedTemplateId && keys.includes(draft.selectedTemplateId)
+    ? [draft.selectedTemplateId, ...keys.filter((key) => key !== draft.selectedTemplateId)]
+    : keys;
+  for (const templateId of orderedKeys.slice(0, maxTemplatesPerJob)) {
+    templates[templateId] = boundEntryForStorage(draft.templates[templateId]!);
+  }
+  storage.save({
+    jobId: draft.jobId,
+    selectedTemplateId: draft.selectedTemplateId,
+    templates,
+  });
+}
+
+export function formatContractTemplateRecoveryNotice(
+  recovery: ContractTemplateDraftRecovery | undefined,
+  labelForKey?: (key: string) => string,
+): string | null {
+  if (!recovery) return null;
+  const parts: string[] = [];
+  if (recovery.oversizedFields.length > 0) {
+    const names = recovery.oversizedFields.slice(0, 4).map((key) => labelForKey ? labelForKey(key) : key);
+    const more = recovery.oversizedFields.length > 4 ? ` and ${recovery.oversizedFields.length - 4} more` : '';
+    parts.push(
+      `Stored text for ${names.join(', ')}${more} exceeded the ${maxStoredEntryStringLength.toLocaleString('en-US')}-character draft storage limit and was bounded to ${maxStoredEntryStringLength.toLocaleString('en-US')} characters; shorten each entry to ${maxTemplateInputLength.toLocaleString('en-US')} characters or fewer.`,
+    );
+  }
+  if (recovery.invalidFields.length > 0) {
+    const names = recovery.invalidFields.slice(0, 4).map((key) => labelForKey ? labelForKey(key) : key);
+    const more = recovery.invalidFields.length > 4 ? ` and ${recovery.invalidFields.length - 4} more` : '';
+    parts.push(`Unreadable stored ${recovery.invalidFields.length === 1 ? 'value' : 'values'} for ${names.join(', ')}${more} could not be restored and ${recovery.invalidFields.length === 1 ? 'was' : 'were'} cleared.`);
+  }
+  if (recovery.projectNameRecovered) {
+    parts.push('Stored project name exceeded bounds or was unreadable and was recovered.');
+  }
+  if (recovery.metadataRecovered) {
+    parts.push('Some stored draft metadata was unreadable and reset safely.');
+  }
+  if (parts.length === 0) return null;
+  return `Your template selection and other entries were preserved. ${parts.join(' ')}`;
 }
 
 /**

@@ -332,6 +332,7 @@ export const contractWorkflow: Workflow = {
     template_token_not_found: 422,
     template_docx_invalid: 422,
     template_fill_incomplete: 422,
+    template_text_unsupported: 422,
     notice_form_unavailable: 409,
     estimate_not_accepted: 409,
     estimate_unlocked: 409,

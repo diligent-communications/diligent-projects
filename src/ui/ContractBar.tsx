@@ -1,6 +1,7 @@
 import { displayDate } from './display-date.ts';
 import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import type { ContractPaperReadiness } from '../documents/contract-paper.ts';
+import type { TemplateExplicitSuggestion } from '../documents/original-contract-template.ts';
 import { showDocument } from '../draws/draws-documents';
 import type { EstimateLockStatus } from '../draws/http-transport';
 import { readBillDocumentView } from '../draws/vendor-bills';
@@ -69,10 +70,17 @@ export type ContractTemplateControls = {
   templatesReadError?: string | null;
   draftReview?: TemplateDraftReviewNotice | null;
   onAcknowledgeDraftReview?: () => void;
+  draftRecoveryNotice?: string | null;
+  onDismissDraftRecovery?: () => void;
   onTemplateChange: (templateId: string) => void;
   templateInputs: Record<string, string>;
   onTemplateInputChange: (key: string, value: string) => void;
   onTemplateInputsCommit: () => void;
+  prefills?: readonly TemplateExplicitSuggestion[];
+  signingBlanksCount?: number;
+  inputErrors?: Readonly<Record<string, string>>;
+  projectNameError?: string | null;
+  validationSummaryError?: string | null;
   cancellationNoticeApplies: boolean | null;
   onCancellationNoticeChange: (value: boolean | null) => void;
   renderedPdfName: string | null;
@@ -117,10 +125,27 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signi
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState('');
   const [recording, setRecording] = useState<RecordAcceptance | null>(null);
+  const [inputsOpenOverride, setInputsOpenOverride] = useState<boolean | null>(null);
   const unconfirmed = useRef<UnconfirmedSigning | undefined>(undefined);
   const opener = useRef<HTMLButtonElement>(null);
   const alive = useRef(false);
   const working = useRef(false);
+
+  const templatePrefills = contractKeep?.template?.prefills ?? contractKeep?.template?.preview?.report.prefills ?? [];
+  const templateSigningBlanksCount = contractKeep?.template?.signingBlanksCount ?? contractKeep?.template?.preview?.report.signingBlanks.length ?? 0;
+  const templateInputErrors = contractKeep?.template?.inputErrors ?? {};
+  const templateErrorCount = Object.keys(templateInputErrors).length;
+  const hasTemplateFieldErrors = templateErrorCount > 0;
+  const prevHasTemplateFieldErrors = useRef(hasTemplateFieldErrors);
+
+  useEffect(() => {
+    if (hasTemplateFieldErrors && !prevHasTemplateFieldErrors.current) {
+      setInputsOpenOverride(true);
+    }
+    prevHasTemplateFieldErrors.current = hasTemplateFieldErrors;
+  }, [hasTemplateFieldErrors]);
+
+  const templateInputsOpen = inputsOpenOverride ?? hasTemplateFieldErrors;
 
   useEffect(() => {
     alive.current = true;
@@ -266,6 +291,7 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signi
               maxLength={200}
               value={contractKeep.projectName}
               placeholder={contractKeep.defaultProjectName}
+              aria-invalid={contractKeep.template?.projectNameError ? 'true' : undefined}
               disabled={contractKeep.busy}
               onChange={(event) => contractKeep.onProjectNameChange(event.target.value)}
               onBlur={contractKeep.onProjectNameCommit}
@@ -342,6 +368,32 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signi
           ) : null}
         </div>
       ) : null}
+      {!readOnlyHeld && contractKeep && !contractKeep.kept && !state?.signing && contractKeep.template?.draftRecoveryNotice ? (
+        <div
+          className="alert-strip is-attention contract-keep-alert"
+          role="alert"
+          data-contract-template-recovery=""
+        >
+          <p>{contractKeep.template.draftRecoveryNotice}</p>
+          {contractKeep.template.onDismissDraftRecovery ? (
+            <button
+              type="button"
+              className="button"
+              disabled={contractKeep.busy}
+              onClick={contractKeep.template.onDismissDraftRecovery}
+            >Dismiss</button>
+          ) : null}
+        </div>
+      ) : null}
+      {!readOnlyHeld && contractKeep && !contractKeep.kept && !state?.signing && contractKeep.template?.validationSummaryError ? (
+        <p
+          className="alert-strip is-danger contract-keep-alert"
+          role="alert"
+          data-contract-template-validation-error=""
+        >
+          {contractKeep.template.validationSummaryError}
+        </p>
+      ) : null}
       {!readOnlyHeld && contractKeep && !contractKeep.kept && !state?.signing && contractKeep.template?.selectedTemplateId && !contractKeep.template.selectionIssue ? (
         <div className="contract-template-bar" data-contract-template-controls="">
           <div className="contract-template-row">
@@ -412,14 +464,22 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signi
               {contractKeep.template.renderedPdfPageCount > 0 ? ` (${contractKeep.template.renderedPdfPageCount} pages)` : ''} — not verified against filled DOCX; cannot be kept or signed.
             </p>
           ) : null}
-          {contractKeep.template.preview ? (
-            <details className="contract-template-inputs" data-contract-template-inputs="">
+          {templatePrefills.length > 0 ? (
+            <details
+              className="contract-template-inputs"
+              data-contract-template-inputs=""
+              open={templateInputsOpen}
+              onToggle={(event) => setInputsOpenOverride(event.currentTarget.open)}
+            >
               <summary>
-                Explicit template entries ({contractKeep.template.preview.report.prefills.length - contractKeep.template.preview.report.missingExplicitInputs.length} of {contractKeep.template.preview.report.prefills.length} confirmed · {contractKeep.template.preview.report.signingBlanks.length} signing blanks)
+                {contractKeep.template.preview
+                  ? `Explicit template entries (${contractKeep.template.preview.report.prefills.length - contractKeep.template.preview.report.missingExplicitInputs.length} of ${contractKeep.template.preview.report.prefills.length} confirmed · ${templateSigningBlanksCount} signing blanks)`
+                  : `Explicit template entries (${templatePrefills.filter((item) => (contractKeep.template!.templateInputs[item.key]?.trim().length ?? 0) > 0 && !templateInputErrors[item.key]).length} of ${templatePrefills.length} entered · ${templateSigningBlanksCount} signing blanks${templateErrorCount > 0 ? ` · ${templateErrorCount} ${templateErrorCount === 1 ? 'entry needs' : 'entries need'} attention` : ''})`}
               </summary>
               <div className="contract-template-grid">
-                {contractKeep.template.preview.report.prefills.map((item) => {
+                {templatePrefills.map((item) => {
                   const currentValue = contractKeep.template!.templateInputs[item.key] ?? '';
+                  const fieldError = templateInputErrors[item.key] ?? null;
                   return (
                     <label key={item.key} className="contract-template-entry">
                       <span className="contract-template-key">{item.label ?? item.key}</span>
@@ -428,10 +488,24 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signi
                         type="text"
                         value={currentValue}
                         placeholder={item.suggestion ?? item.note}
+                        aria-invalid={fieldError ? 'true' : undefined}
                         disabled={contractKeep.busy}
                         onChange={(event) => contractKeep.template?.onTemplateInputChange(item.key, event.target.value)}
                         onBlur={contractKeep.template?.onTemplateInputsCommit}
+                        onKeyDown={(event) => {
+                          if (event.key === 'Enter') {
+                            event.preventDefault();
+                            contractKeep.template?.onTemplateInputsCommit();
+                          }
+                        }}
                       />
+                      {fieldError ? (
+                        <span
+                          className="contract-template-entry-error"
+                          role="alert"
+                          data-contract-template-input-error={item.key}
+                        >{fieldError}</span>
+                      ) : null}
                       <span className="contract-keep-note">{item.note}</span>
                     </label>
                   );

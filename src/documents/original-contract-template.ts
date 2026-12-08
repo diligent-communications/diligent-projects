@@ -36,6 +36,130 @@ import type { ProposalPaperDocument } from './proposal-paper.ts';
 
 export const originalContractPinSchema = 'original-contract-pin/v1' as const;
 export const originalContractBindingSchema = 'original-contract-binding/v1' as const;
+/** Maximum character length supported for each operator-entered explicit template input field. */
+export const maxTemplateInputLength = 4000;
+/** Maximum character length supported for an unkept contract project name. */
+export const maxContractProjectNameLength = 200;
+
+export type InvalidXml10Char = {
+  codePoint: number;
+  unicode: string;
+  index: number;
+  label: string;
+};
+
+function describeInvalidXml10CodePoint(codePoint: number): string {
+  switch (codePoint) {
+    case 0x00: return 'null character';
+    case 0x0b: return 'vertical tab';
+    case 0x0c: return 'form feed';
+    default:
+      if (codePoint >= 0xd800 && codePoint <= 0xdfff) return 'unpaired surrogate';
+      if (codePoint === 0xfffe || codePoint === 0xffff) return 'noncharacter';
+      if (codePoint < 0x20) return 'control character';
+      return 'character';
+  }
+}
+
+/**
+ * Find the first character outside the XML 1.0 (Fifth Edition) Char production:
+ * `#x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]`.
+ * Legal Unicode (including valid UTF-16 surrogate pairs for supplementary code points) and
+ * permitted whitespace (TAB, LF, CR) are preserved untouched.
+ */
+export function findInvalidXml10Char(value: string): InvalidXml10Char | null {
+  for (let i = 0; i < value.length; i += 1) {
+    const unit = value.charCodeAt(i);
+    if (unit >= 0xd800 && unit <= 0xdbff) {
+      if (i + 1 < value.length) {
+        const low = value.charCodeAt(i + 1);
+        if (low >= 0xdc00 && low <= 0xdfff) {
+          i += 1;
+          continue;
+        }
+      }
+      return {
+        codePoint: unit,
+        unicode: `U+${unit.toString(16).toUpperCase().padStart(4, '0')}`,
+        index: i,
+        label: describeInvalidXml10CodePoint(unit),
+      };
+    }
+    if (unit >= 0xdc00 && unit <= 0xdfff) {
+      return {
+        codePoint: unit,
+        unicode: `U+${unit.toString(16).toUpperCase().padStart(4, '0')}`,
+        index: i,
+        label: describeInvalidXml10CodePoint(unit),
+      };
+    }
+    const legal =
+      unit === 0x09
+      || unit === 0x0a
+      || unit === 0x0d
+      || (unit >= 0x20 && unit <= 0xd7ff)
+      || (unit >= 0xe000 && unit <= 0xfffd);
+    if (!legal) {
+      return {
+        codePoint: unit,
+        unicode: `U+${unit.toString(16).toUpperCase().padStart(4, '0')}`,
+        index: i,
+        label: describeInvalidXml10CodePoint(unit),
+      };
+    }
+  }
+  return null;
+}
+
+export type TemplateInputValidationIssue =
+  | {
+      kind: 'too_long';
+      field: string;
+      length: number;
+      maxLength: number;
+      message: string;
+    }
+  | {
+      kind: 'invalid_xml_char';
+      field: string;
+      codePoint: number;
+      unicode: string;
+      index: number;
+      label: string;
+      message: string;
+    };
+
+/** Shared validation for editable original-template text fields (4,000-character limit and XML 1.0 validity). */
+export function validateTemplateInputValue(
+  key: string,
+  value: string,
+  options?: { fieldLabel?: string; maxLength?: number },
+): TemplateInputValidationIssue | null {
+  const maxLength = options?.maxLength ?? maxTemplateInputLength;
+  const display = options?.fieldLabel ?? `templateInputs.${key}`;
+  if (value.length > maxLength) {
+    return {
+      kind: 'too_long',
+      field: key,
+      length: value.length,
+      maxLength,
+      message: `${display} exceeds the ${maxLength.toLocaleString('en-US')}-character limit (${value.length.toLocaleString('en-US')} / ${maxLength.toLocaleString('en-US')}). Shorten this entry to update the preview.`,
+    };
+  }
+  const invalid = findInvalidXml10Char(value);
+  if (invalid) {
+    return {
+      kind: 'invalid_xml_char',
+      field: key,
+      codePoint: invalid.codePoint,
+      unicode: invalid.unicode,
+      index: invalid.index,
+      label: invalid.label,
+      message: `${display} contains an XML 1.0-incompatible ${invalid.label} (${invalid.unicode}). Remove or replace it to update the preview.`,
+    };
+  }
+  return null;
+}
 
 export type TemplateFieldClass = 'app_value' | 'calculated' | 'explicit_input' | 'blank_until_signing';
 export type TemplateRepeatGroup = 'sov' | 'allowance';
@@ -181,6 +305,7 @@ export type OriginalTemplateErrorCode =
   | 'template_token_not_found'
   | 'template_docx_invalid'
   | 'template_fill_incomplete'
+  | 'template_text_unsupported'
   | 'accepted_revision_unavailable'
   | 'cost_plus_cap_unsupported'
   | 'mixed_pricing_unsupported'
@@ -2168,8 +2293,34 @@ export function resolveOriginalTemplatePlaces(input: ResolveOriginalTemplateInpu
   const resolvedValues: Record<string, string> = {};
   const lockedSourceKeys = new Set<string>();
   const setValue = (key: string, value: string) => {
+    const invalid = findInvalidXml10Char(value);
+    if (invalid) {
+      const label = fieldByKey.get(key)?.[0]?.label;
+      const display = label ? `${label} (${key})` : key;
+      throw new OriginalTemplateError(
+        'template_text_unsupported',
+        `${display} contains an XML 1.0-incompatible ${invalid.label} (${invalid.unicode}). Remove or replace it before generating the DOCX.`,
+        { key, codePoint: invalid.codePoint, unicode: invalid.unicode, index: invalid.index },
+      );
+    }
     resolvedValues[key] = value;
   };
+
+  if (typeof input.projectName === 'string') {
+    const invalidProjectName = findInvalidXml10Char(input.projectName);
+    if (invalidProjectName) {
+      throw new OriginalTemplateError(
+        'template_text_unsupported',
+        `Project name contains an XML 1.0-incompatible ${invalidProjectName.label} (${invalidProjectName.unicode}). Remove or replace it before generating the DOCX.`,
+        {
+          field: 'projectName',
+          codePoint: invalidProjectName.codePoint,
+          unicode: invalidProjectName.unicode,
+          index: invalidProjectName.index,
+        },
+      );
+    }
+  }
 
   // Collect ALL locked source keys (non-repeating, sample repeating, AND cloned overflow repeating rows)
   // so an operator can never override source-verified revision, price, or direct-cost fields on any row.
@@ -2195,7 +2346,8 @@ export function resolveOriginalTemplatePlaces(input: ResolveOriginalTemplateInpu
     }
   }
 
-  // Fail closed if caller-typed explicitInputs attempts to override any source-bound app_value or calculated key.
+  // Fail closed if caller-typed explicitInputs attempts to override any source-bound app_value or calculated key,
+  // or carries characters outside XML 1.0 before any DOCX can be offered.
   for (const [key, raw] of Object.entries(explicitInputs)) {
     if (lockedSourceKeys.has(key) && typeof raw === 'string' && raw.trim().length > 0) {
       throw new OriginalTemplateError(
@@ -2203,6 +2355,24 @@ export function resolveOriginalTemplatePlaces(input: ResolveOriginalTemplateInpu
         `Typed input "${key}" cannot override a source-bound accepted revision, price, direct-cost budget, or business registration field.`,
         { key },
       );
+    }
+    if (typeof raw === 'string') {
+      const invalid = findInvalidXml10Char(raw);
+      if (invalid) {
+        const label = fieldByKey.get(key)?.[0]?.label;
+        const display = label ? `${label} (templateInputs.${key})` : `templateInputs.${key}`;
+        throw new OriginalTemplateError(
+          'template_text_unsupported',
+          `${display} contains an XML 1.0-incompatible ${invalid.label} (${invalid.unicode}). Remove or replace it before generating the DOCX.`,
+          {
+            field: `templateInputs.${key}`,
+            key,
+            codePoint: invalid.codePoint,
+            unicode: invalid.unicode,
+            index: invalid.index,
+          },
+        );
+      }
     }
   }
 
@@ -2525,6 +2695,14 @@ export function resolveOriginalTemplatePlaces(input: ResolveOriginalTemplateInpu
 type Span = { start: number; end: number };
 
 function escapeXml(value: string): string {
+  const invalid = findInvalidXml10Char(value);
+  if (invalid) {
+    throw new OriginalTemplateError(
+      'template_text_unsupported',
+      `Document text contains an XML 1.0-incompatible ${invalid.label} (${invalid.unicode}). Remove or replace it before generating the DOCX.`,
+      { codePoint: invalid.codePoint, unicode: invalid.unicode, index: invalid.index },
+    );
+  }
   return value
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')

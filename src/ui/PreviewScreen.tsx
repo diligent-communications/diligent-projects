@@ -18,12 +18,21 @@ import {
   type InstalledContractTemplate,
 } from './contract-transport';
 import {
+  maxContractProjectNameLength,
+  maxTemplateInputLength,
+  validateTemplateInputValue,
+  type TemplateExplicitSuggestion,
+} from '../documents/original-contract-template.ts';
+import {
   browserContractTemplateDraftStorage,
   contractTemplateDraftReview,
   createContractTemplateDraftEntry,
   emptyContractTemplateJobDraft,
+  formatContractTemplateRecoveryNotice,
   loadContractTemplateJobDraft,
+  maxStoredEntryStringLength,
   saveContractTemplateJobDraft,
+  type ContractTemplateDraftRecovery,
   type ContractTemplateDraftStorage,
   type ContractTemplateJobDraft,
 } from './contract-template-draft.ts';
@@ -56,6 +65,27 @@ const contractCompositionFallbackCodes = new Set([
   'cost_plus_allowances_unsupported',
   'cost_plus_fee_ambiguous',
 ]);
+
+/** Server validation refusals that depend on operator-editable inputs and must not repeat-loop on focus until edited. */
+const templateValidationRefusalCodes = new Set([
+  'invalid_input',
+  'template_text_unsupported',
+  'reconciliation_mismatch',
+  'contract_text_unsupported',
+]);
+
+function pruneRecovery(recovery: ContractTemplateDraftRecovery | undefined): ContractTemplateDraftRecovery | undefined {
+  if (!recovery) return undefined;
+  if (
+    recovery.oversizedFields.length === 0
+    && recovery.invalidFields.length === 0
+    && !recovery.projectNameRecovered
+    && !recovery.metadataRecovered
+  ) {
+    return undefined;
+  }
+  return recovery;
+}
 
 export type TemplateSelectionResolution =
   | { kind: 'standard' }
@@ -202,6 +232,13 @@ export function PreviewScreen({
     expectedContractSha: string | null;
     file: ContractPaperPreviewFile;
   } | null>(null);
+  const [templateSchemaCache, setTemplateSchemaCache] = useState<{
+    acceptanceKey: string;
+    templateId: string;
+    pinDigest: string;
+    prefills: readonly TemplateExplicitSuggestion[];
+    signingBlanksCount: number;
+  } | null>(null);
   const [keepBusy, setKeepBusy] = useState(false);
   const [keepError, setKeepError] = useState<{ key: string; message: string; retryable: boolean } | null>(null);
   const keepRequestRef = useRef<{ key: string; projectName: string; requestId: string } | null>(null);
@@ -242,6 +279,7 @@ export function PreviewScreen({
     setProjectNameEdit(null);
     setPreviewProjectName(null);
     setKeepError(null);
+    setTemplateSchemaCache(null);
     keepRequestRef.current = null;
     const loaded = loadContractTemplateJobDraft(draftStorage, jobId);
     jobDraftRef.current = loaded;
@@ -367,6 +405,64 @@ export function PreviewScreen({
         : currentTemplateInputs)
     : {};
   const activeCancellationApplies = activeTemplateEntry?.cancellationNoticeApplies ?? null;
+  const cachedTemplateSchema = templateSchemaCache
+    && templateSchemaCache.acceptanceKey === acceptanceKey
+    && templateSchemaCache.templateId === activeTemplateId
+    && templateSchemaCache.pinDigest === activeTemplatePinDigest
+    ? templateSchemaCache
+    : null;
+  const labelByTemplateKey = new Map<string, string>(
+    (cachedTemplateSchema?.prefills ?? []).map((item) => [item.key, item.label ?? item.key] as const),
+  );
+  const labelForTemplateKey = (key: string) => labelByTemplateKey.get(key) ?? key;
+  const projectNameValidationIssue = !keptContract && requestedTemplateId
+    ? validateTemplateInputValue('projectName', currentProjectName, {
+        fieldLabel: 'Project name',
+        maxLength: maxContractProjectNameLength,
+      })
+    : null;
+  const projectNameValidationError = projectNameValidationIssue?.message ?? null;
+  const localTemplateInputErrors: Record<string, string> = {};
+  if (!keptContract && requestedTemplateId) {
+    for (const [key, val] of Object.entries(currentTemplateInputs)) {
+      const issue = validateTemplateInputValue(key, val, { fieldLabel: labelForTemplateKey(key) });
+      if (!issue) continue;
+      if (issue.kind === 'too_long' && activeTemplateEntry?.recovery?.oversizedFields.includes(key)) {
+        localTemplateInputErrors[key] = `${labelForTemplateKey(key)} exceeded the ${maxStoredEntryStringLength.toLocaleString('en-US')}-character draft storage limit and was bounded to ${val.length.toLocaleString('en-US')} / ${maxTemplateInputLength.toLocaleString('en-US')} characters. Shorten this entry to ${maxTemplateInputLength.toLocaleString('en-US')} characters or fewer to update the preview.`;
+      } else if (issue.kind === 'too_long' && val.length > maxStoredEntryStringLength) {
+        localTemplateInputErrors[key] = `${issue.message} Draft storage keeps up to ${maxStoredEntryStringLength.toLocaleString('en-US')} characters per field across reload.`;
+      } else {
+        localTemplateInputErrors[key] = issue.message;
+      }
+    }
+  }
+  const hasLocalTemplateInputErrors = projectNameValidationError !== null || Object.keys(localTemplateInputErrors).length > 0;
+  const committedProjectNameIssue = !keptContract && requestedTemplateId
+    ? validateTemplateInputValue('projectName', activePreviewProjectName, {
+        fieldLabel: 'Project name',
+        maxLength: maxContractProjectNameLength,
+      })
+    : null;
+  const hasCommittedTemplateInputErrors = Boolean(
+    !keptContract
+    && requestedTemplateId
+    && (
+      committedProjectNameIssue !== null
+      || Object.entries(activeTemplateInputs).some(([key, val]) => validateTemplateInputValue(key, val) !== null)
+    ),
+  );
+  const validationSummaryMessages = [
+    ...(projectNameValidationError ? [projectNameValidationError] : []),
+    ...Object.values(localTemplateInputErrors),
+  ];
+  const validationSummaryError = validationSummaryMessages.length > 0
+    ? (validationSummaryMessages.length === 1
+        ? validationSummaryMessages[0]!
+        : `${validationSummaryMessages.length} template entries need correction before updating the preview: ${validationSummaryMessages[0]}`)
+    : null;
+  const draftRecoveryNotice = composedContract && !keptContract && requestedTemplateId
+    ? formatContractTemplateRecoveryNotice(activeTemplateEntry?.recovery, labelForTemplateKey)
+    : null;
   const currentTemplateIdentityKey = activeTemplateId
     ? templateAttachmentIdentityKey({
         acceptanceKey,
@@ -384,6 +480,8 @@ export function PreviewScreen({
   const rawActiveRenderedPdf = renderedPdf
     && !templateBlocked
     && !templateLoading
+    && !hasLocalTemplateInputErrors
+    && !hasCommittedTemplateInputErrors
     && renderedPdf.key === acceptanceKey
     && renderedPdf.identityKey === currentTemplateIdentityKey
     && (!currentServerBindingDigest || renderedPdf.bindingDigest === currentServerBindingDigest)
@@ -400,6 +498,18 @@ export function PreviewScreen({
     : null;
   const draftNeedsReviewConfirmation = draftReview?.kind === 'acceptance_changed' || draftReview?.kind === 'template_changed';
   const activeRenderedPdf = draftNeedsReviewConfirmation ? null : rawActiveRenderedPdf;
+  const templateSchemaOnlyFetch = Boolean(
+    !keptContract
+    && activeTemplateId
+    && hasCommittedTemplateInputErrors
+    && !cachedTemplateSchema,
+  );
+  const skipServerFetchForLocalErrors = Boolean(
+    !keptContract
+    && activeTemplateId
+    && hasCommittedTemplateInputErrors
+    && cachedTemplateSchema,
+  );
   const templateQueryKey = activeTemplateId
     ? templatePreviewQueryKey({
         templateId: activeTemplateId,
@@ -428,6 +538,8 @@ export function PreviewScreen({
       && (
         templateBlocked
         || templateLoading
+        || hasLocalTemplateInputErrors
+        || hasCommittedTemplateInputErrors
         || draftNeedsReviewConfirmation
         || renderedPdf.key !== acceptanceKey
         || renderedPdf.identityKey !== currentTemplateIdentityKey
@@ -436,7 +548,10 @@ export function PreviewScreen({
     ) {
       setRenderedPdf(null);
     }
-  }, [renderedPdf, templateBlocked, templateLoading, draftNeedsReviewConfirmation, acceptanceKey, currentTemplateIdentityKey, currentServerBindingDigest]);
+  }, [
+    renderedPdf, templateBlocked, templateLoading, hasLocalTemplateInputErrors, hasCommittedTemplateInputErrors,
+    draftNeedsReviewConfirmation, acceptanceKey, currentTemplateIdentityKey, currentServerBindingDigest,
+  ]);
 
   useEffect(() => {
     if (!composedContract || keptContract) return;
@@ -462,41 +577,76 @@ export function PreviewScreen({
     ));
   }, [jobId, revision, lock?.locked, expectedKeptSha, acceptanceKey, expectedContractSha]);
 
-  const requestedPreviewKey = keptContract ? '' : `${activePreviewProjectName}::${templateQueryKey}`;
-  const contractChecked = Boolean(
-    currentVisit
+  const requestedPreviewKey = keptContract
+    ? ''
+    : templateSchemaOnlyFetch
+      ? `schema-only::${activeTemplateId}::${activeTemplatePinDigest}`
+      : `${activePreviewProjectName}::${templateQueryKey}`;
+  const isPinnedValidationRefusal = Boolean(
+    !keptContract
     && contractPaperState
-    && contractPaperState.visitKey === currentVisit.key
+    && contractPaperState.error
+    && contractPaperState.code
+    && templateValidationRefusalCodes.has(contractPaperState.code)
     && contractPaperState.acceptanceKey === acceptanceKey
     && contractPaperState.expectedContractSha === expectedContractSha
-    && (keptContract || contractPaperState.requestedProjectName === requestedPreviewKey),
+    && contractPaperState.requestedProjectName === requestedPreviewKey,
+  );
+  const contractChecked = Boolean(
+    skipServerFetchForLocalErrors
+    || isPinnedValidationRefusal
+    || (
+      currentVisit
+      && contractPaperState
+      && contractPaperState.visitKey === currentVisit.key
+      && contractPaperState.acceptanceKey === acceptanceKey
+      && contractPaperState.expectedContractSha === expectedContractSha
+      && (keptContract || contractPaperState.requestedProjectName === requestedPreviewKey)
+    ),
   );
 
   useEffect(() => {
-    if (!composedContract || !standingReadyForUnkeptDraft || !currentVisit || !visitSettled || revision === null || !expectedDigest || !expectedKeptSha || (!keptContract && (templateBlocked || templateLoading)) || contractChecked) return;
+    if (
+      !composedContract
+      || !standingReadyForUnkeptDraft
+      || !currentVisit
+      || !visitSettled
+      || revision === null
+      || !expectedDigest
+      || !expectedKeptSha
+      || (!keptContract && (templateBlocked || templateLoading || skipServerFetchForLocalErrors))
+      || contractChecked
+    ) return;
     let live = true;
     const requestedProjectName = requestedPreviewKey;
     const input = keptContract
       ? { jobId, revision, packetDigest: expectedDigest }
-      : {
-          jobId,
-          revision,
-          packetDigest: expectedDigest,
-          ...(activePreviewProjectName.trim() ? { projectName: activePreviewProjectName } : {}),
-          ...(activeTemplateId
-            ? {
-                templateId: activeTemplateId,
-                ...(Object.keys(activeTemplateInputs).length ? { templateInputs: activeTemplateInputs } : {}),
-                ...(activeCancellationApplies !== null ? { cancellationNoticeApplies: activeCancellationApplies } : {}),
-                ...(activeRenderedPdf
-                  ? {
-                      renderedAgreementPdfBase64: activeRenderedPdf.base64,
-                      renderedAgreementBindingDigest: activeRenderedPdf.bindingDigest,
-                    }
-                  : {}),
-              }
-            : {}),
-        };
+      : templateSchemaOnlyFetch
+        ? {
+            jobId,
+            revision,
+            packetDigest: expectedDigest,
+            templateId: activeTemplateId,
+          }
+        : {
+            jobId,
+            revision,
+            packetDigest: expectedDigest,
+            ...(activePreviewProjectName.trim() ? { projectName: activePreviewProjectName } : {}),
+            ...(activeTemplateId
+              ? {
+                  templateId: activeTemplateId,
+                  ...(Object.keys(activeTemplateInputs).length ? { templateInputs: activeTemplateInputs } : {}),
+                  ...(activeCancellationApplies !== null ? { cancellationNoticeApplies: activeCancellationApplies } : {}),
+                  ...(activeRenderedPdf
+                    ? {
+                        renderedAgreementPdfBase64: activeRenderedPdf.base64,
+                        renderedAgreementBindingDigest: activeRenderedPdf.bindingDigest,
+                      }
+                    : {}),
+                }
+              : {}),
+          };
     void readContractPaper(input).then((result) => {
       if (!live || !isCurrent(record)) return;
       let file: ContractPaperPreviewFile | null = null;
@@ -524,7 +674,7 @@ export function PreviewScreen({
         result.file.packetDigest !== expectedDigest ||
         result.file.currentAcceptance !== true ||
         result.file.proposalSha256 !== expectedKeptSha ||
-        (activeRenderedPdf && (
+        (!templateSchemaOnlyFetch && activeRenderedPdf && (
           result.file.originalTemplate?.renderedPdfSha256 !== activeRenderedPdf.sha256
           || result.file.originalTemplate?.bindingDigest !== activeRenderedPdf.bindingDigest
         ))
@@ -543,15 +693,26 @@ export function PreviewScreen({
         code,
       });
       if (file) {
-        setLastContractPaper({ acceptanceKey, expectedContractSha, file });
+        if (!templateSchemaOnlyFetch) {
+          setLastContractPaper({ acceptanceKey, expectedContractSha, file });
+        }
+        if (file.originalTemplate) {
+          setTemplateSchemaCache({
+            acceptanceKey,
+            templateId: file.originalTemplate.templateId,
+            pinDigest: file.originalTemplate.pinDigest,
+            prefills: file.originalTemplate.report.prefills,
+            signingBlanksCount: file.originalTemplate.report.signingBlanks.length,
+          });
+        }
       }
     });
     return () => { live = false; };
   }, [
     composedContract, standingReadyForUnkeptDraft, currentVisit, visitSettled, revision, expectedDigest, expectedKeptSha,
     expectedContractSha, keptContract, acceptanceKey, activePreviewProjectName, requestedPreviewKey, templateBlocked,
-    activeTemplateId, activeTemplateInputs, activeCancellationApplies, activeRenderedPdf, contractChecked,
-    jobId, record, isCurrent,
+    templateLoading, skipServerFetchForLocalErrors, templateSchemaOnlyFetch, activeTemplateId, activeTemplateInputs,
+    activeCancellationApplies, activeRenderedPdf, contractChecked, jobId, record, isCurrent,
   ]);
 
   useEffect(() => {
@@ -657,11 +818,18 @@ export function PreviewScreen({
     && contractCompositionFallbackCodes.has(contractPaperState.code),
   );
   const useComposedContract = composedContract && !unsupportedContractComposition;
-  const verifiedContractPaper = useComposedContract && !(!keptContract && templateBlocked) && visitSettled && contractChecked && contractPaperState?.file
+  const verifiedContractPaper = useComposedContract
+    && !(!keptContract && (templateBlocked || hasLocalTemplateInputErrors || hasCommittedTemplateInputErrors))
+    && visitSettled
+    && contractChecked
+    && !templateSchemaOnlyFetch
+    && !skipServerFetchForLocalErrors
+    && contractPaperState?.file
     ? contractPaperState.file : null;
   const verifiedKeptContract = keptContract && verifiedContractPaper?.kept && verifiedContractPaper.sha256 === expectedContractSha
     ? verifiedContractPaper : null;
-  const displayedContractPaper = useComposedContract && !(!keptContract && templateBlocked)
+  const displayedContractPaper = useComposedContract
+    && !(!keptContract && (templateBlocked || hasLocalTemplateInputErrors || hasCommittedTemplateInputErrors))
     ? (verifiedContractPaper ?? (
         !contractPaperState?.error
         && lastContractPaper
@@ -677,9 +845,11 @@ export function PreviewScreen({
         ? 'Preview needs the local API.'
         : !keptContract && visibleSelectionIssue
           ? visibleSelectionIssue.message
-          : contractChecked ? contractPaperState?.error ?? null : null)
+          : !keptContract && hasLocalTemplateInputErrors
+            ? null
+            : contractChecked ? contractPaperState?.error ?? null : null)
     : null;
-  const contractPreviewUpdating = useComposedContract && !keptContract && !templateBlocked && !templateLoading && (
+  const contractPreviewUpdating = useComposedContract && !keptContract && !templateBlocked && !templateLoading && !hasLocalTemplateInputErrors && (
     currentProjectName !== activePreviewProjectName || (!contractChecked && !!displayedContractPaper)
   );
   const activeKeepError = keepError?.key === acceptanceKey ? keepError : null;
@@ -689,6 +859,8 @@ export function PreviewScreen({
     && !templateBlocked
     && !templateLoading
     && !requestedTemplateId
+    && !hasLocalTemplateInputErrors
+    && !hasCommittedTemplateInputErrors
     && standingReadyForUnkeptDraft
     && visitSettled
     && !keepBusy
@@ -701,6 +873,23 @@ export function PreviewScreen({
     && verifiedContractPaper.originalTemplate?.keepEligible !== false
     && !contractPaperError,
   );
+  const effectiveTemplatePreview = hasLocalTemplateInputErrors || hasCommittedTemplateInputErrors || Boolean(contractPaperError)
+    ? null
+    : (displayedContractPaper?.originalTemplate ?? null);
+  const baseTemplatePrefills = effectiveTemplatePreview?.report.prefills ?? cachedTemplateSchema?.prefills ?? [];
+  const basePrefillKeys = new Set(baseTemplatePrefills.map((item) => item.key));
+  const extraEditablePrefills: TemplateExplicitSuggestion[] = Object.keys(currentTemplateInputs)
+    .filter((key) => !basePrefillKeys.has(key) && (baseTemplatePrefills.length === 0 || Object.hasOwn(localTemplateInputErrors, key)))
+    .sort()
+    .map((key) => ({
+      key,
+      locs: [],
+      suggestion: null,
+      note: 'Stored draft entry.',
+      confirmedValue: currentTemplateInputs[key]?.trim() ? currentTemplateInputs[key]!.trim() : null,
+    }));
+  const visibleTemplatePrefills = [...baseTemplatePrefills, ...extraEditablePrefills];
+  const visibleSigningBlanksCount = effectiveTemplatePreview?.report.signingBlanks.length ?? cachedTemplateSchema?.signingBlanksCount ?? 0;
 
   function commitProjectName() {
     setPreviewProjectName({ key: acceptanceKey, value: currentProjectName });
@@ -778,6 +967,12 @@ export function PreviewScreen({
             packetDigest: expectedDigest ?? null,
             pinDigest: activeTemplateRecord?.pinDigest ?? null,
           });
+          const nextRecovery = existing.recovery
+            ? pruneRecovery({
+                ...existing.recovery,
+                projectNameRecovered: value.length <= maxContractProjectNameLength ? false : existing.recovery.projectNameRecovered,
+              })
+            : undefined;
           return {
             ...previous,
             templates: {
@@ -787,6 +982,7 @@ export function PreviewScreen({
                 projectName: value,
                 hadAttachedPdf: false,
                 lastAttachedPdfName: null,
+                ...(nextRecovery ? { recovery: nextRecovery } : { recovery: undefined }),
               },
             },
           };
@@ -825,10 +1021,29 @@ export function PreviewScreen({
           };
         });
       },
+      draftRecoveryNotice,
+      onDismissDraftRecovery() {
+        if (!requestedTemplateId) return;
+        mutateJobDraft((previous) => {
+          const existing = previous.templates[requestedTemplateId];
+          if (!existing?.recovery) return previous;
+          return {
+            ...previous,
+            templates: {
+              ...previous.templates,
+              [requestedTemplateId]: {
+                ...existing,
+                recovery: undefined,
+              },
+            },
+          };
+        });
+      },
       onTemplateChange(templateId: string) {
         setKeepError(null);
         keepRequestRef.current = null;
         setRenderedPdf(null);
+        setPreviewProjectName(null);
         const chosenRecord = verifiedTemplates.find((item) => item.templateId === templateId) ?? null;
         mutateJobDraft((previous) => {
           if (!templateId) {
@@ -883,6 +1098,13 @@ export function PreviewScreen({
             packetDigest: expectedDigest ?? null,
             pinDigest: activeTemplateRecord?.pinDigest ?? null,
           });
+          const nextRecovery = existing.recovery
+            ? pruneRecovery({
+                ...existing.recovery,
+                oversizedFields: existing.recovery.oversizedFields.filter((item) => item !== key),
+                invalidFields: existing.recovery.invalidFields.filter((item) => item !== key),
+              })
+            : undefined;
           return {
             ...previous,
             templates: {
@@ -892,6 +1114,7 @@ export function PreviewScreen({
                 templateInputs: { ...existing.templateInputs, [key]: value },
                 hadAttachedPdf: false,
                 lastAttachedPdfName: null,
+                ...(nextRecovery ? { recovery: nextRecovery } : { recovery: undefined }),
               },
             },
           };
@@ -902,6 +1125,11 @@ export function PreviewScreen({
         const latestInputs = jobDraftRef.current?.templates[requestedTemplateId]?.templateInputs ?? currentTemplateInputs;
         setCommittedInputsState({ jobId, templateId: requestedTemplateId, inputs: { ...latestInputs } });
       },
+      prefills: visibleTemplatePrefills,
+      signingBlanksCount: visibleSigningBlanksCount,
+      inputErrors: localTemplateInputErrors,
+      projectNameError: projectNameValidationError,
+      validationSummaryError,
       cancellationNoticeApplies: activeCancellationApplies,
       onCancellationNoticeChange(value: boolean | null) {
         if (!requestedTemplateId) return;
@@ -934,7 +1162,7 @@ export function PreviewScreen({
       renderedPdfPageCount: displayedContractPaper?.originalTemplate?.renderedPageCount ?? 0,
       onAttachRenderedPdf(file: File) {
         const bindingDigest = verifiedContractPaper?.originalTemplate?.bindingDigest;
-        if (!bindingDigest || !currentTemplateIdentityKey || templateBlocked || templateLoading || draftNeedsReviewConfirmation || !requestedTemplateId) return;
+        if (!bindingDigest || !currentTemplateIdentityKey || templateBlocked || templateLoading || hasLocalTemplateInputErrors || hasCommittedTemplateInputErrors || draftNeedsReviewConfirmation || !requestedTemplateId) return;
         const expectedIdentityKey = currentTemplateIdentityKey;
         const expectedAcceptanceKey = acceptanceKey;
         const attachTemplateId = requestedTemplateId;
@@ -991,10 +1219,10 @@ export function PreviewScreen({
         }
       },
       onDownloadFilledDocx() {
-        const docx = displayedContractPaper?.originalTemplate?.filledDocx;
+        const docx = effectiveTemplatePreview?.filledDocx;
         if (docx) downloadContractDocument(docx);
       },
-      preview: displayedContractPaper?.originalTemplate ?? null,
+      preview: effectiveTemplatePreview,
     } : null,
   } : null;
 
@@ -1003,6 +1231,8 @@ export function PreviewScreen({
     : view === 'contract' && lock?.locked === false ? 'Not accepted' : lockLabel;
   const emptyState = readFailed || (currentVisit && !lock && baseRevision !== null) ? 'Preview needs the local API.'
     : lock?.locked && revision === null ? 'The accepted packet is unavailable.'
+      : useComposedContract && !keptContract && hasLocalTemplateInputErrors
+        ? 'Fix the highlighted template entries above to update the working contract preview.'
       : revision !== null && (wrongPacket || !currentVisit || previewPinStep(record, unsavedEdit, true, revision) === 'pin' ||
         (needProposalPaper && !checked && (keptAcceptedProposal || !unsavedEdit)) ||
         (useComposedContract && (!standingReadyForUnkeptDraft || !contractChecked) && !standingUnavailableForUnkeptDraft))

@@ -891,11 +891,19 @@ test('mounted PreviewScreen preserves template selection and typed draft across 
   };
   (globalThis as { window?: unknown }).window = fakeWindow;
   const calledOps: Array<{ op: string; input: Record<string, unknown> }> = [];
+  let forceServerValidationError: { code: string; message: string } | null = null;
   globalThis.fetch = (async (url: string | URL, init?: RequestInit) => {
     const op = String(url).split('/api/operations/')[1] ?? '';
     const parsed = init?.body ? JSON.parse(String(init.body)) as { input?: Record<string, unknown> } : {};
     const opInput = parsed.input ?? {};
     calledOps.push({ op, input: opInput });
+    if (op === 'paper.contract' && forceServerValidationError) {
+      return new Response(JSON.stringify({
+        ok: false,
+        operation: op,
+        error: forceServerValidationError,
+      }), { status: 400, headers: { 'content-type': 'application/json' } });
+    }
     const answer: OperationAnswer = call(op, opInput);
     return new Response(JSON.stringify(answer), { status: answer.ok ? 200 : 422, headers: { 'content-type': 'application/json' } });
   }) as typeof fetch;
@@ -1096,7 +1104,7 @@ test('mounted PreviewScreen preserves template selection and typed draft across 
   tree = await settle();
   keep = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
   assert.equal(keep.template!.selectedTemplateId, '');
-  assert.equal(keep.canKeep, true, 'Explicit switch to Standard enables Standard Keep');
+  assert.equal(keep.canKeep, true, `Explicit switch to Standard enables Standard Keep (${JSON.stringify({ previewUpdating: keep.previewUpdating, kept: keep.kept, readiness: keep.readiness, error: keep.error, validationSummaryError: keep.template!.validationSummaryError, lastOps: calledOps.slice(-4) })})`);
   keep.template!.onTemplateChange('sample-remodel-contract-v1');
   tree = await settle();
   keep = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
@@ -1128,4 +1136,341 @@ test('mounted PreviewScreen preserves template selection and typed draft across 
   const keepNewSession = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
   assert.equal(keepNewSession.template!.selectedTemplateId, '', 'New browser session must not leak prior session draft');
   assert.deepEqual(keepNewSession.template!.templateInputs, {}, 'New browser session must not leak prior typed inputs');
+});
+
+test('F4 & F5 UI: recovers stored 4,001-char, over-10,000-char, and invalid fields without Standard Keep fallback or stale PDF, keeps entries editable without repeat validation loops, and surfaces editable XML 1.0 errors', async (t) => {
+  const formPin = pinSyntheticNoticeForm(t);
+  const directory = mkdtempSync(join(tmpdir(), 'projects-orig-f4f5-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const store = createJobStore(directory);
+  const actor = { kind: 'agent', label: 'Mounted F4/F5 test' } as const;
+  const call = (name: string, input: Record<string, unknown> = {}) =>
+    runOperation(store, name, input, actor, () => '2026-12-05T16:00:00.000Z', () => '2026-12-05');
+
+  const settings = (call('billing.get_settings') as { result: { revision: number } }).result;
+  call('billing.update_settings', { baseRevision: settings.revision, requestId: 'biz', business: syntheticContractBusiness });
+  call('documents.load_wording', {
+    baseRevision: 1,
+    requestId: 'wording',
+    pack: {
+      schema: 'wording-pack/v1',
+      source: 'Synthetic notices',
+      sample: false,
+      papers: {
+        'contract.terms': { body: syntheticContractWording.terms.body },
+        'contract.defect_notice': {
+          title: syntheticContractWording.defectNotice.title,
+          citation: syntheticContractWording.defectNotice.citation,
+          body: syntheticContractWording.defectNotice.body,
+        },
+      },
+    },
+  });
+  call('documents.load_form', { form: 'F625-030-000', bytesBase64: formPin.base64 });
+  const { docxBase64, pin } = syntheticOriginalContractTemplate();
+  const loadedTemplate = (call('documents.load_contract_template', { templateId: 'sample-remodel-contract-v1', pin, docxBase64 }) as {
+    result: { template: { pinDigest: string } };
+  }).result;
+
+  const jobId = 'JOB-F4-RECOVERY';
+  const stdJobId = 'JOB-F4-STANDARD-CONTROL';
+  function makeJob(id: string, customerName: string, siteLabel: string) {
+    call('estimate.import', {
+      jobId: id,
+      customerName,
+      siteLabel,
+      estimate: {
+        defaultMarkupBps: 2000,
+        taxRateBps: 850,
+        categories: [{ categoryId: 'cat-1', code: '100', name: 'General Scope' }],
+        items: [{ itemId: 'itm-1', categoryId: 'cat-1', code: '100.1', name: 'Base Scope' }],
+        lines: [{ lineId: 'ln-1', itemId: 'itm-1', name: 'Base work', unit: 'LS', quantityThousandths: 1000, unitCostCents: 100_000, markupBps: null, taxable: true }],
+      },
+    });
+    call('estimate.accept', { jobId: id, estimateRevision: 1, requestId: `acc-${id}` });
+    const saved = store.readJob(id)!;
+    const lock = (call('estimate.lock_status', { jobId: id }) as { result: { packet: { digest: string } } }).result;
+    const rec: LocalRecord = {
+      snapshot: saved.snapshot,
+      baseRevision: saved.revision,
+      pending: null,
+      conflict: null,
+      tabNotice: null,
+      saveState: 'synced',
+      documentSync: {},
+      documentLocal: {},
+      pinnedPreview: null,
+      localRevision: 1,
+      stored: true,
+      browserSaveError: false,
+      writerId: 'synthetic-tab',
+    };
+    return { rec, digest: lock.packet.digest };
+  }
+
+  const primary = makeJob(jobId, 'Alder Creek Sample Household', '118 Maple Court, Sampleburg, WA');
+  const stdControl = makeJob(stdJobId, 'Cedar Lane Control Household', '330 Cedar Lane, Sampleburg, WA');
+
+  const sessionMap = new Map<string, string>();
+  const sessionStore = {
+    getItem: (key: string) => sessionMap.get(key) ?? null,
+    setItem: (key: string, value: string) => { sessionMap.set(key, value); },
+    removeItem: (key: string) => { sessionMap.delete(key); },
+  };
+  const listeners = new Map<string, Set<() => void>>();
+  const prevFetch = globalThis.fetch;
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  (globalThis as { window?: unknown }).window = {
+    sessionStorage: sessionStore,
+    addEventListener(type: string, fn: () => void) {
+      let set = listeners.get(type);
+      if (!set) { set = new Set(); listeners.set(type, set); }
+      set.add(fn);
+    },
+    removeEventListener(type: string, fn: () => void) { listeners.get(type)?.delete(fn); },
+    setTimeout,
+    clearTimeout,
+  };
+  const calledOps: Array<{ op: string; input: Record<string, unknown> }> = [];
+  let forceServerValidationError: { code: string; message: string } | null = null;
+  globalThis.fetch = (async (url: string | URL, init?: RequestInit) => {
+    const op = String(url).split('/api/operations/')[1] ?? '';
+    const parsed = init?.body ? JSON.parse(String(init.body)) as { input?: Record<string, unknown> } : {};
+    const opInput = parsed.input ?? {};
+    calledOps.push({ op, input: opInput });
+    if (op === 'paper.contract' && forceServerValidationError) {
+      return new Response(JSON.stringify({
+        ok: false,
+        operation: op,
+        error: forceServerValidationError,
+      }), { status: 400, headers: { 'content-type': 'application/json' } });
+    }
+    const answer: OperationAnswer = call(op, opInput);
+    return new Response(JSON.stringify(answer), { status: answer.ok ? 200 : 422, headers: { 'content-type': 'application/json' } });
+  }) as typeof fetch;
+
+  const { PreviewScreen } = await vite.ssrLoadModule('/src/ui/PreviewScreen.tsx?wiring') as typeof import('./PreviewScreen.tsx');
+  const { ContractBar } = await vite.ssrLoadModule('/src/ui/ContractBar.tsx') as typeof import('./ContractBar.tsx');
+  let activeFrame = hookFrame();
+  t.after(() => {
+    activeFrame.unmount();
+    globalThis.fetch = prevFetch;
+    if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = prevWindow;
+  });
+
+  let activeRecord = primary.rec;
+  const refreshSavedCopy = async () => {};
+  const onViewChange = () => {};
+  const isCurrent = (candidate: LocalRecord) => candidate === activeRecord;
+  const onPin = (next: LocalRecord) => { activeRecord = next; };
+  const findBar = (node: ReactNode) => elements(node).find((el) => el.type === ContractBar);
+  async function settle() {
+    let tree: ReactNode = null;
+    for (let i = 0; i < 6; i += 1) {
+      tree = activeFrame.render(() => PreviewScreen({
+        record: activeRecord,
+        unsavedEdit: false,
+        loadRefreshSettled: true,
+        refreshSavedCopy,
+        isCurrent,
+        onPin,
+        view: 'contract',
+        onViewChange,
+      }));
+      activeFrame.flush();
+      await setImmediate();
+      await setImmediate();
+    }
+    return tree;
+  }
+
+  function renderBarHtml(keep: NonNullable<import('./ContractBar.tsx').ContractKeepControls>, targetJobId = jobId) {
+    return renderToStaticMarkup(createElement(ContractBar, {
+      jobId: targetJobId,
+      refreshKey: 1,
+      locked: true,
+      acceptedRevision: 1,
+      signingLock: null,
+      paper: null,
+      verifiedPaper: null,
+      draft: null,
+      setDraft: () => {},
+      contractKeep: keep,
+    }));
+  }
+
+  const baseInputs = syntheticZeroAllowanceInputs({ 'client.name': 'Saved Draft Client F4' });
+
+  // --- 1. Pre-existing stored draft with OVER-10,000 field (12,500 chars) + non-string corrupt field + hadAttachedPdf=true ---
+  sessionMap.set(`projects.contract-template-draft.v1:${jobId}`, JSON.stringify({
+    version: 1,
+    record: {
+      jobId,
+      selectedTemplateId: 'sample-remodel-contract-v1',
+      templates: {
+        'sample-remodel-contract-v1': {
+          templateId: 'sample-remodel-contract-v1',
+          acceptanceKey: `${jobId}:1:${primary.digest}`,
+          estimateRevision: 1,
+          packetDigest: primary.digest,
+          pinDigest: loadedTemplate.template.pinDigest,
+          projectName: 'Maple Remodel Over10K',
+          templateInputs: {
+            ...baseInputs,
+            'scope.summary': 'L'.repeat(12_500),
+            'corrupt.nonstring': 12345,
+          },
+          cancellationNoticeApplies: false,
+          hadAttachedPdf: true,
+          lastAttachedPdfName: 'stale-before-reload.pdf',
+        },
+      },
+    },
+  }));
+
+  calledOps.length = 0;
+  let tree = await settle();
+  let keep = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
+  assert.equal(keep.template!.selectedTemplateId, 'sample-remodel-contract-v1', 'Over-10,000 stored field must NOT drop template selection or fall back to Standard');
+  assert.equal(keep.canKeep, false, 'Over-10,000 recovery must NEVER expose Standard Keep');
+  assert.equal(keep.template!.renderedPdfName, null, 'Stale PDF must NOT be restored on recovery reload');
+  assert.equal(keep.projectName, 'Maple Remodel Over10K', 'Unrelated projectName must be preserved');
+  assert.equal(keep.template!.templateInputs['client.name'], 'Saved Draft Client F4', 'Unrelated fields must be preserved');
+  assert.ok((keep.template!.templateInputs['scope.summary']?.length ?? 0) > 4000, 'Recovered oversized field remains >4,000 so it cannot silently pass as valid');
+  assert.equal(keep.template!.preview?.filledDocx ?? null, null, 'No filled DOCX while field exceeds 4,000 chars');
+  assert.equal(keep.template!.preview?.bindingDigest ?? null, null, 'No bindingDigest while field exceeds 4,000 chars');
+  assert.equal(
+    calledOps.some((entry) => entry.op === 'paper.contract' && !entry.input.templateId),
+    false,
+    'Must not fetch Standard composed contract after over-10,000 recovery',
+  );
+  assert.equal(
+    calledOps.some((entry) => entry.op === 'paper.contract' && Boolean(entry.input.templateInputs)),
+    false,
+    'Must not send known-invalid >4,000 templateInputs to server',
+  );
+  // Rendered ContractBar MUST keep the entry fields visible and editable with a clear limit message.
+  const over10kHtml = renderBarHtml(keep);
+  assert.match(over10kHtml, /data-contract-template-inputs/, 'Entry inputs panel must remain rendered and editable');
+  assert.match(over10kHtml, /4,000/, 'Clear 4,000-character limit message must be shown');
+  assert.doesNotMatch(over10kHtml, /Download filled DOCX/, 'Download filled DOCX must not be offered while over limit');
+
+  // --- 2. 4,001-character state: survives reload, survives Standard->back, stops repeat validation loops, unblocks on shorten ---
+  keep.template!.onTemplateInputChange('scope.summary', 'S'.repeat(4001));
+  keep.template!.onTemplateInputsCommit();
+  tree = await settle();
+  keep = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
+  assert.equal(keep.template!.templateInputs['scope.summary']?.length, 4001, '4,001-char raw text preserved for correction');
+  assert.equal(keep.canKeep, false);
+  assert.equal(keep.template!.preview?.filledDocx ?? null, null);
+  const html4001 = renderBarHtml(keep);
+  assert.match(html4001, /data-contract-template-inputs/, 'Entries stay editable at 4,001 chars');
+  assert.match(html4001, /4,001/, 'Error communicates current length vs 4,000 limit');
+
+  // Reload with 4,001-char draft saved in sessionStorage.
+  calledOps.length = 0;
+  activeFrame.unmount();
+  activeFrame = hookFrame();
+  tree = await settle();
+  keep = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
+  assert.equal(keep.template!.selectedTemplateId, 'sample-remodel-contract-v1');
+  assert.equal(keep.template!.templateInputs['scope.summary']?.length, 4001);
+  assert.equal(keep.template!.templateInputs['client.name'], 'Saved Draft Client F4');
+  assert.equal(keep.canKeep, false);
+  assert.match(renderBarHtml(keep), /data-contract-template-inputs/, 'Entries stay editable after reload with 4,001 chars');
+
+  // Refocusing does NOT repeat-send invalid templateInputs to paper.contract.
+  const paperCallsBeforeFocus = calledOps.filter((entry) => entry.op === 'paper.contract').length;
+  for (const fn of listeners.get('focus') ?? []) fn();
+  tree = await settle();
+  const paperCallsAfterFocus = calledOps.filter((entry) => entry.op === 'paper.contract').length;
+  assert.equal(paperCallsAfterFocus, paperCallsBeforeFocus, 'Focus must not trigger repeat validation loops on invalid entries');
+
+  // Switch explicitly to Standard and back -> 4,001-char entry and other entries stay editable, no trap.
+  keep = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
+  keep.template!.onTemplateChange('');
+  tree = await settle();
+  keep = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
+  assert.equal(keep.template!.selectedTemplateId, '');
+  assert.equal(keep.canKeep, true, 'Explicit switch to Standard enables Standard Keep');
+  keep.template!.onTemplateChange('sample-remodel-contract-v1');
+  tree = await settle();
+  keep = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
+  assert.equal(keep.template!.templateInputs['scope.summary']?.length, 4001);
+  assert.equal(keep.canKeep, false);
+  assert.match(renderBarHtml(keep), /data-contract-template-inputs/, 'Entries stay editable after switching to Standard and back');
+
+  // --- 2b. Live paste of >10,000 chars preserves full raw text in memory while keeping sessionStorage bounded, and survives reload ---
+  keep.template!.onTemplateInputChange('scope.summary', 'P'.repeat(12_345));
+  keep.template!.onTemplateInputsCommit();
+  tree = await settle();
+  keep = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
+  assert.equal(keep.template!.templateInputs['scope.summary']?.length, 12_345, 'Live input preserves full pasted raw text for correction');
+  const rawStored = sessionMap.get(`projects.contract-template-draft.v1:${jobId}`) ?? '';
+  const parsedStored = JSON.parse(rawStored) as { record: { templates: Record<string, { templateInputs: Record<string, string> }> } };
+  assert.equal(parsedStored.record.templates['sample-remodel-contract-v1']!.templateInputs['scope.summary']!.length, 10_000, 'Persisted sessionStorage value stays bounded at 10,000 chars');
+  activeFrame.unmount();
+  activeFrame = hookFrame();
+  tree = await settle();
+  keep = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
+  assert.equal(keep.template!.selectedTemplateId, 'sample-remodel-contract-v1', 'Reload after live >10,000 paste keeps template selected');
+  assert.equal(keep.canKeep, false, 'Reload after live >10,000 paste never falls back to Standard Keep');
+  assert.equal(keep.template!.templateInputs['scope.summary']?.length, 10_000, 'Bounded value remains >4,000 and editable after reload');
+  assert.match(renderBarHtml(keep), /data-contract-template-inputs/, 'Entries stay editable after reload of live >10,000 paste');
+
+  // --- 3. F5 in UI: vertical tab (U+000B) in Scope reference preserves raw text, blocks DOCX, stays editable, recovers once fixed ---
+  keep.template!.onTemplateInputChange('scope.summary', 'Scope line 1\u000bScope line 2');
+  keep.template!.onTemplateInputsCommit();
+  tree = await settle();
+  keep = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
+  assert.equal(keep.template!.templateInputs['scope.summary'], 'Scope line 1\u000bScope line 2', 'Raw pasted text must not be silently stripped');
+  assert.equal(keep.template!.preview?.filledDocx ?? null, null, 'XML-invalid character must block filled DOCX');
+  assert.equal(keep.canKeep, false);
+  const xmlErrHtml = renderBarHtml(keep);
+  assert.match(xmlErrHtml, /data-contract-template-inputs/, 'Entries stay editable on XML 1.0 character error');
+  assert.match(xmlErrHtml, /U\+000B/, 'Specific XML 1.0 character error must be communicated');
+  assert.doesNotMatch(xmlErrHtml, /Download filled DOCX/);
+
+  // Fix Scope reference to clean text <=4,000 chars -> DOCX generates cleanly while Keep remains disabled for original template.
+  keep.template!.onTemplateInputChange('scope.summary', 'Clean synthetic scope reference');
+  keep.template!.onTemplateInputsCommit();
+  tree = await settle();
+  keep = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
+  assert.ok(keep.template!.preview?.filledDocx, 'Shortening/cleaning invalid entry unblocks filled DOCX');
+  assert.match(keep.template!.preview?.bindingDigest ?? '', /^[0-9a-f]{64}$/);
+  assert.equal(keep.canKeep, false, 'Original template preview never enables Keep');
+
+  // --- 3b. Server validation refusal (400 invalid_input) keeps entries editable and stops repeat validation loops on focus ---
+  forceServerValidationError = { code: 'invalid_input', message: 'templateInputs.scope.summary refused by server validation.' };
+  keep.template!.onTemplateInputChange('scope.summary', 'Trigger server validation refusal');
+  keep.template!.onTemplateInputsCommit();
+  tree = await settle();
+  keep = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
+  assert.equal(keep.template!.preview, null, 'Server validation refusal must not offer stale DOCX');
+  assert.equal(keep.canKeep, false);
+  assert.match(renderBarHtml(keep), /data-contract-template-inputs/, 'Entries stay visible and editable on server validation error');
+  const serverErrCallsBeforeFocus = calledOps.filter((entry) => entry.op === 'paper.contract').length;
+  for (const fn of listeners.get('focus') ?? []) fn();
+  tree = await settle();
+  assert.equal(
+    calledOps.filter((entry) => entry.op === 'paper.contract').length,
+    serverErrCallsBeforeFocus,
+    'Focus must not repeat-loop a pinned server validation refusal until edited',
+  );
+  forceServerValidationError = null;
+  keep.template!.onTemplateInputChange('scope.summary', 'Recovered after server refusal');
+  keep.template!.onTemplateInputsCommit();
+  tree = await settle();
+  const keepRecovered = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
+  assert.ok(keepRecovered.template!.preview?.filledDocx, 'Editing after server validation refusal triggers a fresh preview and recovers DOCX');
+
+  // --- 4. Ordinary Standard-only job control remains unaffected and keepable ---
+  activeRecord = stdControl.rec;
+  activeFrame.unmount();
+  activeFrame = hookFrame();
+  tree = await settle();
+  const keepStd = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
+  assert.equal(keepStd.template!.selectedTemplateId, '');
+  assert.equal(keepStd.canKeep, true, 'Ordinary Standard-only job stays keepable');
 });

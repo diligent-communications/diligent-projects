@@ -17,6 +17,8 @@ import {
 import type { ContractPaperReadiness, ContractPaperWording } from '../src/documents/contract-paper.ts';
 import {
   fillOriginalContractDocx,
+  findInvalidXml10Char,
+  maxTemplateInputLength,
   originalContractBindingSchema,
   OriginalTemplateError,
   originalTemplateBindingDigest,
@@ -561,8 +563,26 @@ export function parseTemplateInputs(value: unknown): Record<string, string> | un
     if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
       throw new OperationFailure('invalid_input', `templateInputs key "${key}" is not allowed.`, { field: 'templateInputs' });
     }
-    if (typeof entry !== 'string' || entry.length > 4000) {
-      throw new OperationFailure('invalid_input', `templateInputs.${key} must be a string up to 4,000 characters.`, { field: `templateInputs.${key}` });
+    if (typeof entry !== 'string' || entry.length > maxTemplateInputLength) {
+      throw new OperationFailure(
+        'invalid_input',
+        `templateInputs.${key} must be a string up to ${maxTemplateInputLength.toLocaleString('en-US')} characters.`,
+        { field: `templateInputs.${key}`, maxLength: maxTemplateInputLength },
+      );
+    }
+    const invalidXml = findInvalidXml10Char(entry);
+    if (invalidXml) {
+      throw new OperationFailure(
+        'template_text_unsupported',
+        `templateInputs.${key} contains an XML 1.0-incompatible ${invalidXml.label} (${invalidXml.unicode}). Remove or replace it and try again.`,
+        {
+          field: `templateInputs.${key}`,
+          key,
+          codePoint: invalidXml.codePoint,
+          unicode: invalidXml.unicode,
+          index: invalidXml.index,
+        },
+      );
     }
     out[key] = entry;
   }
@@ -1200,7 +1220,7 @@ export const paperWorkflow: Workflow = {
     rendered_agreement_pdf_stale: 409, rendered_agreement_pdf_unverified: 422,
     cost_plus_cap_unsupported: 422, contingency_not_supported_in_template: 422, tax_rate_missing: 422,
     reconciliation_mismatch: 422, sov_reconciliation_mismatch: 422, allowance_reconciliation_mismatch: 422,
-    template_pin_invalid: 422, template_digest_mismatch: 422, template_structure_mismatch: 422, template_token_not_found: 422, template_docx_invalid: 422, template_fill_incomplete: 422,
+    template_pin_invalid: 422, template_digest_mismatch: 422, template_structure_mismatch: 422, template_token_not_found: 422, template_docx_invalid: 422, template_fill_incomplete: 422, template_text_unsupported: 422,
   },
   operations: [...standaloneWaiverOperations, {
     name: 'paper.letterhead', tool: 'paper_letterhead', title: 'Make a letterhead check PDF',
