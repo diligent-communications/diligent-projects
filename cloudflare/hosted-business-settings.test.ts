@@ -33,6 +33,7 @@ import type {
 import { handleHostedFetch, handleWorkspaceApiRequest } from './workspace-handler.ts';
 import { createHostedWorkspaceStore } from './workspace-store.ts';
 import { hostedSourceFixture } from '../checks/hosted-approved-source-fixture.ts';
+import { originalTemplatePinDigest } from '../src/documents/original-contract-template.ts';
 import type { CustodyPolicy } from './approved-source-custody.ts';
 
 import { encode as encodePng } from 'fast-png';
@@ -1423,6 +1424,46 @@ test('hosted approved sources require independent registry and review, and retai
   } finally {
     real.close();
     synthetic.close();
+  }
+});
+
+test('a non-empty hosted registry refuses a valid unregistered pin for the same DOCX', async () => {
+  const access = await createAccessFixture();
+  const fixture = hostedSourceFixture();
+  const [registered] = fixture.policy.templates;
+  assert.ok(registered);
+  assert.equal(registered.templateId, fixture.replacement.templateId);
+  assert.equal(registered.sha256, fixture.replacement.pin.templateSha256);
+  assert.notEqual(registered.pinDigest, originalTemplatePinDigest(fixture.replacement.pin));
+
+  const harness = createHarness(':memory:', access.env, {
+    approvedSourcePolicy: { ...fixture.policy, templates: [registered] },
+  });
+  const call = (operation: string, input: Record<string, unknown> = {}) =>
+    postOp(harness.env, access.authOptions, operation, input, { jwt: access.ownerJwt });
+  const load = 'documents.load_contract_template';
+  try {
+    const first = await call(load, { ...fixture.template, requestId: 'registered-original', baseRevision: 0 });
+    assert.equal(first.status, 200);
+    const before = await call('documents.template_status');
+    assert.equal(before.status, 200);
+    assert.equal((before.body.result as { templateIntakeAvailable: boolean }).templateIntakeAvailable, true);
+    const custody = harness.store.approvedSources;
+    assert.equal(custody.revision(), 1);
+    const selection = custody.current('template');
+    assert.equal(selection.length, 1);
+    const puts = harness.r2.counts().puts;
+
+    const requestId = 'unregistered-pin';
+    const denied = await call(load, { ...fixture.replacement, requestId, baseRevision: 1 });
+    assert.equal(denied.status, 403);
+    assert.equal((denied.body.error as { code: string }).code, 'approved_source_authorization_required');
+    assert.equal(harness.r2.counts().puts, puts);
+    assert.equal(custody.receipt(requestId), undefined);
+    assert.equal(custody.revision(), 1);
+    assert.deepEqual(custody.current('template'), selection);
+  } finally {
+    harness.close();
   }
 });
 
