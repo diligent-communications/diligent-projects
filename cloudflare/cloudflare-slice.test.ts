@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -9,7 +9,8 @@ import { deriveDraft, setQuantityThousandths } from '../src/estimate/model.ts';
 import { starterTemplate } from '../src/estimate/templates.ts';
 import type { JobSnapshot } from '../src/jobs/revision.ts';
 import { hashBytes } from '../server/job-store-types.ts';
-import { catalogView } from '../server/operations.ts';
+import { createJobStore } from '../server/job-store.ts';
+import { catalogView, httpStatus, runOperation } from '../server/operations.ts';
 import type { DrawsRecord } from '../server/runtime-ports.ts';
 import { createHostedCatalog, HOSTED_OPERATION_ALLOWLIST, hostedCatalogView } from './hosted-operations.ts';
 import type { HostedEnv, R2BucketLike, R2ObjectBodyLike, R2ObjectLike, R2PutOptionsLike, SqlCursorLike, SqlValue, TransactionalStorageLike } from './types.ts';
@@ -870,6 +871,91 @@ test('shared catalog parity: hosted catalog matches local catalog definitions, s
     }
   } finally {
     sqlite.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('draws.get_book preserves typed DrawsError and store_damaged refusals on malformed or unreadable stored books', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cf-projects-draws-read-errors-'));
+  const actor = { kind: 'person' as const };
+  const now = () => '2026-12-08T03:00:00.000Z';
+
+  try {
+    // 1. Local disk store path: a stored draws.json book whose line totals overflow safe integer math
+    //    must return a typed 422 amount_out_of_range refusal instead of throwing an uncaught DrawsError.
+    const localStore = createJobStore(join(dir, 'local'));
+    const created = runOperation(localStore, 'job.create', { jobId: 'SYN-READ-ERR', customerName: 'Synthetic Customer', siteLabel: '100 Way' }, actor, now);
+    assert.equal(created.ok, true);
+    const started = runOperation(localStore, 'estimate.start', { jobId: 'SYN-READ-ERR', baseRevision: 1, requestId: 'req-start' }, actor, now);
+    assert.equal(started.ok, true);
+    const taxed = runOperation(localStore, 'estimate.set_tax_rate', { jobId: 'SYN-READ-ERR', baseRevision: 2, requestId: 'req-tax', taxRateBps: 0 }, actor, now);
+    assert.equal(taxed.ok, true);
+    assert.ok(taxed.ok);
+    const draft = (taxed.result as { snapshot: JobSnapshot }).snapshot.draft!;
+    let rev = 3;
+    for (let i = 0; i < draft.lines.length; i += 1) {
+      const priced = runOperation(localStore, 'estimate.set_manual_cost', {
+        jobId: 'SYN-READ-ERR',
+        baseRevision: rev,
+        requestId: `req-cost-${i}`,
+        lineId: draft.lines[i]!.lineId,
+        manualCostCents: 10_000,
+      }, actor, now);
+      assert.equal(priced.ok, true);
+      if (priced.ok) rev = (priced.result as { revision: number }).revision;
+    }
+    const accepted = runOperation(localStore, 'estimate.accept', { jobId: 'SYN-READ-ERR', estimateRevision: rev, requestId: 'req-accept' }, actor, now);
+    assert.equal(accepted.ok, true);
+
+    const drawsPath = join(dir, 'local', 'draws.json');
+    const savedDb = JSON.parse(readFileSync(drawsPath, 'utf8')) as {
+      jobs: Record<string, { book: { lines: Array<{ approvedCents: number }> } }>;
+    };
+    savedDb.jobs['SYN-READ-ERR']!.book.lines[0]!.approvedCents = Number.MAX_SAFE_INTEGER;
+    savedDb.jobs['SYN-READ-ERR']!.book.lines[1]!.approvedCents = Number.MAX_SAFE_INTEGER;
+    writeFileSync(drawsPath, JSON.stringify(savedDb));
+
+    const localOverflow = runOperation(localStore, 'draws.get_book', { jobId: 'SYN-READ-ERR' }, actor, now);
+    assert.equal(localOverflow.ok, false);
+    if (!localOverflow.ok) {
+      assert.equal(localOverflow.error.code, 'amount_out_of_range');
+      assert.equal(httpStatus(localOverflow), 422);
+    }
+
+    // 2. Shared hosted catalog path surfaces the exact same typed 422 amount_out_of_range refusal.
+    const sqlite = createNodeSqliteStorage(join(dir, 'hosted.sqlite'));
+    try {
+      const hostedStore = createHostedWorkspaceStore(sqlite.storage, 'synthetic-draws-err');
+      const overflowRecord = syntheticDrawRecord('SYN-READ-ERR', { locked: true });
+      overflowRecord.book.lines = [
+        { ...overflowRecord.book.lines[0]!, lineId: 'line-a', approvedCents: Number.MAX_SAFE_INTEGER },
+        { ...overflowRecord.book.lines[0]!, lineId: 'line-b', approvedCents: Number.MAX_SAFE_INTEGER },
+      ];
+      const hostedCatalog = createHostedCatalog({
+        drawsFor: () => ({
+          read: (jobId) => (jobId === 'SYN-READ-ERR' ? overflowRecord : null),
+          jobIds: () => ['SYN-READ-ERR'],
+        }),
+      });
+      const hostedOverflow = hostedCatalog.runOperation(hostedStore, 'draws.get_book', { jobId: 'SYN-READ-ERR' }, actor, now);
+      assert.equal(hostedOverflow.ok, false);
+      if (!hostedOverflow.ok) {
+        assert.equal(hostedOverflow.error.code, 'amount_out_of_range');
+        assert.equal(hostedCatalog.httpStatus(hostedOverflow), 422);
+      }
+    } finally {
+      sqlite.close();
+    }
+
+    // 3. Unreadable / corrupt draws.json continues to return 503 store_damaged.
+    writeFileSync(drawsPath, '{not-valid-json');
+    const damaged = runOperation(localStore, 'draws.get_book', { jobId: 'SYN-READ-ERR' }, actor, now);
+    assert.equal(damaged.ok, false);
+    if (!damaged.ok) {
+      assert.equal(damaged.error.code, 'store_damaged');
+      assert.equal(httpStatus(damaged), 503);
+    }
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

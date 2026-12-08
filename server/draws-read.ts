@@ -5,7 +5,7 @@
 import { readChangeOrders } from '../src/draws/change-orders.ts';
 import { customerDrawSources } from '../src/draws/customer-draws.ts';
 import { acceptedDrawTaxRate, bookLineTaxChoices, contingencyLedger, costPlusEntries } from '../src/draws/engine.ts';
-import { isBillingHeld, messageForCode, type DrawBook } from '../src/draws/model.ts';
+import { DrawsError, errorMessage, isBillingHeld, messageForCode, type DrawBook } from '../src/draws/model.ts';
 import { ownerContractAmounts, ownerItemHostDays } from '../src/draws/owner-items.ts';
 import { drawJobSummary, heldHistoryView } from '../src/draws/sheet-figures.ts';
 import { unresolvedBills } from '../src/draws/vendor-bills.ts';
@@ -93,6 +93,16 @@ export function createEstimateLockStatusOperation(ports: {
   };
 }
 
+function drawsReadFailure(error: unknown): never {
+  if (error instanceof DrawsError) {
+    const message = error.code === 'final_other_drafts_open' && Array.isArray(error.details.drawIds)
+      ? `Issue or delete these drafts before issuing the Final Draw: ${error.details.drawIds.join(', ')}.`
+      : errorMessage(error);
+    throw new OperationFailure(error.code, message, Object.keys(error.details).length > 0 ? error.details : undefined);
+  }
+  throw error;
+}
+
 /** Shared `draws.get_book` definition over Draw-book and invoice-facts read ports. */
 export function createDrawsGetBookOperation(ports: {
   drawsFor: (store: JobStore) => DrawsReadPort;
@@ -126,25 +136,29 @@ export function createDrawsGetBookOperation(ports: {
         throw new OperationFailure('unknown_job', messageForCode('unknown_job'), { jobId });
       }
       const lineTransferOwner = context.owner !== false;
-      const ownerFields = ports.ownerItemFields
-        ? ports.ownerItemFields(record)
-        : { ownerContract: ownerContractAmounts(record.book), ownerItemDays: ownerItemHostDays(record.book) };
-      return {
-        jobId,
-        revision: record.revision,
-        data: {
-          book: drawsBookView(record.book),
-          ...(record.book.ownerItemAdjustments?.length ? ownerFields : {}),
-          costEntries: costPlusEntries(record.book),
-          summary: drawJobSummary(record.book),
-          ...(isBillingHeld(record.book) ? { heldHistory: heldHistoryView(record.book) } : {}),
-          customerDrawSources: lineTransferOwner ? customerDrawSources(record.book) : [],
-          changeOrders: readChangeOrders(record.book),
-          contingency: contingencyLedger(record.book),
-          unresolved: unresolvedBills(record.book),
-          invoices: ports.readInvoices(context, record.book),
-        },
-      };
+      try {
+        const ownerFields = ports.ownerItemFields
+          ? ports.ownerItemFields(record)
+          : { ownerContract: ownerContractAmounts(record.book), ownerItemDays: ownerItemHostDays(record.book) };
+        return {
+          jobId,
+          revision: record.revision,
+          data: {
+            book: drawsBookView(record.book),
+            ...(record.book.ownerItemAdjustments?.length ? ownerFields : {}),
+            costEntries: costPlusEntries(record.book),
+            summary: drawJobSummary(record.book),
+            ...(isBillingHeld(record.book) ? { heldHistory: heldHistoryView(record.book) } : {}),
+            customerDrawSources: lineTransferOwner ? customerDrawSources(record.book) : [],
+            changeOrders: readChangeOrders(record.book),
+            contingency: contingencyLedger(record.book),
+            unresolved: unresolvedBills(record.book),
+            invoices: ports.readInvoices(context, record.book),
+          },
+        };
+      } catch (error) {
+        return drawsReadFailure(error);
+      }
     },
   };
 }
