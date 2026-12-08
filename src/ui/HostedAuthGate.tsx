@@ -4,6 +4,7 @@ import {
   applyHostedSessionProbeAsync,
   consumeHostedReturnHash,
   getHostedRuntimeStatus,
+  isHostedAwaitingConnection,
   isHostedOffline,
   isHostedSyncPaused,
   probeHostedSession,
@@ -37,6 +38,21 @@ export function useHostedSessionMode(): HostedSessionMode {
 
 export function useHostedRuntimeStatus(): HostedRuntimeStatus {
   return useSyncExternalStore(subscribeHostedRuntime, getHostedRuntimeStatus, getHostedRuntimeStatus);
+}
+
+function subscribeConnection(onChange: () => void) {
+  window.addEventListener('online', onChange);
+  window.addEventListener('offline', onChange);
+  return () => {
+    window.removeEventListener('online', onChange);
+    window.removeEventListener('offline', onChange);
+  };
+}
+
+export function useHostedAwaitingConnection(): boolean {
+  const runtime = useHostedRuntimeStatus();
+  const read = () => isHostedAwaitingConnection(runtime);
+  return useSyncExternalStore(subscribeConnection, read, read);
 }
 
 export function useHostedSessionActions(): HostedSessionActions {

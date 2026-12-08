@@ -399,6 +399,7 @@ test('local loopback mode with navigator.onLine=false keeps Jobs list reads, Job
   });
 
   await waitFor(() => jobsListCalls >= 1 && draftFlushCalls >= 1, 1500);
+  assert.equal(hostedSession.isHostedAwaitingConnection(), false, 'local loopback never reports a hosted connection wait');
   assert.ok(jobsListCalls >= 1, 'Jobs list read must not be suppressed in local mode when navigator.onLine === false');
   assert.ok(draftFlushCalls >= 1, 'Jobs/Estimate draft flush must not be suppressed in local mode when navigator.onLine === false');
 
@@ -704,6 +705,106 @@ test('hosted Cloudflare Access mode control: navigator.onLine=false pauses list 
   assert.equal(schedCurrent.saveState, 'synced');
   assert.equal(drawsCalls, 1, 'Hosted Draws controller must resume once browser is back online');
   assert.equal(drawsCurrent.saveState, 'synced');
+});
+
+test('hosted estimate footer follows the browser connection and says Saving only while the stored draft is being sent', async (t) => {
+  hostedSession.resetHostedSessionForTests();
+  jobSync.resetSyncForTests();
+  idb.databases.clear();
+  domWindow.localStorage.clear();
+  const jobId = 'SYN-HOSTED-WAIT-1';
+  domWindow.location.hash = `#/job/${jobId}/estimate`;
+  setBrowserOnline(false);
+  hostedSession.applyHostedSessionProbe(
+    { status: 'open', mode: 'cloudflare_access', email: 'owner@synthetic.example', workspaceId: 'ws-hosted-wait' },
+    'http://127.0.0.1:5197',
+    domWindow.localStorage,
+  );
+
+  const baseDraft = deriveDraft(starterTemplate, jobId);
+  const baseSnap: JobSnapshot = {
+    jobId,
+    customerName: 'Hosted Waiting Customer',
+    customerPhone: '555-0166',
+    siteLabel: '66 Synthetic Rd',
+    templateId: starterTemplate.id,
+    draft: baseDraft,
+    documents: [],
+  };
+  const pendingSnap: JobSnapshot = { ...baseSnap, draft: setQuantity(baseDraft, baseDraft.lines[0]!.lineId, 4) };
+  await jobSync.persistRecord({
+    snapshot: pendingSnap,
+    baseRevision: 1,
+    pending: { opId: 'op-hosted-wait-1', snapshot: pendingSnap, submitted: false },
+    conflict: null,
+    tabNotice: null,
+    saveState: 'local',
+    documentSync: {},
+    documentLocal: {},
+    pinnedPreview: null,
+    localRevision: 2,
+    stored: true,
+    browserSaveError: false,
+    writerId: 'tab-wait',
+  });
+
+  const sent: string[] = [];
+  let acknowledge = () => {};
+  const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+  t.mock.method(globalThis, 'fetch', (async (input, init) => {
+    const url = String(input);
+    if (url === `/api/jobs/${jobId}/draft` && init?.method === 'POST') {
+      const body = JSON.parse(String(init.body)) as { opId: string; baseRevision: number };
+      sent.push(body.opId);
+      await new Promise<void>((resolve) => { acknowledge = resolve; });
+      return json({ status: 'accepted', opId: body.opId, baseRevision: body.baseRevision, revision: 2, contentHash: 'hash-wait-2', stable: true });
+    }
+    if (url === `/api/jobs/${jobId}`) return json({ revision: 1, snapshot: baseSnap });
+    return json({ error: 'not_found' }, 404);
+  }) as typeof fetch);
+
+  const status = await vite.ssrLoadModule('/src/shell/status.ts') as typeof import('../shell/status.ts');
+  const footer = () => status.statusItems().find((item) => item.key === 'estimate');
+  const short = () => footer()?.short ?? '';
+  const setConnection = async (online: boolean) => {
+    setBrowserOnline(online);
+    await act(async () => {
+      domWindow.dispatchEvent(new domWindow.Event(online ? 'online' : 'offline'));
+    });
+  };
+
+  const container = domDocument.createElement('div');
+  domDocument.body.append(container);
+  const rootEl = createRoot(container as unknown as HTMLElement);
+  t.after(async () => {
+    acknowledge();
+    await act(async () => { rootEl.unmount(); });
+    container.remove();
+    setBrowserOnline(true);
+    hostedSession.resetHostedSessionForTests();
+    jobSync.resetSyncForTests();
+  });
+  await act(async () => { rootEl.render(createElement(JobApp)); });
+
+  await waitFor(() => short().endsWith('Waiting to send'));
+  assert.match(short(), /Waiting to send$/);
+  assert.match(footer()!.detail, /Saved in this browser\. Waiting for a connection to sync your changes\.$/);
+  assert.deepEqual(sent, [], 'nothing is sent while the browser is offline');
+
+  await setConnection(true);
+  await waitFor(() => sent.length === 1);
+  assert.deepEqual(sent, ['op-hosted-wait-1'], 'the stored change is replayed under its own id');
+  assert.match(short(), /Saving$/, 'a send without an answer yet is saving');
+
+  await setConnection(false);
+  assert.match(short(), /Waiting to send$/, 'losing the connection updates the footer without another edit');
+  await setConnection(true);
+  assert.match(short(), /Saving$/);
+
+  await act(async () => { acknowledge(); });
+  await waitFor(() => short().endsWith('Saved'));
+  assert.match(short(), /Saved$/);
+  assert.equal(sent.length, 1);
 });
 
 test('Needs proof #2: holding a pending IndexedDB job write beyond re-entry grace period blocks navigation and preserves the edit', async (t) => {
