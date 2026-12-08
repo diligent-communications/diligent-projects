@@ -10,6 +10,7 @@ import { DurableObject } from 'cloudflare:workers';
 import type { HostedEnv, TransactionalStorageLike } from './types.ts';
 import { handleHostedFetch, handleWorkspaceApiRequest } from './workspace-handler.ts';
 import { createHostedWorkspaceStore, type HostedWorkspaceStore } from './workspace-store.ts';
+import type { CustodyPolicy } from './approved-source-custody.ts';
 
 type DurableObjectStateLike = {
   storage: TransactionalStorageLike;
@@ -17,6 +18,8 @@ type DurableObjectStateLike = {
 };
 
 export class ProjectsWorkspaceDO extends DurableObject<HostedEnv> {
+  /** Only a separate synthetic test entrypoint supplies a fixture registry. */
+  protected approvedSourcePolicy?: CustodyPolicy;
   private readonly store: HostedWorkspaceStore;
   private readonly workspaceId: string;
 
@@ -30,6 +33,7 @@ export class ProjectsWorkspaceDO extends DurableObject<HostedEnv> {
     return handleWorkspaceApiRequest(this.store, this.env.PROJECTS_FILES, this.workspaceId, request, {
       assets: this.env.ASSETS,
       timeZone: this.env.WORKSPACE_TIMEZONE,
+      approvedSourcePolicy: this.approvedSourcePolicy,
     });
   }
 }

@@ -14,6 +14,9 @@ import { logoMediaType } from '../server/billing-logo.ts';
 import { catalogView, findOperation, OperationFailure, validateInput, type FieldSchema, type OperationAnswer, type OperationDefinition } from '../server/operations.ts';
 import { maxDocumentBytes, oversizeDocumentMessage, refusedJsonNumber, refusedJsonNumberMessage } from '../src/jobs/limits.ts';
 import { wordingFileLimit } from '../src/documents/wording.ts';
+import {
+  maxApprovedFormBytes, maxContractPinBytes, maxContractTemplateBytes,
+} from '../src/documents/approved-source-limits.ts';
 import { themeFileLimit, type SavedTheme } from '../src/theme/theme.js';
 import { themeFileText } from '../src/theme/theme-file.ts';
 import { maxLogoBytes } from '../src/billing/model.ts';
@@ -22,7 +25,7 @@ import { pairBrowser } from './pair.ts';
 
 export type CliResult = { code: number; stdout: string; stderr: string };
 
-const globalFlags = ['api', 'actor-label', 'input', 'file', 'out', 'overwrite'];
+const globalFlags = ['api', 'actor-label', 'input', 'file', 'pin-file', 'out', 'overwrite'];
 /** Operations that take file bytes, which --file reads from disk. */
 const fileOperationsWithMetadata = new Set([
   'draws.attach_bill_document', 'draws.attach_change_order_document', 'contract.record_signed', 'contract.attach_signed_copy',
@@ -32,7 +35,7 @@ const fileOperations = new Set(['document.attach', 'draws.register_bill', 'draws
 const wordingFileOperation = 'documents.load_wording';
 const themeFileOperation = 'theme.save';
 const formFileOperation = 'documents.load_form';
-const formFileLimit = 4 * 1024 * 1024;
+const templateFileOperation = 'documents.load_contract_template';
 
 function usage(): string {
   const lines = [
@@ -56,6 +59,7 @@ function usage(): string {
     `  --file <path>          Read a wording pack JSON file (up to 256 KB) for ${wordingFileOperation}.`,
     `  --file <path>          Read a theme JSON file (up to 64 KB) for ${themeFileOperation}.`,
     `  --file <path>          Read an approved form original PDF (up to 4 MB) for ${formFileOperation}.`,
+    `  --file <docx> --pin-file <json>   Read the original and reviewed pin for ${templateFileOperation}.`,
     '',
     'A write needs --baseRevision (from job.read, schedule.read, draws.get_book, contract.read, or for Billing the record\'s own',
     'billing.get_settings, billing.get_customer, billing.get_invoice, or documents.wording_status) and takes --requestId; one is made up',
@@ -192,6 +196,21 @@ export async function runCli(argv: string[], env: Record<string, string | undefi
     }
   }
   const file = flags.get('file');
+  const pinFile = flags.get('pin-file');
+  if (pinFile !== undefined) {
+    if (definition.name !== templateFileOperation) return usageError(`--pin-file is only for ${templateFileOperation}.`, definition.name);
+    try {
+      if (statSync(pinFile).size > maxContractPinBytes) return usageError('--pin-file must be at most 512 KB.', definition.name);
+      const bytes = readFileSync(pinFile);
+      if (bytes.length > maxContractPinBytes) return usageError('--pin-file must be at most 512 KB.', definition.name);
+      const raw = bytes.toString('utf8').replace(/^\uFEFF/, '');
+      const number = refusedJsonNumber(raw);
+      if (number !== null) return usageError(refusedJsonNumberMessage(number), definition.name);
+      input.pin = JSON.parse(raw);
+    } catch {
+      return usageError('--pin-file must be a readable JSON pin.', definition.name);
+    }
+  }
   if (file !== undefined && definition.name === themeFileOperation) {
     try {
       if (statSync(file).size > themeFileLimit) return usageError('--file must be at most 64 KB.', definition.name);
@@ -206,10 +225,19 @@ export async function runCli(argv: string[], env: Record<string, string | undefi
     }
   } else if (file !== undefined && definition.name === formFileOperation) {
     try {
-      if (statSync(file).size > formFileLimit) return usageError('--file must be at most 4 MB.', definition.name);
+      if (statSync(file).size > maxApprovedFormBytes) return usageError('--file must be at most 4 MB.', definition.name);
       const bytes = readFileSync(file);
-      if (bytes.length > formFileLimit) return usageError('--file must be at most 4 MB.', definition.name);
+      if (bytes.length > maxApprovedFormBytes) return usageError('--file must be at most 4 MB.', definition.name);
       input.bytesBase64 = bytes.toString('base64');
+    } catch {
+      return usageError('--file could not be read.', definition.name);
+    }
+  } else if (file !== undefined && definition.name === templateFileOperation) {
+    try {
+      if (statSync(file).size > maxContractTemplateBytes) return usageError('--file must be at most 8 MB.', definition.name);
+      const bytes = readFileSync(file);
+      if (bytes.length > maxContractTemplateBytes) return usageError('--file must be at most 8 MB.', definition.name);
+      input.docxBase64 = bytes.toString('base64');
     } catch {
       return usageError('--file could not be read.', definition.name);
     }
@@ -223,7 +251,7 @@ export async function runCli(argv: string[], env: Record<string, string | undefi
       return usageError('--file must be a readable JSON wording pack.', definition.name);
     }
   } else if (file !== undefined) {
-    if (!fileOperations.has(definition.name)) return usageError(`--file is only for ${[...fileOperations, wordingFileOperation, themeFileOperation, formFileOperation].join(', ')}.`, definition.name);
+    if (!fileOperations.has(definition.name)) return usageError(`--file is only for ${[...fileOperations, wordingFileOperation, themeFileOperation, formFileOperation, templateFileOperation].join(', ')}.`, definition.name);
     let size: number;
     try {
       size = statSync(file).size;

@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { deflateRawSync, inflateRawSync, inflateSync } from 'node:zlib';
 import {
   OriginalTemplateError,
   originalTemplatePinDigest,
@@ -18,7 +17,8 @@ import {
   PdfImportError,
   type ImportedPdfDocument,
 } from '../src/documents/pdf-page-import.ts';
-import { maxDocxPartUncompressedBytes } from '../src/documents/docx-zip.ts';
+import { contractTemplateIdPattern, maxContractTemplateBytes } from '../src/documents/approved-source-limits.ts';
+import { inflatePdf, nodeDocxCodecs } from './approved-source-codecs.ts';
 import { writeStage } from './billing-logo.ts';
 import { OperationFailure } from './catalog.ts';
 import { isSharingError, renameStoreFile } from './rename-store-file.ts';
@@ -28,22 +28,12 @@ import { isSharingError, renameStoreFile } from './rename-store-file.ts';
  * Never shipped in this repository and never returned in status or logs.
  */
 export const contractTemplateFolder = 'contract-templates';
-export const maxContractTemplateBytes = 8 * 1024 * 1024;
 export const maxRenderedAgreementPdfBytes = 8 * 1024 * 1024;
-export const contractTemplateIdPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,60}$/;
+export { contractTemplateIdPattern, maxContractTemplateBytes, nodeDocxCodecs };
 
 export const contractTemplateBackupFiles = {
   files: new RegExp(`^${contractTemplateFolder}/[A-Za-z0-9][A-Za-z0-9._-]{0,60}/(template\\.docx|pin\\.json)$`),
 };
-
-export const nodeDocxCodecs = {
-  inflateRaw: (bytes: Uint8Array, maxOutputLength = maxDocxPartUncompressedBytes) =>
-    new Uint8Array(inflateRawSync(bytes, { maxOutputLength: Math.min(maxOutputLength, maxDocxPartUncompressedBytes) })),
-  deflateRaw: (bytes: Uint8Array) => new Uint8Array(deflateRawSync(bytes)),
-};
-
-const inflatePdf = (bytes: Uint8Array, maxOutputLength = maxPdfStreamUncompressedBytes) =>
-  new Uint8Array(inflateSync(bytes, { maxOutputLength: Math.min(maxOutputLength, maxPdfStreamUncompressedBytes) }));
 
 export const nodeContractConverterCodecs = {
   inflateRaw: nodeDocxCodecs.inflateRaw,

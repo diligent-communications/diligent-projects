@@ -32,6 +32,8 @@ import type {
 } from './types.ts';
 import { handleHostedFetch, handleWorkspaceApiRequest } from './workspace-handler.ts';
 import { createHostedWorkspaceStore } from './workspace-store.ts';
+import { hostedSourceFixture } from '../checks/hosted-approved-source-fixture.ts';
+import type { CustodyPolicy } from './approved-source-custody.ts';
 
 import { encode as encodePng } from 'fast-png';
 
@@ -239,6 +241,7 @@ function createHarness(
     r2?: ReturnType<typeof createMemoryR2>;
     now?: () => string;
     timeZone?: string;
+    approvedSourcePolicy?: CustodyPolicy;
   } = {},
 ) {
   const workspaceId = (options.workspaceId ?? 'default').trim() || 'default';
@@ -259,6 +262,7 @@ function createHarness(
             now: getNow,
             assets,
             timeZone,
+            approvedSourcePolicy: options.approvedSourcePolicy,
           }),
       }),
       getByName: () => ({
@@ -267,6 +271,7 @@ function createHarness(
             now: getNow,
             assets,
             timeZone,
+            approvedSourcePolicy: options.approvedSourcePolicy,
           }),
       }),
     },
@@ -1348,5 +1353,107 @@ test('R2 logo custody retry, conditional PUT/digest refusal, transient read resi
   } finally {
     harness.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('hosted approved sources require independent registry and review, and retain exact private version receipts', async () => {
+  const access = await createAccessFixture();
+  const f = hostedSourceFixture();
+  const real = createHarness(':memory:', access.env);
+  const synthetic = createHarness(':memory:', access.env, { approvedSourcePolicy: f.policy, workspaceId: 'synthetic-preview' });
+  const actor = { kind: 'agent' as const, label: 'Fixture CLI' };
+  const auth = { jwt: access.ownerJwt, actor, extraHeaders: { 'x-projects-owner-email': 'spoof@synthetic.example' } };
+  const call = (operation: string, input: Record<string, unknown> = {}) => postOp(synthetic.env, access.authOptions, operation, input, auth);
+  const loadTemplate = 'documents.load_contract_template';
+  const loadForm = 'documents.load_form';
+  const initial = { ...f.template, requestId: 'source-first', baseRevision: 0 };
+  try {
+    assert.equal((await postOp(real.env, access.authOptions, loadForm, { ...f.form, requestId: 'form-1', baseRevision: 0 }, auth)).status, 422);
+    assert.equal((await postOp(real.env, access.authOptions, loadTemplate, initial, auth)).status, 403);
+    assert.equal((await postOp(synthetic.env, access.authOptions, loadTemplate, initial, { actor })).status, 401);
+    assert.deepEqual(real.r2.counts(), { puts: 0, gets: 0, deletes: 0 });
+    assert.deepEqual((await call('documents.template_status')).body.result, { revision: 0, templates: [] });
+    assert.equal((await call(loadTemplate, { ...initial, baseRevision: undefined })).status, 428);
+    const first = await call(loadTemplate, initial);
+    assert.equal(first.status, 200);
+    assert.equal((first.body.result as { revision: number }).revision, 1);
+    const info = JSON.stringify(first.body.result);
+    for (const privateValue of [f.template.templateId, f.template.pin.title!, f.template.pin.templateSha256, f.template.pin.fields[0]!.token]) {
+      assert.ok(!info.includes(privateValue));
+    }
+    const current = synthetic.store.approvedSources.current('template')[0]!;
+    assert.equal(current.owner, 'owner@synthetic.example');
+    assert.deepEqual(current.actor, actor);
+    const replace = await call(loadTemplate, { ...f.replacement, requestId: 'source-second', baseRevision: 1 });
+    assert.equal(replace.status, 200);
+    const noop = await call(loadTemplate, { ...f.replacement, requestId: 'source-second-noop', baseRevision: 2 });
+    assert.equal((noop.body.result as { loaded: boolean }).loaded, false);
+    assert.equal((noop.body.result as { revision: number }).revision, 2);
+    assert.equal(synthetic.r2.objects.size, 3, 'one shared DOCX and two separately retained pins');
+    const writes = synthetic.r2.counts().puts;
+    assert.deepEqual((await call(loadTemplate, initial)).body.result, first.body.result);
+    const changedReplay = await call(loadTemplate, { ...initial, ...f.replacement });
+    assert.equal((changedReplay.body.error as { code: string }).code, 'request_id_reused');
+    assert.equal((await call(loadForm, { ...f.form, requestId: 'stale-form', baseRevision: 0 })).status, 409);
+    assert.equal(synthetic.r2.counts().puts, writes);
+    const loadedForm = await call(loadForm, { ...f.form, requestId: 'form-1', baseRevision: 2 });
+    assert.equal(loadedForm.status, 200);
+    assert.equal((loadedForm.body.result as { revision: number }).revision, 3);
+    assert.equal((await call('documents.form_status')).body.ok, true);
+    assert.equal(synthetic.store.approvedSources.revision(), 3);
+    assert.equal(synthetic.r2.counts().deletes, 0);
+  } finally {
+    real.close();
+    synthetic.close();
+  }
+});
+
+test('hosted approved source failures leave no SQL selection or receipt, and an exact retry resumes staged bytes', async () => {
+  const access = await createAccessFixture();
+  const f = hostedSourceFixture();
+  let unavailable = true;
+  let readUnavailable = false;
+  const r2 = createMemoryR2({
+    async onPut(key) {
+      if (unavailable && key.includes('/pin/')) throw new Error('synthetic storage failure');
+      return 'passthrough';
+    },
+    async onGet() {
+      if (readUnavailable) throw new Error('synthetic read failure');
+      return 'passthrough';
+    },
+  });
+  const harness = createHarness(':memory:', access.env, { r2, approvedSourcePolicy: f.policy });
+  const input = { ...f.template, requestId: 'retry-fixture', baseRevision: 0 };
+  const auth = { jwt: access.ownerJwt };
+  const keys = () => [...r2.objects.keys()];
+  const load = () => postOp(harness.env, access.authOptions, 'documents.load_contract_template', input, auth);
+  try {
+    const failed = await load();
+    assert.equal(failed.status, 503);
+    assert.equal((failed.body.error as { code: string }).code, 'approved_source_unavailable');
+    assert.equal(harness.store.approvedSources.revision(), 0);
+    assert.equal(harness.store.approvedSources.receipt(input.requestId), undefined);
+    assert.deepEqual(keys(), ['default/approved-sources/docx/' + f.template.pin.templateSha256]);
+    unavailable = false;
+    harness.db.exec("CREATE TRIGGER test_abort_receipt BEFORE INSERT ON approved_source_requests BEGIN SELECT RAISE(ABORT, 'test'); END");
+    assert.equal((await load()).status, 500);
+    assert.equal(harness.store.approvedSources.revision(), 0);
+    assert.deepEqual(harness.store.approvedSources.current('template'), []);
+    harness.db.exec('DROP TRIGGER test_abort_receipt');
+    assert.equal((await load()).status, 200);
+    assert.equal(harness.store.approvedSources.revision(), 1);
+    assert.equal(keys().length, 2);
+    readUnavailable = true;
+    const status = () => postOp(harness.env, access.authOptions, 'documents.template_status', {}, auth);
+    const unreadable = await status();
+    assert.equal((unreadable.body.result as { templates: { state: string }[] }).templates[0]?.state, 'unreadable');
+    readUnavailable = false;
+    const original = r2.objects.get(keys()[0]!)!;
+    original.bytes[0] = 0;
+    const damaged = await status();
+    assert.equal((damaged.body.result as { templates: { state: string }[] }).templates[0]?.state, 'unverified');
+  } finally {
+    harness.close();
   }
 });

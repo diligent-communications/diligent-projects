@@ -96,7 +96,8 @@ function fromAnswer(answer: { ok: false; error: { code: string; message: string 
 export async function readContractTemplates(fetcher?: typeof fetch): Promise<Outcome<InstalledContractTemplate[]>> {
   const answer = await callDrawsOperation('documents.template_status', {}, fetcher);
   if (!answer.ok) return fromAnswer(answer);
-  const result = answer.result as { templates?: unknown } | null;
+  const result = answer.result as { templates?: unknown; revision?: number } | null;
+  if (typeof result?.revision === 'number') return { ok: true, value: [] };
   if (!Array.isArray(result?.templates)) {
     return refused('contract_templates_unreadable', 'Installed contract templates could not be read.');
   }

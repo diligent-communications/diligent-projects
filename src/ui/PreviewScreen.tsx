@@ -10,6 +10,7 @@ import { sameJobSnapshot, type LocalRecord } from '../jobs/revision';
 import { ViewHead } from '../shell/AppShell';
 import { AcceptanceSelect } from './AcceptanceSelect';
 import { ContractBar, type ContractKeepControls } from './ContractBar';
+import { useHostedSessionMode } from './HostedAuthGate.tsx';
 import {
   keepContractPaper,
   readContractStanding,
@@ -194,6 +195,7 @@ export function templatePreviewQueryKey(input: {
 export function PreviewScreen({
   record, unsavedEdit, loadRefreshSettled, refreshSavedCopy, isCurrent, onPin, view, onViewChange, onDownloadProposal, onDownloadContract, templateDraftStorage,
 }: PreviewProps) {
+  const originalTemplateEnabled = useHostedSessionMode() === 'local';
   const jobId = record.snapshot.jobId;
   const [fallbackDraftStorage] = useState<ContractTemplateDraftStorage>(() => browserContractTemplateDraftStorage());
   const draftStorage = templateDraftStorage ?? fallbackDraftStorage;
@@ -322,7 +324,7 @@ export function PreviewScreen({
       refreshSavedCopy(),
       readEstimateLock(jobId),
       contractView ? readContractStanding(jobId) : Promise.resolve(null),
-      contractView ? readContractTemplates() : Promise.resolve(null),
+      contractView && originalTemplateEnabled ? readContractTemplates() : Promise.resolve(null),
     ]).then(([, lock, standingResult, templates]) => {
       if (!live) return;
       const contractStanding = standingResult && standingResult.ok ? standingResult.value : null;
@@ -341,7 +343,7 @@ export function PreviewScreen({
       }));
     });
     return () => { live = false; };
-  }, [jobId, baseRevision, snapshot, focus, loadRefreshSettled, refreshSavedCopy, contractView]);
+  }, [jobId, baseRevision, snapshot, focus, loadRefreshSettled, refreshSavedCopy, contractView, originalTemplateEnabled]);
 
   const currentVisit = visit?.jobId === jobId ? visit : null;
   const lock = currentVisit?.lock;
@@ -389,7 +391,7 @@ export function PreviewScreen({
   if (jobDraftRef.current?.jobId !== jobId) {
     jobDraftRef.current = activeJobDraft;
   }
-  const requestedTemplateId = !keptContract ? (activeJobDraft?.selectedTemplateId ?? '') : '';
+  const requestedTemplateId = originalTemplateEnabled && !keptContract ? (activeJobDraft?.selectedTemplateId ?? '') : '';
   const activeTemplateEntry = requestedTemplateId ? (activeJobDraft?.templates[requestedTemplateId] ?? null) : null;
   const defaultProjectName = lock?.packet?.siteLabel?.trim() || pinned?.packet?.siteLabel?.trim() || snapshot.siteLabel.trim();
   const savedTemplateProjectName = activeTemplateEntry?.projectName ?? null;
@@ -1007,7 +1009,7 @@ export function PreviewScreen({
     },
     onProjectNameCommit: commitProjectName,
     onKeep() { void handleKeepContract(); },
-    template: (verifiedTemplates.length > 0 || Boolean(requestedTemplateId) || templatesState?.ok === false) ? {
+    template: originalTemplateEnabled && (verifiedTemplates.length > 0 || Boolean(requestedTemplateId) || templatesState?.ok === false) ? {
       templates: verifiedTemplates,
       selectedTemplateId: requestedTemplateId,
       selectionIssue: visibleSelectionIssue,
