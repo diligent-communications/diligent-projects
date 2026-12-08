@@ -1328,6 +1328,7 @@ type PdfToken = {
   text: string;
   bbox: PdfRect;
   artifactRole?: 'header' | 'footer' | 'other';
+  coreRejectedSpanId?: number;
 };
 
 type RejectedDiag = {
@@ -1336,6 +1337,34 @@ type RejectedDiag = {
   bbox: PdfRect;
   reason: PdfSpanRejectionReason;
 };
+
+type CoreRejectedVisibleSpan = {
+  id: number;
+  pageIndex: number;
+  normalized: string;
+  bbox: PdfRect;
+  reason: PdfSpanRejectionReason;
+};
+
+const potentiallyVisibleRejectionReasons: ReadonlySet<PdfSpanRejectionReason> = new Set([
+  'microscopic',
+  'clipped',
+  'off_page',
+  'below_printable_body',
+]);
+
+function isCoreRejectedSpanPotentiallyVisible(
+  span: PdfEvidenceSpan,
+  reason: PdfSpanRejectionReason,
+  pageW: number,
+  pageH: number,
+): boolean {
+  if (!potentiallyVisibleRejectionReasons.has(reason)) return false;
+  if (span.rasterVisible === false) return false;
+  if (span.colorLuminance > maxWhiteLum && span.hasDarkBackground !== true && span.rasterVisible !== true) return false;
+  if (span.bbox.x1 <= 0 || span.bbox.y1 <= 0 || span.bbox.x0 >= pageW || span.bbox.y0 >= pageH) return false;
+  return true;
+}
 
 function isFiniteRect(rect: unknown): rect is PdfRect {
   if (!rect || typeof rect !== 'object') return false;
@@ -1562,31 +1591,37 @@ function matchPartToZoneLines(
   return matched;
 }
 
+function buildVisualLines(tokens: readonly PdfToken[]): VisualLine[] {
+  const lines: VisualLine[] = [];
+  for (const tok of sortReadingOrder(tokens)) {
+    const line = lines.find((l) => Math.abs(l.y0 - tok.bbox.y0) <= lineMergeTolPt);
+    if (line) {
+      line.tokens.push(tok);
+      line.y0 = Math.min(line.y0, tok.bbox.y0);
+      line.y1 = Math.max(line.y1, tok.bbox.y1);
+    } else {
+      lines.push({ pageIndex: tok.pageIndex, y0: tok.bbox.y0, y1: tok.bbox.y1, text: '', tokens: [tok] });
+    }
+  }
+  for (const l of lines) {
+    l.tokens.sort((a, b) => a.bbox.x0 - b.bbox.x0 || a.id - b.id);
+    l.text = l.tokens.map((t) => t.text).join(' ');
+  }
+  lines.sort((a, b) => a.y0 - b.y0);
+  return lines;
+}
+
 function isolateHeadersFooters(
   pagesTokens: readonly (readonly PdfToken[])[],
   plan: DocxVerificationPlan,
   pageHeights: readonly number[],
-): { bodyTokens: PdfToken[]; headerFooterTokens: PdfToken[]; isolatedLineCount: number } {
-  const linesByPage: VisualLine[][] = pagesTokens.map((tokens) => {
-    const lines: VisualLine[] = [];
-    for (const tok of sortReadingOrder(tokens)) {
-      const line = lines.find((l) => Math.abs(l.y0 - tok.bbox.y0) <= lineMergeTolPt);
-      if (line) {
-        line.tokens.push(tok);
-        line.y0 = Math.min(line.y0, tok.bbox.y0);
-        line.y1 = Math.max(line.y1, tok.bbox.y1);
-      } else {
-        lines.push({ pageIndex: tok.pageIndex, y0: tok.bbox.y0, y1: tok.bbox.y1, text: '', tokens: [tok] });
-      }
-    }
-    for (const l of lines) {
-      l.tokens.sort((a, b) => a.bbox.x0 - b.bbox.x0 || a.id - b.id);
-      l.text = l.tokens.map((t) => t.text).join(' ');
-    }
-    lines.sort((a, b) => a.y0 - b.y0);
-    return lines;
-  });
-
+  belowPrintableTokensByPage: readonly (readonly PdfToken[])[] = [],
+): {
+  bodyTokens: PdfToken[];
+  headerFooterTokens: PdfToken[];
+  isolatedLineCount: number;
+  isolatedBelowTokenIds: Set<number>;
+} {
   // Positive-only running furniture isolation:
   // A line is isolated ONLY if it lies strictly inside the DOCX header/footer margin zone AND
   // matches a referenced DOCX header/footer part pattern 1-to-1 (never guessed by repetition or substring).
@@ -1594,12 +1629,15 @@ function isolateHeadersFooters(
   const maxExpectedPageNum = Math.max(1, pagesTokens.length);
   const bodyTokens: PdfToken[] = [];
   const headerFooterTokens: PdfToken[] = [];
+  const isolatedBelowTokenIds = new Set<number>();
   let isolatedLineCount = 0;
 
-  linesByPage.forEach((lines, p) => {
+  pagesTokens.forEach((pageTokens, p) => {
+    const lines = buildVisualLines(pageTokens);
     const h = pageHeights[p] ?? plan.pageHeightPt;
     const footerZoneMinY = h - plan.marginsPt.bottom - 4;
-    const isolatedIndices = new Set<number>();
+    const isolatedHeaderIndices = new Set<number>();
+    const isolatedNormalTokenIds = new Set<number>();
 
     if (plan.headerParts.length > 0) {
       const topIndices: number[] = [];
@@ -1616,40 +1654,52 @@ function isolateHeadersFooters(
           const hit = matchPartToZoneLines(part, topLines, maxExpectedPageNum);
           if (hit.size > best.size) best = hit;
         }
-        for (const localIdx of best) isolatedIndices.add(topIndices[localIdx]!);
+        for (const localIdx of best) {
+          const origIdx = topIndices[localIdx]!;
+          isolatedHeaderIndices.add(origIdx);
+          const line = lines[origIdx]!;
+          for (const tok of line.tokens) isolatedNormalTokenIds.add(tok.id);
+          headerFooterTokens.push(...line.tokens);
+          isolatedLineCount += 1;
+        }
       }
     }
 
     if (plan.footerParts.length > 0) {
-      const botIndices: number[] = [];
-      const botLines: VisualLine[] = [];
+      const footerCandidateTokens: PdfToken[] = [];
       lines.forEach((l, idx) => {
-        if (!isolatedIndices.has(idx) && l.y0 >= footerZoneMinY) {
-          botIndices.push(idx);
-          botLines.push(l);
+        if (!isolatedHeaderIndices.has(idx) && l.y0 >= footerZoneMinY) {
+          footerCandidateTokens.push(...l.tokens);
         }
       });
-      if (botLines.length > 0) {
-        let best = new Set<number>();
-        for (const part of plan.footerParts) {
-          const hit = matchPartToZoneLines(part, botLines, maxExpectedPageNum);
-          if (hit.size > best.size) best = hit;
+      for (const bt of belowPrintableTokensByPage[p] ?? []) footerCandidateTokens.push(bt);
+      if (footerCandidateTokens.length > 0) {
+        const botLines = buildVisualLines(footerCandidateTokens).filter((l) => l.y0 >= footerZoneMinY);
+        if (botLines.length > 0) {
+          let best = new Set<number>();
+          for (const part of plan.footerParts) {
+            const hit = matchPartToZoneLines(part, botLines, maxExpectedPageNum);
+            if (hit.size > best.size) best = hit;
+          }
+          for (const localIdx of best) {
+            const line = botLines[localIdx]!;
+            for (const tok of line.tokens) {
+              if (tok.coreRejectedSpanId !== undefined) isolatedBelowTokenIds.add(tok.id);
+              else isolatedNormalTokenIds.add(tok.id);
+            }
+            headerFooterTokens.push(...line.tokens);
+            isolatedLineCount += 1;
+          }
         }
-        for (const localIdx of best) isolatedIndices.add(botIndices[localIdx]!);
       }
     }
 
-    lines.forEach((l, idx) => {
-      if (isolatedIndices.has(idx)) {
-        headerFooterTokens.push(...l.tokens);
-        isolatedLineCount += 1;
-      } else {
-        bodyTokens.push(...l.tokens);
-      }
-    });
+    for (const tok of pageTokens) {
+      if (!isolatedNormalTokenIds.has(tok.id)) bodyTokens.push(tok);
+    }
   });
 
-  return { bodyTokens: sortReadingOrder(bodyTokens), headerFooterTokens, isolatedLineCount };
+  return { bodyTokens: sortReadingOrder(bodyTokens), headerFooterTokens, isolatedLineCount, isolatedBelowTokenIds };
 }
 
 // ---------------------------------------------------------------------------
@@ -2152,10 +2202,14 @@ export function verifyRenderedContractCompleteness(input: VerifyRenderedContract
   const planSha256 = sha256Hex(canonicalJson(plan));
 
   let nextTokenId = 1;
+  let nextCoreRejectedId = 1;
   let totalUnmapped = 0;
   const counters: EvidenceValidationCounters = { totalSpans: 0, totalRejectedSpans: 0, totalChars: 0, totalTokens: 0 };
   const allTokensByPage: PdfToken[][] = [];
+  const belowPrintableTokensByPage: PdfToken[][] = [];
+  const belowPrintableTokenIdsBySpan = new Map<number, number[]>();
   const rejectedDiagnostics: RejectedDiag[] = [];
+  const coreRejectedVisible: CoreRejectedVisibleSpan[] = [];
   const pageHeights: number[] = [];
 
   for (let i = 0; i < evidence.pages.length; i += 1) {
@@ -2217,6 +2271,7 @@ export function verifyRenderedContractCompleteness(input: VerifyRenderedContract
     }
 
     const pageTokens: PdfToken[] = [];
+    const pageBelowPrintableTokens: PdfToken[] = [];
     for (const span of evPage.spans) {
       validateEvidenceSpan(span, evidence.capabilities, i, counters);
       const norm = normalizeLegalText(span.text);
@@ -2224,6 +2279,23 @@ export function verifyRenderedContractCompleteness(input: VerifyRenderedContract
       const rejection = spanRejectionReason(span, evPage.width, evPage.height, printableBottomPt);
       if (rejection) {
         rejectedDiagnostics.push({ pageIndex: i, normalized: norm, bbox: span.bbox, reason: rejection });
+        if (isCoreRejectedSpanPotentiallyVisible(span, rejection, evPage.width, evPage.height)) {
+          const spanId = nextCoreRejectedId++;
+          coreRejectedVisible.push({ id: spanId, pageIndex: i, normalized: norm, bbox: span.bbox, reason: rejection });
+          if (rejection === 'below_printable_body') {
+            const spanTokenIds: number[] = [];
+            for (const wb of spanToWordBoxes(span)) {
+              counters.totalTokens += 1;
+              if (counters.totalTokens > maxEvidenceTotalTokens) {
+                fail('unsupported_extraction_evidence', 'evidence_bounds_exceeded', `Total extracted evidence token count exceeds ${maxEvidenceTotalTokens}.`, { page: i + 1, totalTokens: counters.totalTokens });
+              }
+              const tokId = nextTokenId++;
+              spanTokenIds.push(tokId);
+              pageBelowPrintableTokens.push({ id: tokId, pageIndex: i, text: wb.text, bbox: wb.bbox, coreRejectedSpanId: spanId });
+            }
+            belowPrintableTokenIdsBySpan.set(spanId, spanTokenIds);
+          }
+        }
         continue;
       }
       for (const wb of spanToWordBoxes(span)) {
@@ -2235,6 +2307,7 @@ export function verifyRenderedContractCompleteness(input: VerifyRenderedContract
       }
     }
     allTokensByPage.push(pageTokens);
+    belowPrintableTokensByPage.push(pageBelowPrintableTokens);
   }
 
   // Recompute canonical evidence SHA-256 after all bounds are verified and confirm the sealed payload was not mutated in place.
@@ -2254,7 +2327,18 @@ export function verifyRenderedContractCompleteness(input: VerifyRenderedContract
   if (allTokensByPage.every((list) => list.length === 0)) fail('rendered_agreement_pdf_unverifiable', 'no_extractable_text', 'Rendered PDF contains zero extractable visible text (rasterized or outlined output).');
 
   // 5. Isolate positively identified running headers/footers and verify zero unreplaced template tokens remain.
-  const { bodyTokens, headerFooterTokens, isolatedLineCount } = isolateHeadersFooters(allTokensByPage, plan, pageHeights);
+  const { bodyTokens, headerFooterTokens, isolatedLineCount, isolatedBelowTokenIds } = isolateHeadersFooters(
+    allTokensByPage,
+    plan,
+    pageHeights,
+    belowPrintableTokensByPage,
+  );
+  const exemptedCoreRejectedSpanIds = new Set<number>();
+  for (const [spanId, tokIds] of belowPrintableTokenIdsBySpan) {
+    if (tokIds.length > 0 && tokIds.every((id) => isolatedBelowTokenIds.has(id))) {
+      exemptedCoreRejectedSpanIds.add(spanId);
+    }
+  }
   if (plan.forbiddenTokens.length > 0) {
     for (const tok of [...bodyTokens, ...headerFooterTokens]) {
       for (const forbidden of plan.forbiddenTokens) {
@@ -2423,7 +2507,8 @@ export function verifyRenderedContractCompleteness(input: VerifyRenderedContract
     tablesVerified += 1;
   }
 
-  // 7. One-to-one visible body content reconciliation: fail closed on any unconsumed visible body token.
+  // 7. One-to-one visible body content reconciliation: fail closed on any unconsumed visible body token
+  //    or any potentially visible core-rejected extra span not exempted as exact referenced footer furniture.
   const unconsumedBodyTokens = bodyTokens.filter((t) => !consumed.has(t.id));
   if (unconsumedBodyTokens.length > 0) {
     const first = unconsumedBodyTokens[0]!;
@@ -2437,6 +2522,30 @@ export function verifyRenderedContractCompleteness(input: VerifyRenderedContract
       `Rendered PDF contains ${unconsumedBodyTokens.length} unexpected visible body token(s) not present in the filled DOCX, starting on page ${first.pageIndex + 1}: "${unexpectedSnippet}".`,
       {
         unconsumedTokenCount: unconsumedBodyTokens.length,
+        page: first.pageIndex + 1,
+        yTop: Math.round(first.bbox.y0 * 10) / 10,
+        x0: Math.round(first.bbox.x0 * 10) / 10,
+        unexpectedSnippet,
+      },
+    );
+  }
+  const unexpectedRejectedVisible = coreRejectedVisible.filter((s) => !exemptedCoreRejectedSpanIds.has(s.id));
+  if (unexpectedRejectedVisible.length > 0) {
+    unexpectedRejectedVisible.sort(
+      (a, b) => a.pageIndex - b.pageIndex || a.bbox.y0 - b.bbox.y0 || a.bbox.x0 - b.bbox.x0 || a.id - b.id,
+    );
+    const first = unexpectedRejectedVisible[0]!;
+    const sameLineSpans = unexpectedRejectedVisible.filter(
+      (s) => s.pageIndex === first.pageIndex && Math.abs(s.bbox.y0 - first.bbox.y0) <= lineMergeTolPt,
+    );
+    const unexpectedSnippet = sameLineSpans.map((s) => s.normalized).join(' ').slice(0, 120);
+    fail(
+      'rendered_agreement_pdf_incomplete',
+      'unexpected_visible_content',
+      `Rendered PDF contains ${unexpectedRejectedVisible.length} unexpected visible rejected span(s) (${first.reason}) not present in the filled DOCX, starting on page ${first.pageIndex + 1}: "${unexpectedSnippet}".`,
+      {
+        unexpectedRejectedSpanCount: unexpectedRejectedVisible.length,
+        rejectionReason: first.reason,
         page: first.pageIndex + 1,
         yTop: Math.round(first.bbox.y0 * 10) / 10,
         x0: Math.round(first.bbox.x0 * 10) / 10,

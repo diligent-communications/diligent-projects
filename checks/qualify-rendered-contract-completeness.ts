@@ -363,6 +363,34 @@ def mut_extra_visible_row(doc):
     p.insert_text((54, 620), "Extra Allowance", fontsize=10.5, fontname="helv", color=(0, 0, 0))
     p.insert_text((454, 620), "$9,999.00", fontsize=10.5, fontname="helv", color=(0, 0, 0))
 save_mut("mut-extra-visible-row.pdf", mut_extra_visible_row)
+
+# 12. H1 residual (R1): Tiny readable extra text (microscopic: 3.8 pt < 4.0 pt)
+def mut_h1_microscopic(doc):
+    p = doc[0]
+    p.insert_text((54, 650), "Owner shall instead pay $5,000.00.", fontsize=3.8, fontname="helv", color=(0, 0, 0))
+save_mut("mut-h1-microscopic.pdf", mut_h1_microscopic)
+
+# 13. H1 residual (R1): Extra readable text near the page bottom (below_printable_body: y1 > 774)
+def mut_h1_below_printable_body(doc):
+    p = doc[0]
+    p.insert_text((54, 786), "Owner shall instead pay $5,000.00.", fontsize=7.0, fontname="helv", color=(0, 0, 0))
+save_mut("mut-h1-below-printable-body.pdf", mut_h1_below_printable_body)
+
+# 14. H1 residual (R1): Extra partially clipped text (clip rectangle trims > 1.5 pt off bottom of bbox while text stays readable)
+def mut_h1_partially_clipped(doc):
+    p = doc[0]
+    src_clip = pymupdf.open()
+    sp = src_clip.new_page(width=240, height=11)
+    sp.insert_text((4, 10.5), "Owner shall instead pay $5,000.00.", fontsize=10.5, fontname="helv", color=(0, 0, 0))
+    p.show_pdf_page(pymupdf.Rect(50, 638, 290, 649), src_clip, 0, clip=pymupdf.Rect(0, 0, 240, 11))
+    src_clip.close()
+save_mut("mut-h1-partially-clipped.pdf", mut_h1_partially_clipped)
+
+# 15. H1 residual (R1): Extra partly off-page text (crosses right edge past 612 pt while still visible on page)
+def mut_h1_partly_off_page(doc):
+    p = doc[0]
+    p.insert_text((510, 650), "Owner shall instead pay $5,000.00.", fontsize=10.5, fontname="helv", color=(0, 0, 0))
+save_mut("mut-h1-partly-off-page.pdf", mut_h1_partly_off_page)
 `;
   const res = spawnSync('python', ['-c', py, workDir, cleanPdfPath], { encoding: 'utf8' });
   if (res.status !== 0) {
@@ -620,6 +648,22 @@ async function main() {
       expectedReasons: ['unexpected_visible_content'],
     });
     runCase('mut_fail_h1_extra_visible_row', 'FAIL', cClean, join(workDir, 'mut-extra-visible-row.pdf'), {
+      expectedCode: 'rendered_agreement_pdf_incomplete',
+      expectedReasons: ['unexpected_visible_content'],
+    });
+    runCase('mut_fail_h1_r1_microscopic_extra', 'FAIL', cClean, join(workDir, 'mut-h1-microscopic.pdf'), {
+      expectedCode: 'rendered_agreement_pdf_incomplete',
+      expectedReasons: ['unexpected_visible_content'],
+    });
+    runCase('mut_fail_h1_r1_below_printable_body_extra', 'FAIL', cClean, join(workDir, 'mut-h1-below-printable-body.pdf'), {
+      expectedCode: 'rendered_agreement_pdf_incomplete',
+      expectedReasons: ['unexpected_visible_content'],
+    });
+    runCase('mut_fail_h1_r1_partially_clipped_extra', 'FAIL', cClean, join(workDir, 'mut-h1-partially-clipped.pdf'), {
+      expectedCode: 'rendered_agreement_pdf_incomplete',
+      expectedReasons: ['unexpected_visible_content'],
+    });
+    runCase('mut_fail_h1_r1_partly_off_page_extra', 'FAIL', cClean, join(workDir, 'mut-h1-partly-off-page.pdf'), {
       expectedCode: 'rendered_agreement_pdf_incomplete',
       expectedReasons: ['unexpected_visible_content'],
     });

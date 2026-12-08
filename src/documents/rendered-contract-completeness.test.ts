@@ -1162,6 +1162,267 @@ test('H1: enforces one-to-one visible body reconciliation and refuses extra clau
   );
 });
 
+test('H1 residual (R1): fails closed on visible core-rejected extra content while exempting only exact referenced footers and known-invisible or adapter-diagnostic spans', () => {
+  const ctx = buildSyntheticContractContext();
+
+  const assertFailsUnexpected = (
+    label: string,
+    run: ReturnType<typeof layoutPlanAsEvidence>,
+    expectedSnippetPart?: string,
+    overrideCtx?: {
+      filledDocxBytes: Uint8Array;
+      pin: OriginalContractTemplatePin;
+      binding: OriginalTemplateBindingIdentity;
+      bindingDigest: string;
+    },
+  ) => {
+    assert.throws(
+      () =>
+        verifyRenderedContractCompleteness({
+          filledDocxBytes: overrideCtx?.filledDocxBytes ?? ctx.filled.docxBytes,
+          pin: overrideCtx?.pin ?? ctx.pin,
+          report: ctx.report,
+          renderedPdfBytes: run.pdfBytes,
+          evidence: run.evidence,
+          codecs,
+          binding: overrideCtx?.binding ?? ctx.binding,
+          bindingDigest: overrideCtx?.bindingDigest ?? ctx.bindingDigest,
+        }),
+      (err: unknown) =>
+        err instanceof RenderedContractCompletenessError
+        && err.code === 'rendered_agreement_pdf_incomplete'
+        && err.reason === 'unexpected_visible_content'
+        && (!expectedSnippetPart || String(err.details.unexpectedSnippet).includes(expectedSnippetPart)),
+      `Expected ${label} to fail closed with unexpected_visible_content`,
+    );
+  };
+
+  // R1.1: Tiny readable extra text (microscopic: 3.8 pt < 4.0 pt) must not vanish.
+  assertFailsUnexpected(
+    'microscopic readable extra text',
+    layoutPlanAsEvidence(ctx.plan, {
+      extraSpansByPage: {
+        0: [fullSpan({ text: 'Owner shall instead pay $5,000.00.', bbox: { x0: 54, y0: 650, x1: 165, y1: 654.5 }, fontSizePt: 3.8 })],
+      },
+    }),
+    '$5,000.00',
+  );
+
+  // R1.2: Extra readable text near the page bottom (below_printable_body: y1 > 774) must not vanish.
+  assertFailsUnexpected(
+    'below_printable_body extra text',
+    layoutPlanAsEvidence(ctx.plan, {
+      extraSpansByPage: {
+        0: [fullSpan({ text: 'Owner shall instead pay $5,000.00.', bbox: { x0: 54, y0: 779, x1: 205, y1: 788 }, fontSizePt: 7.0 })],
+      },
+    }),
+    '$5,000.00',
+  );
+
+  // R1.3: Extra partially clipped text (clipped: true or clipBox trimming >= 1.5 pt, rasterVisible: true) must not vanish.
+  assertFailsUnexpected(
+    'partially clipped extra text (clipped flag)',
+    layoutPlanAsEvidence(ctx.plan, {
+      extraSpansByPage: {
+        0: [fullSpan({
+          text: 'Owner shall instead pay $5,000.00.',
+          bbox: { x0: 54, y0: 650, x1: 230, y1: 661 },
+          clipped: true,
+          clipBox: { x0: 54, y0: 650, x1: 230, y1: 659 },
+        })],
+      },
+    }),
+    '$5,000.00',
+  );
+  assertFailsUnexpected(
+    'partially clipped extra text (clipBox protrusion)',
+    layoutPlanAsEvidence(ctx.plan, {
+      extraSpansByPage: {
+        0: [fullSpan({
+          text: 'Owner shall instead pay $5,000.00.',
+          bbox: { x0: 54, y0: 650, x1: 230, y1: 661 },
+          clipped: false,
+          clipBox: { x0: 54, y0: 650, x1: 230, y1: 658.5 },
+        })],
+      },
+    }),
+    '$5,000.00',
+  );
+
+  // R1.4: Extra partly off-page text (crosses right or bottom page edge, still partly on page) must not vanish.
+  assertFailsUnexpected(
+    'partly off-page right-edge extra text',
+    layoutPlanAsEvidence(ctx.plan, {
+      extraSpansByPage: {
+        0: [fullSpan({ text: 'Owner shall instead pay $5,000.00.', bbox: { x0: 480, y0: 650, x1: 625, y1: 661 } })],
+      },
+    }),
+    'Owner',
+  );
+  assertFailsUnexpected(
+    'partly off-page bottom-edge extra text',
+    layoutPlanAsEvidence(ctx.plan, {
+      extraSpansByPage: {
+        0: [fullSpan({ text: 'Owner shall instead pay $5,000.00.', bbox: { x0: 54, y0: 785, x1: 230, y1: 796 } })],
+      },
+    }),
+    '$5,000.00',
+  );
+
+  // R1.5: Arbitrary footer-like additions below printable bottom must fail closed:
+  // (a) modified footer text, (b) duplicate exact footer text on a page that already has its footer,
+  // (c) footer-like text when DOCX has no referenced footer part.
+  assertFailsUnexpected(
+    'modified footer-like text below printable bottom',
+    layoutPlanAsEvidence(ctx.plan, {
+      addFooterPageNumbers: false,
+      extraSpansByPage: {
+        0: [fullSpan({ text: 'Page 1 of 2 — Fee $500.00', bbox: { x0: 210, y0: 778, x1: 350, y1: 787 }, fontSizePt: 8.5 })],
+      },
+    }),
+    '$500.00',
+  );
+  assertFailsUnexpected(
+    'duplicate exact footer text below printable bottom',
+    layoutPlanAsEvidence(ctx.plan, {
+      extraSpansByPage: {
+        0: [fullSpan({ text: 'Page 1 of 2', bbox: { x0: 270, y0: 778, x1: 330, y1: 787 }, fontSizePt: 8.5 })],
+      },
+    }),
+    'Page 1 of 2',
+  );
+
+  const noFooterCtx = (() => {
+    const baseParts = readDocxZip(ctx.filled.docxBytes);
+    const utf8 = new TextDecoder('utf-8');
+    const docXml = utf8.decode(extractZipPart(baseParts.find((p) => p.name === 'word/document.xml')!, codecs))
+      .replace(/<w:footerReference[^>]*\/>/g, '');
+    const entries = baseParts
+      .filter((p) => p.name !== 'word/footer1.xml')
+      .map((p) => ({ name: p.name, content: p.name === 'word/document.xml' ? docXml : extractZipPart(p, codecs) }));
+    const templateBytes = createDocxZip(entries, codecs);
+    const pin: OriginalContractTemplatePin = { ...ctx.pin, templateSha256: sha256(templateBytes), templateByteLength: templateBytes.byteLength };
+    const binding: OriginalTemplateBindingIdentity = {
+      ...ctx.binding,
+      templateSha256: pin.templateSha256,
+      pinDigest: originalTemplatePinDigest(pin),
+      filledDocxSha256: sha256(templateBytes),
+    };
+    return {
+      filledDocxBytes: templateBytes,
+      pin,
+      binding,
+      bindingDigest: originalTemplateBindingDigest(binding),
+      plan: extractDocxVerificationPlan(templateBytes, pin, ctx.report, codecs),
+    };
+  })();
+  assertFailsUnexpected(
+    'footer-like text below printable bottom when DOCX has no footer part',
+    layoutPlanAsEvidence(noFooterCtx.plan, {
+      addFooterPageNumbers: false,
+      extraSpansByPage: {
+        0: [fullSpan({ text: 'Page 1 of 2', bbox: { x0: 270, y0: 778, x1: 330, y1: 787 }, fontSizePt: 8.5 })],
+      },
+    }),
+    'Page 1 of 2',
+    noFooterCtx,
+  );
+
+  // R1.6: Positive control — genuine exact referenced footer sitting below printableBottomPt (without artifactRole) passes.
+  const lowFooterBaseline = layoutPlanAsEvidence(ctx.plan, { addFooterPageNumbers: false });
+  const totalPages = lowFooterBaseline.evidence.pages.length;
+  const lowFooterSpans: Record<number, PdfEvidenceSpan[]> = {};
+  for (let p = 0; p < totalPages; p += 1) {
+    lowFooterSpans[p] = [
+      fullSpan({
+        text: `Page ${p + 1} of ${totalPages}`,
+        bbox: { x0: 270, y0: 778, x1: 330, y1: 787 },
+        fontSizePt: 8.5,
+      }),
+    ];
+  }
+  const lowFooterRun = layoutPlanAsEvidence(ctx.plan, {
+    addFooterPageNumbers: false,
+    extraSpansByPage: lowFooterSpans,
+  });
+  const lowFooterReceipt = verifyRenderedContractCompleteness({
+    filledDocxBytes: ctx.filled.docxBytes,
+    pin: ctx.pin,
+    report: ctx.report,
+    renderedPdfBytes: lowFooterRun.pdfBytes,
+    evidence: lowFooterRun.evidence,
+    codecs,
+    binding: ctx.binding,
+    bindingDigest: ctx.bindingDigest,
+  });
+  assert.equal(lowFooterReceipt.headerFooterLinesIsolated, totalPages * 2);
+
+  // R1.7: Known-invisible core-rejected extra spans and adapter-supplied rejectedSpans diagnostics stay excluded.
+  const invisibleAndAdapterNoise = layoutPlanAsEvidence(ctx.plan, {
+    extraSpansByPage: {
+      0: [
+        fullSpan({ text: 'Invisible Tr3 note', bbox: { x0: 54, y0: 640, x1: 180, y1: 651 }, renderMode: 3, rasterVisible: false }),
+        fullSpan({ text: 'Transparent note', bbox: { x0: 54, y0: 655, x1: 180, y1: 666 }, opacity: 0, rasterVisible: false }),
+        fullSpan({ text: 'Raster occluded note', bbox: { x0: 54, y0: 670, x1: 180, y1: 681 }, rasterVisible: false }),
+        fullSpan({ text: 'Fully clipped invisible', bbox: { x0: 54, y0: 685, x1: 180, y1: 696 }, clipped: true, rasterVisible: false }),
+        fullSpan({ text: 'Microscopic invisible', bbox: { x0: 54, y0: 700, x1: 120, y1: 703 }, fontSizePt: 2.5, rasterVisible: false }),
+      ],
+    },
+    extraRejectedByPage: {
+      0: [
+        { text: 'fi ligature adapter diff', bbox: { x0: 54, y0: 200, x1: 140, y1: 211 }, reason: 'clipped' },
+        { text: 'off-page adapter diff', bbox: { x0: 54, y0: 810, x1: 140, y1: 821 }, reason: 'off_page' },
+      ],
+    },
+  });
+  const cleanInvisibleReceipt = verifyRenderedContractCompleteness({
+    filledDocxBytes: ctx.filled.docxBytes,
+    pin: ctx.pin,
+    report: ctx.report,
+    renderedPdfBytes: invisibleAndAdapterNoise.pdfBytes,
+    evidence: invisibleAndAdapterNoise.evidence,
+    codecs,
+    binding: ctx.binding,
+    bindingDigest: ctx.bindingDigest,
+  });
+  assert.equal(cleanInvisibleReceipt.tablesVerified, 5);
+
+  // Non-raster vector-only evidence: white-on-white and wholly off-page extra spans stay excluded.
+  const vectorOnlyInvisible = layoutPlanAsEvidence(ctx.plan, {
+    capabilities: { clipAware: true, visibilityAware: true, rasterVisibilityVerified: false, clipGeometryVerified: true },
+    mutateSpan: ({ span }) => {
+      const next: PdfEvidenceSpan = { ...span };
+      delete next.rasterVisible;
+      return next;
+    },
+    extraSpansByPage: {
+      0: [
+        (() => {
+          const sp = fullSpan({ text: 'White on white micro', bbox: { x0: 54, y0: 650, x1: 140, y1: 654 }, fontSizePt: 3.5, colorLuminance: 0.99, hasDarkBackground: false });
+          delete sp.rasterVisible;
+          return sp;
+        })(),
+        (() => {
+          const sp = fullSpan({ text: 'Wholly off-page text', bbox: { x0: 54, y0: 810, x1: 180, y1: 821 } });
+          delete sp.rasterVisible;
+          return sp;
+        })(),
+      ],
+    },
+  });
+  const vectorInvisibleReceipt = verifyRenderedContractCompleteness({
+    filledDocxBytes: ctx.filled.docxBytes,
+    pin: ctx.pin,
+    report: ctx.report,
+    renderedPdfBytes: vectorOnlyInvisible.pdfBytes,
+    evidence: vectorOnlyInvisible.evidence,
+    codecs,
+    binding: ctx.binding,
+    bindingDigest: ctx.bindingDigest,
+  });
+  assert.equal(vectorInvisibleReceipt.tablesVerified, 5);
+});
+
 test('H2: refuses unsupported OOXML containers, text boxes, footnotes, symbols, and tracked changes with unsupported_template_structure', () => {
   const ctx = buildSyntheticContractContext();
   const baseParts = readDocxZip(ctx.filled.docxBytes);
