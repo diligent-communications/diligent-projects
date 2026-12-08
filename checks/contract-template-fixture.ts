@@ -9,8 +9,9 @@ import {
 
 /**
  * Independently invented synthetic DOCX and PDF fixtures for automated tests.
- * Dimensions: 14 body paragraphs (P0..P13), 5 tables (T0..T4), 30 token places ([[K01]]..[[K30]]).
- * Class distribution: app_value 3, calculated 12, explicit_input 10, blank_until_signing 5.
+ * Dimensions: 14 body paragraphs (P0..P13), 5 tables (T0..T4), 36 token places ([[K01]]..[[K36]]).
+ * Class distribution: app_value 3, calculated 14, explicit_input 14, blank_until_signing 5.
+ * Table T3 uses 5 distinct per-field allowance bindings per repeating row (3 typed inputs + 2 source-verified amounts).
  * Contains only generic invented labels and sample data.
  */
 
@@ -217,53 +218,137 @@ const syntheticPinFields: readonly TemplatePinField[] = [
     paragraphInCell: 0,
     token: '[[K20]]',
     dollarPrefixed: false,
-    key: 'allowances.row1.details',
+    key: 'allowances.row1.item',
     cls: 'explicit_input',
-    source: 'allowance.row.basis',
+    source: 'allowance.row.label',
     label: 'Allowance item',
-    note: 'Describe allowance scope and responsibility.',
+    note: 'Confirm allowance item code and title.',
     repeatGroup: 'allowance',
     repeatIndex: 1,
+    repeatKeyTemplate: 'allowances.row{n}.item',
   },
   {
     loc: 'T3.r1.c1#0',
     paragraphInCell: 0,
     token: '[[K21]]',
+    dollarPrefixed: false,
+    key: 'allowances.row1.scope',
+    cls: 'explicit_input',
+    source: 'allowance.row.basis',
+    label: 'Allowance scope & components',
+    note: 'Describe included materials, labor, and responsibility.',
+    repeatGroup: 'allowance',
+    repeatIndex: 1,
+    repeatKeyTemplate: 'allowances.row{n}.scope',
+  },
+  {
+    loc: 'T3.r1.c2#0',
+    paragraphInCell: 0,
+    token: '[[K22]]',
+    dollarPrefixed: true,
+    key: 'allowances.row1.directCost',
+    cls: 'calculated',
+    source: 'allowance.row.directCost',
+    repeatGroup: 'allowance',
+    repeatIndex: 1,
+    repeatKeyTemplate: 'allowances.row{n}.directCost',
+  },
+  {
+    loc: 'T3.r1.c3#0',
+    paragraphInCell: 0,
+    token: '[[K23]]',
+    dollarPrefixed: false,
+    key: 'allowances.row1.markup',
+    cls: 'explicit_input',
+    source: 'allowance.row.markup',
+    label: 'Allowance agreed markup',
+    note: 'Confirm agreed markup basis reconciling direct cost to included pretax.',
+    repeatGroup: 'allowance',
+    repeatIndex: 1,
+    repeatKeyTemplate: 'allowances.row{n}.markup',
+  },
+  {
+    loc: 'T3.r1.c4#0',
+    paragraphInCell: 0,
+    token: '[[K24]]',
     dollarPrefixed: true,
     key: 'allowances.row1.amount',
     cls: 'calculated',
     source: 'allowance.row.pretax',
     repeatGroup: 'allowance',
     repeatIndex: 1,
+    repeatKeyTemplate: 'allowances.row{n}.amount',
   },
   {
     loc: 'T3.r2.c0#0',
     paragraphInCell: 0,
-    token: '[[K22]]',
+    token: '[[K25]]',
     dollarPrefixed: false,
-    key: 'allowances.row2.details',
+    key: 'allowances.row2.item',
     cls: 'explicit_input',
-    source: 'allowance.row.basis',
+    source: 'allowance.row.label',
     label: 'Allowance item',
-    note: 'Describe allowance scope and responsibility.',
+    note: 'Confirm allowance item code and title.',
     repeatGroup: 'allowance',
     repeatIndex: 2,
+    repeatKeyTemplate: 'allowances.row{n}.item',
   },
   {
     loc: 'T3.r2.c1#0',
     paragraphInCell: 0,
-    token: '[[K23]]',
+    token: '[[K26]]',
+    dollarPrefixed: false,
+    key: 'allowances.row2.scope',
+    cls: 'explicit_input',
+    source: 'allowance.row.basis',
+    label: 'Allowance scope & components',
+    note: 'Describe included materials, labor, and responsibility.',
+    repeatGroup: 'allowance',
+    repeatIndex: 2,
+    repeatKeyTemplate: 'allowances.row{n}.scope',
+  },
+  {
+    loc: 'T3.r2.c2#0',
+    paragraphInCell: 0,
+    token: '[[K27]]',
+    dollarPrefixed: true,
+    key: 'allowances.row2.directCost',
+    cls: 'calculated',
+    source: 'allowance.row.directCost',
+    repeatGroup: 'allowance',
+    repeatIndex: 2,
+    repeatKeyTemplate: 'allowances.row{n}.directCost',
+  },
+  {
+    loc: 'T3.r2.c3#0',
+    paragraphInCell: 0,
+    token: '[[K28]]',
+    dollarPrefixed: false,
+    key: 'allowances.row2.markup',
+    cls: 'explicit_input',
+    source: 'allowance.row.markup',
+    label: 'Allowance agreed markup',
+    note: 'Confirm agreed markup basis reconciling direct cost to included pretax.',
+    repeatGroup: 'allowance',
+    repeatIndex: 2,
+    repeatKeyTemplate: 'allowances.row{n}.markup',
+  },
+  {
+    loc: 'T3.r2.c4#0',
+    paragraphInCell: 0,
+    token: '[[K29]]',
     dollarPrefixed: true,
     key: 'allowances.row2.amount',
     cls: 'calculated',
     source: 'allowance.row.pretax',
     repeatGroup: 'allowance',
     repeatIndex: 2,
+    repeatKeyTemplate: 'allowances.row{n}.amount',
   },
   {
     loc: 'P12#0',
     paragraphInCell: 0,
-    token: '[[K24]]',
+    token: '[[K30]]',
     dollarPrefixed: false,
     key: 'signing.coClientLine',
     cls: 'explicit_input',
@@ -274,7 +359,7 @@ const syntheticPinFields: readonly TemplatePinField[] = [
   {
     loc: 'T4.r1.c0#0',
     paragraphInCell: 0,
-    token: '[[K25]]',
+    token: '[[K31]]',
     dollarPrefixed: false,
     key: 'signing.clientSig',
     cls: 'blank_until_signing',
@@ -283,7 +368,7 @@ const syntheticPinFields: readonly TemplatePinField[] = [
   {
     loc: 'T4.r1.c1#0',
     paragraphInCell: 0,
-    token: '[[K26]]',
+    token: '[[K32]]',
     dollarPrefixed: false,
     key: 'signing.clientDate',
     cls: 'blank_until_signing',
@@ -292,7 +377,7 @@ const syntheticPinFields: readonly TemplatePinField[] = [
   {
     loc: 'T4.r2.c0#0',
     paragraphInCell: 0,
-    token: '[[K27]]',
+    token: '[[K33]]',
     dollarPrefixed: false,
     key: 'signing.contractorSig',
     cls: 'blank_until_signing',
@@ -301,7 +386,7 @@ const syntheticPinFields: readonly TemplatePinField[] = [
   {
     loc: 'T4.r2.c1#0',
     paragraphInCell: 0,
-    token: '[[K28]]',
+    token: '[[K34]]',
     dollarPrefixed: false,
     key: 'contractor.authorizedSigner',
     cls: 'app_value',
@@ -310,7 +395,7 @@ const syntheticPinFields: readonly TemplatePinField[] = [
   {
     loc: 'T4.r3.c1#0',
     paragraphInCell: 0,
-    token: '[[K29]]',
+    token: '[[K35]]',
     dollarPrefixed: false,
     key: 'addendum.refNumber',
     cls: 'blank_until_signing',
@@ -319,7 +404,7 @@ const syntheticPinFields: readonly TemplatePinField[] = [
   {
     loc: 'T4.r4.c1#0',
     paragraphInCell: 0,
-    token: '[[K30]]',
+    token: '[[K36]]',
     dollarPrefixed: true,
     key: 'addendum.netAmount',
     cls: 'blank_until_signing',
@@ -400,24 +485,24 @@ function buildSyntheticDocumentXml(): string {
   // P10
   elements.push(para('Included Material Allowances'));
 
-  // T3: Allowances (3 rows: r0 header, r1..r2 repeating samples)
+  // T3: Allowances (3 rows: r0 header, r1..r2 repeating samples with 5 distinct bindings per row)
   elements.push(table([
-    ['Allowance Details', 'Included Pretax'],
-    ['[[K20]]', '$[[K21]]'],
-    ['[[K22]]', '$[[K23]]'],
+    ['Allowance Item', 'Scope & Responsibility', 'Direct-Cost Budget', 'Agreed Markup', 'Included Pretax'],
+    ['[[K20]]', '[[K21]]', '$[[K22]]', '[[K23]]', '$[[K24]]'],
+    ['[[K25]]', '[[K26]]', '$[[K27]]', '[[K28]]', '$[[K29]]'],
   ], { headerRow: true }));
 
   // P11..P12
   elements.push(para('Part 4 - Signatures and Blank Addendum', { bold: true, pageBreakBefore: true }));
-  elements.push(para('Additional Client Line: [[K24]]'));
+  elements.push(para('Additional Client Line: [[K30]]'));
 
   // T4: Execution & Untouched Addendum Block (5 rows: r0 header + r1..r4)
   elements.push(table([
     ['Line', 'Details'],
-    ['Client Signature: [[K25]]', 'Date: [[K26]]'],
-    ['Contractor Signature: [[K27]]', 'Signer: [[K28]]'],
-    ['Blank Addendum #', '[[K29]]'],
-    ['Blank Addendum Net', '$[[K30]]'],
+    ['Client Signature: [[K31]]', 'Date: [[K32]]'],
+    ['Contractor Signature: [[K33]]', 'Signer: [[K34]]'],
+    ['Blank Addendum #', '[[K35]]'],
+    ['Blank Addendum Net', '$[[K36]]'],
   ], { headerRow: true }));
 
   // P13
@@ -478,12 +563,11 @@ export function syntheticOriginalContractTemplate() {
     templateByteLength: docxBytes.byteLength,
     bodyParagraphs: 14,
     tables: 5,
-    places: 30,
+    places: 36,
     pricingMethodLabels: {
       fixedPrice: 'Fixed Contract Price (Sample)',
       cappedActualCost: 'Capped Actual Cost (Sample)',
     },
-    allowanceBasisKeyTemplate: 'allowances.row{n}.details',
     explicitAmbiguities: [
       'Sample presentation choices remain configurable during synthetic proof testing.',
     ],
@@ -510,6 +594,16 @@ export function syntheticExplicitInputs(overrides: Record<string, string> = {}):
     'signing.coClientLine': 'N/A',
     ...overrides,
   };
+}
+
+/** Complete synthetic explicit_input entries for a zero-allowance estimate using the default none_row mode. */
+export function syntheticZeroAllowanceInputs(overrides: Record<string, string> = {}): Record<string, string> {
+  return syntheticExplicitInputs({
+    'allowances.row1.item': 'None',
+    'allowances.row1.scope': 'N/A',
+    'allowances.row1.markup': 'N/A',
+    ...overrides,
+  });
 }
 
 function pdfEscape(text: string): string {

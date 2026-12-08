@@ -7,11 +7,16 @@ import {
   syntheticExplicitInputs,
   syntheticOriginalContractTemplate,
   syntheticRenderedAgreementPdf,
+  syntheticZeroAllowanceInputs,
 } from '../../checks/contract-template-fixture.ts';
 import { deriveDraft, readEstimateDraft, type EstimateTemplate } from '../estimate/model.ts';
 import { buildPacket, estimatePacketDigest } from '../jobs/packet.ts';
 import type { JobSnapshot } from '../jobs/revision.ts';
-import type { AcceptedContractSource } from './contract-packet.ts';
+import {
+  composeContractPacket,
+  ContractCompositionError,
+  type AcceptedContractSource,
+} from './contract-packet.ts';
 import {
   createDocxZip,
   DocxZipError,
@@ -21,15 +26,22 @@ import {
 } from './docx-zip.ts';
 import {
   fillOriginalContractDocx,
+  originalContractPinSchema,
   OriginalTemplateError,
+  parseAndVerifyAllowanceMarkupBasis,
   reconcileOriginalTemplateMoney,
   resolveOriginalTemplatePlaces,
   templatePinClassCounts,
   validateOriginalTemplatePin,
   verifyOriginalTemplateDocx,
+  type OriginalContractTemplatePin,
 } from './original-contract-template.ts';
 import { importPdfDocument, importPdfPage, PdfFile, PdfImportError } from './pdf-page-import.ts';
-import { proposalPaper } from './proposal-paper.ts';
+import {
+  proposalAllowanceDisclosureDigest,
+  proposalPaper,
+  type ProposalAllowanceDisclosureInput,
+} from './proposal-paper.ts';
 
 const docxCodecs = {
   inflateRaw: (bytes: Uint8Array, maxOutputLength?: number) =>
@@ -208,15 +220,15 @@ test('multi-page PDF import preserves transparency groups and deduplicates share
   assert.deepEqual(imported.objects.map((obj) => obj.num), [3, 4, 5]);
 });
 
-test('pin verification checks invented 14/5/30 dimensions and refuses digest mismatch or split XML tokens', () => {
+test('pin verification checks invented 14/5/36 dimensions and refuses digest mismatch or split XML tokens', () => {
   const { docxBytes, pin } = syntheticOriginalContractTemplate();
   assert.equal(pin.bodyParagraphs, 14);
   assert.equal(pin.tables, 5);
-  assert.equal(pin.places, 30);
+  assert.equal(pin.places, 36);
   assert.deepEqual(templatePinClassCounts(pin), {
     app_value: 3,
-    calculated: 12,
-    explicit_input: 10,
+    calculated: 14,
+    explicit_input: 14,
     blank_until_signing: 5,
   });
   const verified = verifyOriginalTemplateDocx(docxBytes, pin, docxCodecs);
@@ -275,15 +287,29 @@ test('fixed-price reconciliation ties pricing totals, repeating SOV/allowances, 
   assert.equal(unconfirmed.customerReady, false);
   assert.equal(unconfirmed.signingBlanks.length, 5);
   assert.ok(unconfirmed.missingExplicitInputs.includes('client.name'));
-  assert.ok(unconfirmed.missingExplicitInputs.includes('allowances.row3.details'));
+  assert.ok(unconfirmed.missingExplicitInputs.includes('allowances.row3.item'));
+  assert.ok(unconfirmed.missingExplicitInputs.includes('allowances.row3.scope'));
+  assert.ok(unconfirmed.missingExplicitInputs.includes('allowances.row3.markup'));
   assert.ok(!unconfirmed.missingExplicitInputs.includes('signing.clientSig'));
   assert.ok(unconfirmed.prefills.find((p) => p.key === 'scope.summary')!.suggestion!.includes('Revision 4'));
 
-  // With all operator-confirmed explicit inputs + cancellationNoticeApplies: false, template fills cleanly.
+  // Fill refuses before rendering while any required non-signing place is unresolved.
+  assert.throws(
+    () => fillOriginalContractDocx(docxBytes, pin, unconfirmed, docxCodecs),
+    (error: unknown) => error instanceof OriginalTemplateError && error.code === 'template_fill_incomplete',
+  );
+
+  // With all operator-confirmed explicit inputs (3 distinct typed inputs per allowance row) + cancellationNoticeApplies: false, template fills cleanly.
   const explicitInputs = syntheticExplicitInputs({
-    'allowances.row1.details': '900.1 Sample Allowance 1 — materials + install',
-    'allowances.row2.details': '900.2 Sample Allowance 2 — fixtures',
-    'allowances.row3.details': '900.3 Sample Allowance 3 — cloned overflow row',
+    'allowances.row1.item': '900.1 Sample Allowance 1',
+    'allowances.row1.scope': 'Materials and delivery only',
+    'allowances.row1.markup': '20%',
+    'allowances.row2.item': '900.2 Sample Allowance 2',
+    'allowances.row2.scope': 'Fixtures supply by contractor',
+    'allowances.row2.markup': '15%',
+    'allowances.row3.item': '900.3 Sample Allowance 3',
+    'allowances.row3.scope': 'Cloned overflow row finish package',
+    'allowances.row3.markup': '20%',
   });
   const ready = resolveOriginalTemplatePlaces({
     pin, accepted, acceptedSnapshot: snapshot, proposal, business: syntheticContractBusiness,
@@ -304,11 +330,13 @@ test('fixed-price reconciliation ties pricing totals, repeating SOV/allowances, 
   assert.match(outXml, /SAMPLE BOLD CLAUSE P4/);
   assert.equal(outXml.includes('$$'), false);
   assert.match(outXml, /400 Draft Category 4/);
-  assert.match(outXml, /900\.3 Sample Allowance 3 — cloned overflow row/);
+  // Exact per-cell placement of every allowance row field (item, scope, source-verified directCost, markup, pretax).
+  assert.match(outXml, /900\.1 Sample Allowance 1<\/w:t><\/w:r><\/w:p><\/w:tc><w:tc>.*?Materials and delivery only<\/w:t><\/w:r><\/w:p><\/w:tc><w:tc>.*?\$500\.00<\/w:t><\/w:r><\/w:p><\/w:tc><w:tc>.*?20%<\/w:t><\/w:r><\/w:p><\/w:tc><w:tc>.*?\$600\.00/);
+  assert.match(outXml, /900\.2 Sample Allowance 2<\/w:t><\/w:r><\/w:p><\/w:tc><w:tc>.*?Fixtures supply by contractor<\/w:t><\/w:r><\/w:p><\/w:tc><w:tc>.*?\$1,000\.00<\/w:t><\/w:r><\/w:p><\/w:tc><w:tc>.*?15%<\/w:t><\/w:r><\/w:p><\/w:tc><w:tc>.*?\$1,150\.00/);
+  assert.match(outXml, /900\.3 Sample Allowance 3<\/w:t><\/w:r><\/w:p><\/w:tc><w:tc>.*?Cloned overflow row finish package<\/w:t><\/w:r><\/w:p><\/w:tc><w:tc>.*?\$1,500\.00<\/w:t><\/w:r><\/w:p><\/w:tc><w:tc>.*?20%<\/w:t><\/w:r><\/w:p><\/w:tc><w:tc>.*?\$1,800\.00/);
   // Signing blanks became ruled blanks while leave_untouched addendum tokens stayed verbatim.
   assert.match(outXml, /Client Signature: ________________________/);
-  assert.match(outXml, /\[\[K29\]\]/);
-  assert.match(outXml, /\[\[K30\]\]/);
+  assert.deepEqual([...outXml.matchAll(/\[\[K\d+\]\]/g)].map((m) => m[0]), ['[[K35]]', '[[K36]]']);
   // Untouched ZIP parts stay byte-for-byte identical.
   const origParts = new Map(readDocxZip(docxBytes).map((p) => [p.name, p.compressedBytes]));
   for (const part of readDocxZip(filled.docxBytes)) {
@@ -345,28 +373,53 @@ test('source-bound accepted revision and prices cannot be overridden by pin conf
     (error: unknown) => error instanceof OriginalTemplateError && error.code === 'template_pin_invalid',
   );
 
-  // 3. Typed explicitInputs attempting to override revision or total fail closed.
+  // 3. Typed explicitInputs attempting to override revision, total, or allowance directCost/pretax (including cloned rows) fail closed.
+  const multi = buildSyntheticEstimate({ categoriesCount: 2, allowancesCount: 3 });
   const forbiddenOverrides: Record<string, string>[] = [
     { 'meta.revision': '99' },
     { 'cost.grandTotal': '1.00' },
     { 'cost.subtotal': '1.00' },
+    { 'allowances.row1.directCost': '1.00' },
+    { 'allowances.row1.amount': '1.00' },
+    { 'allowances.row3.directCost': '1.00' },
+    { 'allowances.row3.amount': '1.00' },
   ];
   for (const override of forbiddenOverrides) {
     assert.throws(
       () => resolveOriginalTemplatePlaces({
         pin,
-        accepted,
-        acceptedSnapshot: snapshot,
-        proposal,
+        accepted: multi.accepted,
+        acceptedSnapshot: multi.snapshot,
+        proposal: multi.proposal,
         business: syntheticContractBusiness,
         acceptedDate: '2026-12-05',
         generationDate: '2026-12-05',
-        explicitInputs: syntheticExplicitInputs({ 'allowances.row1.details': 'None', ...override }),
+        explicitInputs: syntheticExplicitInputs(override),
         cancellationNoticeApplies: false,
       }),
       (error: unknown) => error instanceof OriginalTemplateError && error.code === 'reconciliation_mismatch',
     );
   }
+  // 4. Pin attempting to declare allowance.row.directCost or allowance.row.pretax as explicit_input,
+  //    or an app_value/calculated field without a source binding, is rejected.
+  for (const source of ['allowance.row.directCost', 'allowance.row.pretax'] as const) {
+    const badAllowancePin = {
+      ...pin,
+      fields: pin.fields.map((field) => (field.source === source ? { ...field, cls: 'explicit_input' as const } : field)),
+    };
+    assert.throws(
+      () => validateOriginalTemplatePin(badAllowancePin),
+      (error: unknown) => error instanceof OriginalTemplateError && error.code === 'template_pin_invalid',
+    );
+  }
+  const missingSourcePin = {
+    ...pin,
+    fields: pin.fields.map((field) => (field.key === 'meta.revision' ? { ...field, source: undefined } : field)),
+  };
+  assert.throws(
+    () => validateOriginalTemplatePin(missingSourcePin),
+    (error: unknown) => error instanceof OriginalTemplateError && error.code === 'template_pin_invalid',
+  );
 });
 
 test('unsupported branches fail closed: Cost-Plus cap gap, nonzero Contingency, expired registration, name mismatch, and cancellation notice', () => {
@@ -393,7 +446,7 @@ test('unsupported branches fail closed: Cost-Plus cap gap, nonzero Contingency, 
     business: { ...syntheticContractBusiness, contractorRegistrationExpirationDate: '2026-12-05' },
     acceptedDate: '2026-12-05',
     generationDate: '2026-12-05',
-    explicitInputs: syntheticExplicitInputs({ 'contractor.legalName': 'Different Legal Entity LLC', 'allowances.row1.details': 'None' }),
+    explicitInputs: syntheticZeroAllowanceInputs({ 'contractor.legalName': 'Different Legal Entity LLC' }),
     cancellationNoticeApplies: true,
   });
   assert.equal(blocked.customerReady, false);
@@ -405,8 +458,7 @@ test('unsupported branches fail closed: Cost-Plus cap gap, nonzero Contingency, 
 test('proof-stage options stay configurable (unused rows, zero-allowance None row, signing blank token preservation, BLANK keyword)', () => {
   const { docxBytes, pin } = syntheticOriginalContractTemplate();
   const { snapshot, accepted, proposal } = buildSyntheticEstimate({ categoriesCount: 1, allowancesCount: 0 });
-  const explicitInputs = syntheticExplicitInputs({
-    'allowances.row1.details': 'None',
+  const explicitInputs = syntheticZeroAllowanceInputs({
     'signing.coClientLine': 'BLANK',
   });
 
@@ -421,9 +473,14 @@ test('proof-stage options stay configurable (unused rows, zero-allowance None ro
   const filled = fillOriginalContractDocx(docxBytes, pin, keepTokenReport, docxCodecs);
   assert.deepEqual(filled.removedRows, [{ table: 2, removed: 1 }, { table: 3, removed: 1 }]);
   const xml = readDocumentXml(filled.docxBytes);
-  assert.match(xml, /Client Signature: \[\[K25\]\]/, 'keep_token proof option preserves signing placeholder token');
-  assert.match(xml, /Additional Client Line: \[\[K24\]\]/, 'BLANK keyword respects signingBlankMode=keep_token');
+  assert.match(xml, /Client Signature: \[\[K31\]\]/, 'keep_token proof option preserves signing placeholder token');
+  assert.match(xml, /Additional Client Line: \[\[K30\]\]/, 'BLANK keyword respects signingBlankMode=keep_token');
   assert.match(xml, />None</, 'zeroAllowanceMode=none_row preserves operator-confirmed None row');
+  // Only explicit signing blanks / untouched tokens (K30..K33, K35..K36) remain; ZERO non-signing placeholders!
+  assert.deepEqual(
+    [...xml.matchAll(/\[\[K\d+\]\]/g)].map((m) => m[0]),
+    ['[[K30]]', '[[K31]]', '[[K32]]', '[[K33]]', '[[K35]]', '[[K36]]'],
+  );
 });
 
 test('defensive DOCX and PDF expansion limits reject inputs past configured byte and entry boundaries', () => {
@@ -487,5 +544,476 @@ test('defensive DOCX and PDF expansion limits reject inputs past configured byte
   assert.throws(
     () => importPdfDocument(pdfBytes, inflatePdf, { allowGroup: true, maxStreamUncompressedBytes: decodedOnePage.byteLength + 128, maxTotalUncompressedBytes: decodedOnePage.byteLength * 2 }),
     PdfImportError,
+  );
+});
+
+test('generic DOCX has zero unresolved non-signing placeholders across zero, one, and multiple invented allowance rows, and refuses missing required places before rendering', () => {
+  const { docxBytes, pin } = syntheticOriginalContractTemplate();
+  const allowedUntouchedTokens = ['[[K35]]', '[[K36]]'];
+
+  // 1. Zero allowances: both none_row (remove & keep_blank) and remove modes leave zero unresolved non-signing tokens.
+  const zero = buildSyntheticEstimate({ categoriesCount: 2, allowancesCount: 0 });
+  for (const mode of ['none_row', 'remove'] as const) {
+    for (const unusedRowMode of ['remove', 'keep_blank'] as const) {
+      const inputs = mode === 'none_row' ? syntheticZeroAllowanceInputs() : syntheticExplicitInputs();
+      const report = resolveOriginalTemplatePlaces({
+        pin,
+        accepted: zero.accepted,
+        acceptedSnapshot: zero.snapshot,
+        proposal: zero.proposal,
+        business: syntheticContractBusiness,
+        acceptedDate: '2026-12-05',
+        generationDate: '2026-12-05',
+        explicitInputs: inputs,
+        cancellationNoticeApplies: false,
+        proofOptions: { zeroAllowanceMode: mode, unusedRowMode },
+      });
+      assert.equal(report.customerReady, true, `${mode}/${unusedRowMode}: ${report.issues.join('; ')}`);
+      const filled = fillOriginalContractDocx(docxBytes, pin, report, docxCodecs);
+      const outXml = readDocumentXml(filled.docxBytes);
+      assert.deepEqual(
+        [...outXml.matchAll(/\[\[K\d+\]\]/g)].map((m) => m[0]),
+        allowedUntouchedTokens,
+        `Zero allowances (${mode}/${unusedRowMode}) must leave zero non-signing placeholders`,
+      );
+    }
+  }
+
+  // Missing one of the 3 zero-allowance explicit inputs in none_row mode fails closed before rendering.
+  const missingZeroScope = resolveOriginalTemplatePlaces({
+    pin,
+    accepted: zero.accepted,
+    acceptedSnapshot: zero.snapshot,
+    proposal: zero.proposal,
+    business: syntheticContractBusiness,
+    acceptedDate: '2026-12-05',
+    generationDate: '2026-12-05',
+    explicitInputs: syntheticExplicitInputs({ 'allowances.row1.item': 'None', 'allowances.row1.markup': 'N/A' }),
+    cancellationNoticeApplies: false,
+  });
+  assert.equal(missingZeroScope.customerReady, false);
+  assert.ok(missingZeroScope.missingExplicitInputs.includes('allowances.row1.scope'));
+  assert.throws(
+    () => fillOriginalContractDocx(docxBytes, pin, missingZeroScope, docxCodecs),
+    (error: unknown) => error instanceof OriginalTemplateError && error.code === 'template_fill_incomplete',
+  );
+
+  // 2. Single allowance row: both unusedRowMode=remove and unusedRowMode=keep_blank leave zero unresolved non-signing tokens.
+  const one = buildSyntheticEstimate({ categoriesCount: 2, allowancesCount: 1 });
+  for (const unusedRowMode of ['remove', 'keep_blank'] as const) {
+    const report = resolveOriginalTemplatePlaces({
+      pin,
+      accepted: one.accepted,
+      acceptedSnapshot: one.snapshot,
+      proposal: one.proposal,
+      business: syntheticContractBusiness,
+      acceptedDate: '2026-12-05',
+      generationDate: '2026-12-05',
+      explicitInputs: syntheticExplicitInputs({
+        'allowances.row1.item': '900.1 Sample Allowance 1',
+        'allowances.row1.scope': 'Single allowance material package',
+        'allowances.row1.markup': '20%',
+      }),
+      cancellationNoticeApplies: false,
+      proofOptions: { unusedRowMode },
+    });
+    assert.equal(report.customerReady, true, report.issues.join('; '));
+    const filled = fillOriginalContractDocx(docxBytes, pin, report, docxCodecs);
+    const outXml = readDocumentXml(filled.docxBytes);
+    assert.deepEqual(
+      [...outXml.matchAll(/\[\[K\d+\]\]/g)].map((m) => m[0]),
+      allowedUntouchedTokens,
+      `One allowance (${unusedRowMode}) must leave zero non-signing placeholders`,
+    );
+    assert.match(outXml, /Single allowance material package/);
+  }
+
+  // 3. Multiple allowance rows (4 allowances overflowing 2 sample rows) leave zero unresolved non-signing tokens.
+  const four = buildSyntheticEstimate({ categoriesCount: 2, allowancesCount: 4 });
+  const fourInputs = syntheticExplicitInputs({
+    'allowances.row1.item': '900.1 Sample Allowance 1',
+    'allowances.row1.scope': 'Scope alpha',
+    'allowances.row1.markup': '20%',
+    'allowances.row2.item': '900.2 Sample Allowance 2',
+    'allowances.row2.scope': 'Scope bravo',
+    'allowances.row2.markup': '15%',
+    'allowances.row3.item': '900.3 Sample Allowance 3',
+    'allowances.row3.scope': 'Scope charlie',
+    'allowances.row3.markup': '20%',
+    'allowances.row4.item': '900.4 Sample Allowance 4',
+    'allowances.row4.scope': 'Scope delta',
+    'allowances.row4.markup': '20%',
+  });
+  const fourReport = resolveOriginalTemplatePlaces({
+    pin,
+    accepted: four.accepted,
+    acceptedSnapshot: four.snapshot,
+    proposal: four.proposal,
+    business: syntheticContractBusiness,
+    acceptedDate: '2026-12-05',
+    generationDate: '2026-12-05',
+    explicitInputs: fourInputs,
+    cancellationNoticeApplies: false,
+  });
+  assert.equal(fourReport.customerReady, true, fourReport.issues.join('; '));
+  const fourFilled = fillOriginalContractDocx(docxBytes, pin, fourReport, docxCodecs);
+  assert.deepEqual(fourFilled.clonedRows, [{ table: 3, added: 2 }]);
+  const fourXml = readDocumentXml(fourFilled.docxBytes);
+  assert.deepEqual(
+    [...fourXml.matchAll(/\[\[K\d+\]\]/g)].map((m) => m[0]),
+    allowedUntouchedTokens,
+    'Four allowances must leave zero non-signing placeholders',
+  );
+  assert.match(fourXml, /Scope delta/);
+
+  // 4. Belt-and-suspenders: a forged report claiming customerReady=true with a missing non-signing value refuses before rendering.
+  const forged = {
+    ...fourReport,
+    resolvedValues: { ...fourReport.resolvedValues },
+  };
+  delete forged.resolvedValues['allowances.row4.scope'];
+  assert.throws(
+    () => fillOriginalContractDocx(docxBytes, pin, forged, docxCodecs),
+    (error: unknown) => error instanceof OriginalTemplateError && error.code === 'template_fill_incomplete',
+  );
+
+  // 5. Required app_value place with missing source data (e.g. plans bound as app_value when job has no plans) refuses fill.
+  const plansAsAppPin: OriginalContractTemplatePin = {
+    ...pin,
+    fields: pin.fields.map((field) => (
+      field.key === 'scope.summary'
+        ? { ...field, cls: 'app_value', source: 'acceptance.plans' }
+        : field
+    )),
+  };
+  const { 'scope.summary': _omitScope, ...inputsWithoutScope } = syntheticExplicitInputs({
+    'allowances.row1.item': '900.1 Sample Allowance 1',
+    'allowances.row1.scope': 'Single allowance material package',
+    'allowances.row1.markup': '20%',
+  });
+  const missingAppReport = resolveOriginalTemplatePlaces({
+    pin: plansAsAppPin,
+    accepted: one.accepted,
+    acceptedSnapshot: one.snapshot,
+    proposal: one.proposal,
+    business: syntheticContractBusiness,
+    acceptedDate: '2026-12-05',
+    generationDate: '2026-12-05',
+    explicitInputs: inputsWithoutScope,
+    cancellationNoticeApplies: false,
+  });
+  assert.equal(missingAppReport.customerReady, false);
+  assert.ok(missingAppReport.issues.some((issue) => /Missing required source value/i.test(issue)));
+  assert.throws(
+    () => fillOriginalContractDocx(docxBytes, plansAsAppPin, missingAppReport, docxCodecs),
+    (error: unknown) => error instanceof OriginalTemplateError && error.code === 'template_fill_incomplete',
+  );
+});
+
+test('allowance markup reconciliation rejects blended inference, tax-inclusive markup, unapproved markup, assumed zero, and rounding mismatch', () => {
+  const { docxBytes, pin } = syntheticOriginalContractTemplate();
+  const base = buildSyntheticEstimate({ categoriesCount: 2, allowancesCount: 0 });
+  const draft = readEstimateDraft(base.snapshot.draft!);
+  // Add 4 synthetic allowance items covering every edge case:
+  // A1: exact microPercent single rate (12.5% -> 12_500_000)
+  // A2: explicit 0% single rate (0 bps -> absence still refused, explicit 0% accepted)
+  // A3: mixed line markups ($1,000 @ 10% + $1,000 @ 20% -> direct $2,000, pretax $2,300 -> never inferred!)
+  // A4: mixed line markups with non-integer blended rate ($502 @ 17% = $587.34 + $300 @ 15% = $345.00 -> direct $802, pretax $932.34)
+  draft.items.push(
+    { itemId: 'alw-exact', categoryId: 'cat-1', code: '901', name: 'Exact Rate Allowance', allowance: true },
+    { itemId: 'alw-zero', categoryId: 'cat-1', code: '902', name: 'Zero Markup Allowance', allowance: true },
+    { itemId: 'alw-mixed-even', categoryId: 'cat-2', code: '903', name: 'Mixed Even Allowance', allowance: true },
+    { itemId: 'alw-mixed-split', categoryId: 'cat-2', code: '904', name: 'Mixed Split Allowance', allowance: true },
+  );
+  draft.lines.push(
+    { lineId: 'l-exact', categoryId: 'cat-1', itemId: 'alw-exact', name: 'Exact material', unit: 'ls', quantityThousandths: 1000, unitCostCents: 100_000, markupBps: null, markupMicroPercent: 12_500_000, taxable: true, note: '', manualCostCents: null, link: 'calculated', allowance: true },
+    { lineId: 'l-zero', categoryId: 'cat-1', itemId: 'alw-zero', name: 'Zero markup material', unit: 'ls', quantityThousandths: 1000, unitCostCents: 80_000, markupBps: 0, taxable: true, note: '', manualCostCents: null, link: 'calculated', allowance: true },
+    { lineId: 'l-mix-a', categoryId: 'cat-2', itemId: 'alw-mixed-even', name: 'Mixed part A', unit: 'ls', quantityThousandths: 1000, unitCostCents: 100_000, markupBps: 1000, taxable: true, note: '', manualCostCents: null, link: 'calculated', allowance: true },
+    { lineId: 'l-mix-b', categoryId: 'cat-2', itemId: 'alw-mixed-even', name: 'Mixed part B', unit: 'ls', quantityThousandths: 1000, unitCostCents: 100_000, markupBps: 2000, taxable: true, note: '', manualCostCents: null, link: 'calculated', allowance: true },
+    { lineId: 'l-split-a', categoryId: 'cat-2', itemId: 'alw-mixed-split', name: 'Split material', unit: 'ea', quantityThousandths: 4000, unitCostCents: 12_550, markupBps: 1700, taxable: true, note: '', manualCostCents: null, link: 'calculated', allowance: true },
+    { lineId: 'l-split-b', categoryId: 'cat-2', itemId: 'alw-mixed-split', name: 'Split install', unit: 'ls', quantityThousandths: 1000, unitCostCents: 30_000, markupBps: 1500, taxable: true, note: '', manualCostCents: null, link: 'calculated', allowance: true },
+  );
+
+  const snapshot: JobSnapshot = { ...base.snapshot, draft };
+  const template: EstimateTemplate = {
+    id: 'sample-remodel-est',
+    name: 'Sample Remodel Estimate Template',
+    defaultMarkupBps: 2000,
+    categories: draft.categories.map((c) => ({ id: c.categoryId, code: c.code, name: c.name, items: [] })),
+  };
+  const basePacket = buildPacket(snapshot, 4, template, {
+    business: syntheticContractBusiness,
+    contract: { text: '', signerName: syntheticContractBusiness.signerName, signerTitle: syntheticContractBusiness.signerTitle },
+  });
+  const noDigest = {
+    ...basePacket,
+    contract: {
+      wording: '',
+      signerName: syntheticContractBusiness.signerName,
+      signerTitle: syntheticContractBusiness.signerTitle,
+      terms: { pricing: 'fixed_price' as const, costPlusLines: [], contingencyCents: null },
+    },
+  };
+  const packet = { ...noDigest, digest: estimatePacketDigest(noDigest) };
+  const accepted: AcceptedContractSource = { estimateRevision: 4, acceptedAt: '2026-12-05T16:00:00.000Z', packet };
+  const proposal = proposalPaper({
+    packet: { ...packet, contract: null },
+    business: syntheticContractBusiness,
+    projectName: packet.siteLabel,
+    date: '2026-12-05',
+    mode: 'accepted',
+    requireAcceptedReady: true,
+  });
+
+  const rec = reconcileOriginalTemplateMoney(accepted, snapshot, proposal);
+  const [alwExact, alwZero, alwMixedEven, alwMixedSplit] = rec.allowances;
+  assert.equal(alwExact!.inferredMarkupMicroPercent, 12_500_000);
+  assert.equal(alwExact!.markupReconciliationStatus, 'unambiguous');
+  assert.equal(alwZero!.inferredMarkupMicroPercent, 0);
+  assert.equal(alwZero!.markupReconciliationStatus, 'unambiguous');
+  assert.equal(alwMixedEven!.inferredMarkupMicroPercent, null, 'Mixed line markups must never infer a blended 15% rate');
+  assert.equal(alwMixedEven!.markupReconciliationStatus, 'mixed_line_markups');
+  assert.equal(alwMixedSplit!.inferredMarkupMicroPercent, null);
+  assert.equal(alwMixedSplit!.markupReconciliationStatus, 'mixed_line_markups');
+
+  // Verify direct markup basis verifier on negative cases:
+  assert.equal(parseAndVerifyAllowanceMarkupBasis('', alwZero!).ok, false, 'Absence is never assumed zero');
+  assert.equal(parseAndVerifyAllowanceMarkupBasis('0%', alwExact!).ok, false, '0% rejected when pretax > directCost');
+  assert.equal(parseAndVerifyAllowanceMarkupBasis('22.0625%', alwExact!).ok, false, 'Tax-inclusive markup rejected');
+  assert.equal(parseAndVerifyAllowanceMarkupBasis('15%', alwExact!).ok, false, 'Unapproved rate differing from accepted 12.5% rejected');
+  assert.equal(parseAndVerifyAllowanceMarkupBasis('16.25%', alwMixedSplit!).ok, false, '1-cent rounding mismatch ($932.33 vs $932.34) rejected');
+  assert.equal(parseAndVerifyAllowanceMarkupBasis('10%', alwMixedEven!).ok, false, 'Non-reconciling component rate rejected');
+  assert.equal(parseAndVerifyAllowanceMarkupBasis('Standard markup', alwMixedEven!).ok, false, 'Unverifiable prose rejected');
+  assert.equal(parseAndVerifyAllowanceMarkupBasis('12.5%', alwExact!).ok, true);
+  assert.equal(parseAndVerifyAllowanceMarkupBasis('0%', alwZero!).ok, true);
+  assert.equal(parseAndVerifyAllowanceMarkupBasis('15%', alwMixedEven!).ok, true);
+  assert.equal(parseAndVerifyAllowanceMarkupBasis('$130.34 fixed markup', alwMixedSplit!).ok, true);
+
+  // Suggestions never prefill a blended rate for mixed allowances; valid explicit agreed markups reconcile and fill cleanly.
+  const probe = resolveOriginalTemplatePlaces({
+    pin, accepted, acceptedSnapshot: snapshot, proposal, business: syntheticContractBusiness,
+    acceptedDate: '2026-12-05', generationDate: '2026-12-05',
+  });
+  assert.equal(probe.prefills.find((p) => p.key === 'allowances.row1.markup')!.suggestion, '12.5%');
+  assert.equal(probe.prefills.find((p) => p.key === 'allowances.row2.markup')!.suggestion, '0%');
+  assert.equal(probe.prefills.find((p) => p.key === 'allowances.row3.markup')!.suggestion, null);
+  assert.equal(probe.prefills.find((p) => p.key === 'allowances.row4.markup')!.suggestion, null);
+
+  // Bad markup on row 4 (16.25% -> $932.33 != $932.34) fails closed before DOCX render.
+  const baseRowInputs = syntheticExplicitInputs({
+    'allowances.row1.item': '901 Exact Rate Allowance',
+    'allowances.row1.scope': 'Exact scope',
+    'allowances.row1.markup': '12.5%',
+    'allowances.row2.item': '902 Zero Markup Allowance',
+    'allowances.row2.scope': 'Pass-through zero markup',
+    'allowances.row2.markup': '0%',
+    'allowances.row3.item': '903 Mixed Even Allowance',
+    'allowances.row3.scope': 'Combined scope A + B',
+    'allowances.row3.markup': '15%',
+    'allowances.row4.item': '904 Mixed Split Allowance',
+    'allowances.row4.scope': 'Material + install split',
+    'allowances.row4.markup': '16.25%',
+  });
+  const mismatched = resolveOriginalTemplatePlaces({
+    pin, accepted, acceptedSnapshot: snapshot, proposal, business: syntheticContractBusiness,
+    acceptedDate: '2026-12-05', generationDate: '2026-12-05',
+    explicitInputs: baseRowInputs,
+    cancellationNoticeApplies: false,
+  });
+  assert.equal(mismatched.customerReady, false);
+  assert.ok(mismatched.issues.some((issue) => /reconciles to \$932\.33, not included pretax allowance \(\$932\.34\)/.test(issue)));
+  assert.throws(
+    () => fillOriginalContractDocx(docxBytes, pin, mismatched, docxCodecs),
+    (error: unknown) => error instanceof OriginalTemplateError && error.code === 'template_fill_incomplete',
+  );
+
+  // With exact reconciling fixed markup ($130.34), all 4 rows fill cleanly with zero unresolved non-signing placeholders.
+  const reconciled = resolveOriginalTemplatePlaces({
+    pin, accepted, acceptedSnapshot: snapshot, proposal, business: syntheticContractBusiness,
+    acceptedDate: '2026-12-05', generationDate: '2026-12-05',
+    explicitInputs: { ...baseRowInputs, 'allowances.row4.markup': '$130.34 fixed markup' },
+    cancellationNoticeApplies: false,
+  });
+  assert.equal(reconciled.customerReady, true, reconciled.issues.join('; '));
+  const filled = fillOriginalContractDocx(docxBytes, pin, reconciled, docxCodecs);
+  const outXml = readDocumentXml(filled.docxBytes);
+  assert.deepEqual([...outXml.matchAll(/\[\[K\d+\]\]/g)].map((m) => m[0]), ['[[K35]]', '[[K36]]']);
+  assert.match(outXml, /\$130\.34 fixed markup/);
+  assert.match(outXml, /\$802\.00/);
+  assert.match(outXml, /\$932\.34/);
+
+  // Single-rate rounding mismatch ($0.03 + $0.03 at 15% => per-line $0.06, combined $0.06 * 1.15 = $0.07) fails closed.
+  const roundBase = buildSyntheticEstimate({ categoriesCount: 2, allowancesCount: 0 });
+  const roundDraft = readEstimateDraft(roundBase.snapshot.draft!);
+  roundDraft.items.push({ itemId: 'alw-round', categoryId: 'cat-1', code: '905', name: 'Rounding Edge Allowance', allowance: true });
+  roundDraft.lines.push(
+    { lineId: 'l-rnd-a', categoryId: 'cat-1', itemId: 'alw-round', name: 'Part 1', unit: 'ea', quantityThousandths: 1000, unitCostCents: 3, markupBps: 1500, taxable: true, note: '', manualCostCents: null, link: 'calculated', allowance: true },
+    { lineId: 'l-rnd-b', categoryId: 'cat-1', itemId: 'alw-round', name: 'Part 2', unit: 'ea', quantityThousandths: 1000, unitCostCents: 3, markupBps: 1500, taxable: true, note: '', manualCostCents: null, link: 'calculated', allowance: true },
+  );
+  const roundSnap: JobSnapshot = { ...roundBase.snapshot, draft: roundDraft };
+  const roundBasePacket = buildPacket(roundSnap, 4, template, {
+    business: syntheticContractBusiness,
+    contract: { text: '', signerName: syntheticContractBusiness.signerName, signerTitle: syntheticContractBusiness.signerTitle },
+  });
+  const roundNoDigest = {
+    ...roundBasePacket,
+    contract: {
+      wording: '',
+      signerName: syntheticContractBusiness.signerName,
+      signerTitle: syntheticContractBusiness.signerTitle,
+      terms: { pricing: 'fixed_price' as const, costPlusLines: [], contingencyCents: null },
+    },
+  };
+  const roundPacket = { ...roundNoDigest, digest: estimatePacketDigest(roundNoDigest) };
+  const roundAccepted: AcceptedContractSource = { estimateRevision: 4, acceptedAt: '2026-12-05T16:00:00.000Z', packet: roundPacket };
+  const roundProposal = proposalPaper({
+    packet: { ...roundPacket, contract: null },
+    business: syntheticContractBusiness,
+    projectName: roundPacket.siteLabel,
+    date: '2026-12-05',
+    mode: 'accepted',
+    requireAcceptedReady: true,
+  });
+  const roundRec = reconcileOriginalTemplateMoney(roundAccepted, roundSnap, roundProposal);
+  assert.equal(roundRec.allowances[0]!.inferredMarkupMicroPercent, null);
+  assert.equal(roundRec.allowances[0]!.markupReconciliationStatus, 'rounding_mismatch');
+  assert.equal(parseAndVerifyAllowanceMarkupBasis('15%', roundRec.allowances[0]!).ok, false);
+});
+
+test('repeating allowance rows support multiple typed inputs in the same cell and paragraph with exact per-field placement', () => {
+  // Build a minimal synthetic DOCX with one allowance table where cell 0 has TWO tokens on paragraph 0 AND a third token on paragraph 1.
+  const docXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:body>
+<w:p><w:r><w:t>Revision [[R1]]</w:t></w:r></w:p>
+<w:tbl>
+  <w:tr><w:tc><w:p><w:r><w:t>Details</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Cost</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Pretax</w:t></w:r></w:p></w:tc></w:tr>
+  <w:tr>
+    <w:tc>
+      <w:p><w:r><w:t>Item [[A1]] — Markup [[M1]]</w:t></w:r></w:p>
+      <w:p><w:r><w:t>Responsibility: [[S1]]</w:t></w:r></w:p>
+    </w:tc>
+    <w:tc><w:p><w:r><w:t>$[[D1]]</w:t></w:r></w:p></w:tc>
+    <w:tc><w:p><w:r><w:t>$[[P1]]</w:t></w:r></w:p></w:tc>
+  </w:tr>
+</w:tbl>
+</w:body></w:document>`;
+  const customDocx = createDocxZip([
+    { name: '[Content_Types].xml', content: '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>' },
+    { name: 'word/document.xml', content: docXml },
+  ], docxCodecs);
+  const customPin = validateOriginalTemplatePin({
+    schema: originalContractPinSchema,
+    templateId: 'same-cell-allowance-test',
+    templateSha256: createHash('sha256').update(customDocx).digest('hex'),
+    templateByteLength: customDocx.byteLength,
+    bodyParagraphs: 1,
+    tables: 1,
+    places: 6,
+    fields: [
+      { loc: 'P0#0', paragraphInCell: 0, token: '[[R1]]', dollarPrefixed: false, key: 'meta.rev', cls: 'calculated', source: 'acceptance.revision' },
+      { loc: 'T0.r1.c0#0', paragraphInCell: 0, token: '[[A1]]', dollarPrefixed: false, key: 'alw.1.title', cls: 'explicit_input', source: 'allowance.row.label', repeatGroup: 'allowance', repeatIndex: 1, repeatKeyTemplate: 'alw.{n}.title' },
+      { loc: 'T0.r1.c0#1', paragraphInCell: 0, token: '[[M1]]', dollarPrefixed: false, key: 'alw.1.markup', cls: 'explicit_input', source: 'allowance.row.markup', repeatGroup: 'allowance', repeatIndex: 1, repeatKeyTemplate: 'alw.{n}.markup' },
+      { loc: 'T0.r1.c0#2', paragraphInCell: 1, token: '[[S1]]', dollarPrefixed: false, key: 'alw.1.resp', cls: 'explicit_input', repeatGroup: 'allowance', repeatIndex: 1, repeatKeyTemplate: 'alw.{n}.resp' },
+      { loc: 'T0.r1.c1#0', paragraphInCell: 0, token: '[[D1]]', dollarPrefixed: true, key: 'alw.1.direct', cls: 'calculated', source: 'allowance.row.directCost', repeatGroup: 'allowance', repeatIndex: 1, repeatKeyTemplate: 'alw.{n}.direct' },
+      { loc: 'T0.r1.c2#0', paragraphInCell: 0, token: '[[P1]]', dollarPrefixed: true, key: 'alw.1.pretax', cls: 'calculated', source: 'allowance.row.pretax', repeatGroup: 'allowance', repeatIndex: 1, repeatKeyTemplate: 'alw.{n}.pretax' },
+    ],
+  });
+
+  const two = buildSyntheticEstimate({ categoriesCount: 1, allowancesCount: 2 });
+  const report = resolveOriginalTemplatePlaces({
+    pin: customPin,
+    accepted: two.accepted,
+    acceptedSnapshot: two.snapshot,
+    proposal: two.proposal,
+    business: syntheticContractBusiness,
+    acceptedDate: '2026-12-05',
+    generationDate: '2026-12-05',
+    explicitInputs: {
+      'alw.1.title': 'Tile Allowance',
+      'alw.1.markup': '20%',
+      'alw.1.resp': 'Contractor supplies tile',
+      'alw.2.title': 'Lighting Allowance',
+      'alw.2.markup': '15%',
+      'alw.2.resp': 'Owner selects fixtures',
+    },
+    cancellationNoticeApplies: false,
+  });
+  assert.equal(report.customerReady, true, report.issues.join('; '));
+  const filled = fillOriginalContractDocx(customDocx, customPin, report, docxCodecs);
+  assert.deepEqual(filled.clonedRows, [{ table: 0, added: 1 }]);
+  const xml = readDocumentXml(filled.docxBytes);
+  assert.equal(xml.includes('[['), false, 'Zero unresolved placeholders remain in multi-token cell fixture');
+  assert.match(xml, /Item Tile Allowance — Markup 20%<\/w:t><\/w:r><\/w:p>\s*<w:p><w:r><w:t>Responsibility: Contractor supplies tile/);
+  assert.match(xml, /Item Lighting Allowance — Markup 15%<\/w:t><\/w:r><\/w:p>\s*<w:p><w:r><w:t>Responsibility: Owner selects fixtures/);
+});
+
+test('composeContractPacket validates v1 legacy and v2 versioned allowance disclosure provenance independently', () => {
+  const { accepted, proposal: legacyV1Proposal } = buildSyntheticEstimate({ categoriesCount: 1, allowancesCount: 1 });
+  const approvedV2: ProposalAllowanceDisclosureInput = {
+    version: 2,
+    paper: 'proposal.allowance_disclosure',
+    body: 'Synthetic v2 approved disclosure text for unit test.',
+    sha256: proposalAllowanceDisclosureDigest('Synthetic v2 approved disclosure text for unit test.'),
+    wordingSha256: '1'.repeat(64),
+    source: 'Synthetic Approved Pack',
+    loadedAt: '2026-12-06T10:00:00.000Z',
+  };
+  const v2Proposal = proposalPaper({
+    packet: { ...accepted.packet, contract: null },
+    business: syntheticContractBusiness,
+    projectName: accepted.packet.siteLabel,
+    date: '2026-12-05',
+    mode: 'accepted',
+    requireAcceptedReady: true,
+    allowanceDisclosure: approvedV2,
+  });
+
+  // Legacy v1 accepted proposal composes cleanly even when v2 approved disclosures exist.
+  const composedV1 = composeContractPacket({
+    accepted,
+    proposal: legacyV1Proposal,
+    business: syntheticContractBusiness,
+    approvedAllowanceDisclosures: [approvedV2],
+  });
+  assert.equal(composedV1.proposal.model.allowances?.disclosure, undefined);
+
+  // Versioned v2 accepted proposal composes cleanly when provenance matches approvedAllowanceDisclosures.
+  const composedV2 = composeContractPacket({
+    accepted,
+    proposal: v2Proposal,
+    business: syntheticContractBusiness,
+    approvedAllowanceDisclosures: [approvedV2],
+  });
+  assert.equal(composedV2.proposal.model.allowances?.disclosure?.version, 2);
+  assert.equal(composedV2.proposal.model.allowances?.disclosure?.source, 'Synthetic Approved Pack');
+
+  // Self-consistent forged v2 proposal disclosure NOT in approvedAllowanceDisclosures fails closed with proposal_mismatch.
+  const forgedBody = 'Forged self-consistent disclosure never approved in wording store.';
+  const forgedV2 = proposalPaper({
+    packet: { ...accepted.packet, contract: null },
+    business: syntheticContractBusiness,
+    projectName: accepted.packet.siteLabel,
+    date: '2026-12-05',
+    mode: 'accepted',
+    requireAcceptedReady: true,
+    allowanceDisclosure: {
+      version: 2,
+      paper: 'proposal.allowance_disclosure',
+      body: forgedBody,
+      sha256: proposalAllowanceDisclosureDigest(forgedBody),
+      wordingSha256: '2'.repeat(64),
+      source: 'Forged Pack',
+      loadedAt: '2026-12-06T10:00:00.000Z',
+    },
+  });
+  assert.throws(
+    () => composeContractPacket({
+      accepted,
+      proposal: forgedV2,
+      business: syntheticContractBusiness,
+      approvedAllowanceDisclosures: [approvedV2],
+    }),
+    (error: unknown) => error instanceof ContractCompositionError && error.code === 'proposal_mismatch',
   );
 });

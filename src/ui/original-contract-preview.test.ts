@@ -14,6 +14,7 @@ import {
   syntheticExplicitInputs,
   syntheticOriginalContractTemplate,
   syntheticRenderedAgreementPdf,
+  syntheticZeroAllowanceInputs,
 } from '../../checks/contract-template-fixture.ts';
 import { createJobStore } from '../../server/job-store.ts';
 import { runOperation, type OperationAnswer } from '../../server/operations.ts';
@@ -164,7 +165,7 @@ test('ContractPaperPreview renders unverified working preview clearly without ve
   }
   call('estimate.accept', { jobId, estimateRevision: rev, requestId: 'accept' });
 
-  const explicitInputs = syntheticExplicitInputs({ 'allowances.row1.details': 'None' });
+  const explicitInputs = syntheticZeroAllowanceInputs();
   const initial = (call('paper.contract', {
     jobId, preview: true, templateId: 'sample-remodel-contract-v1', templateInputs: explicitInputs, cancellationNoticeApplies: false,
   }) as { result: { originalTemplate: { bindingDigest: string } } }).result;
@@ -518,18 +519,22 @@ test('mounted PreviewScreen preserves template selection and typed entries when 
   let keep = bar.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
   assert.ok(keep.template, 'Installed template selector is present');
 
-  // 1. Select the original template and type a draft entry.
+  // 1. Select the original template and type a partial draft entry:
+  //    incomplete inputs must keep filledDocx=null, bindingDigest=null, and block PDF attach & Keep!
   keep.template.onTemplateChange('sample-remodel-contract-v1');
   tree = await settle();
   keep = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
   assert.equal(keep.template!.selectedTemplateId, 'sample-remodel-contract-v1');
   assert.equal(keep.canKeep, false, 'Original template preview is never eligible for Keep');
+  assert.equal(keep.template!.preview?.filledDocx, null, 'Incomplete inputs must not generate a filled DOCX');
+  assert.equal(keep.template!.preview?.bindingDigest, null, 'Incomplete inputs must not mint a bindingDigest');
 
   keep.template!.onTemplateInputChange('client.name', 'Preserved Typed Client');
   keep.template!.onTemplateInputsCommit();
   tree = await settle();
   keep = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
   assert.equal(keep.template!.templateInputs['client.name'], 'Preserved Typed Client');
+  assert.equal(keep.template!.preview?.filledDocx, null, 'Partial inputs still refuse DOCX generation');
 
   // 2. Remove the installed template on the server and trigger a window focus refresh.
   call('documents.remove_contract_template', { templateId: 'sample-remodel-contract-v1' });
@@ -557,6 +562,21 @@ test('mounted PreviewScreen preserves template selection and typed entries when 
   keep = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
   assert.equal(keep.template!.selectionIssue, null);
   assert.equal(keep.template!.templateInputs['client.name'], 'Preserved Typed Client');
+
+  // 3a. Complete all required explicit inputs + cancellationNoticeApplies=false so filledDocx & bindingDigest become ready.
+  const completeInputs = syntheticZeroAllowanceInputs({ 'client.name': 'Preserved Typed Client' });
+  for (const [key, val] of Object.entries(completeInputs)) {
+    keep.template!.onTemplateInputChange(key, val);
+  }
+  keep.template!.onCancellationNoticeChange(false);
+  tree = await settle();
+  keep = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
+  keep.template!.onTemplateInputsCommit();
+  tree = await settle();
+  keep = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
+  assert.ok(keep.template!.preview?.filledDocx, 'Complete inputs produce a filled DOCX');
+  assert.match(keep.template!.preview?.bindingDigest ?? '', /^[0-9a-f]{64}$/);
+  assert.equal(keep.canKeep, false);
 
   // 3b. Attach PDF A, then replace with same-length PDF B -> preview refreshes to PDF B's SHA-256!
   const baseA = syntheticRenderedAgreementPdf([{ heading: 'MOUNTED PDF A', lines: ['Alpha 1111'] }]);
@@ -616,4 +636,160 @@ test('mounted PreviewScreen preserves template selection and typed entries when 
   keep = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
   assert.equal(keep.template!.selectedTemplateId, '');
   assert.equal(keep.canKeep, true, `Explicit switch to Standard composed contract enables Keep (${JSON.stringify({ previewUpdating: keep.previewUpdating, kept: keep.kept, readiness: keep.readiness, error: keep.error, selectionIssue: keep.template!.selectionIssue, lastOps: calledOps.slice(-4).map((x) => ({ op: x.op, templateId: x.input.templateId })) })})`);
+});
+
+test('mounted PreviewScreen fails closed on mismatched allowance markup in UI and unblocks DOCX fill once reconciled', async (t) => {
+  const formPin = pinSyntheticNoticeForm(t);
+  const directory = mkdtempSync(join(tmpdir(), 'projects-orig-alw-ui-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const store = createJobStore(directory);
+  const actor = { kind: 'agent', label: 'Mounted allowance UI test' } as const;
+  const call = (name: string, input: Record<string, unknown> = {}) =>
+    runOperation(store, name, input, actor, () => '2026-12-05T16:00:00.000Z', () => '2026-12-05');
+
+  const settings = (call('billing.get_settings') as { result: { revision: number } }).result;
+  call('billing.update_settings', { baseRevision: settings.revision, requestId: 'biz', business: syntheticContractBusiness });
+  call('documents.load_wording', {
+    baseRevision: 1,
+    requestId: 'wording',
+    pack: {
+      schema: 'wording-pack/v1',
+      source: 'Synthetic notices',
+      sample: false,
+      papers: {
+        'contract.terms': { body: syntheticContractWording.terms.body },
+        'contract.defect_notice': {
+          title: syntheticContractWording.defectNotice.title,
+          citation: syntheticContractWording.defectNotice.citation,
+          body: syntheticContractWording.defectNotice.body,
+        },
+      },
+    },
+  });
+  call('documents.load_form', { form: 'F625-030-000', bytesBase64: formPin.base64 });
+  const { docxBase64, pin } = syntheticOriginalContractTemplate();
+  call('documents.load_contract_template', { templateId: 'sample-remodel-contract-v1', pin, docxBase64 });
+
+  const jobId = 'SAMPLE-ALW-UI';
+  const imp = (call('estimate.import', {
+    jobId,
+    customerName: 'Alder Creek Sample Household',
+    siteLabel: '118 Maple Court, Sampleburg, WA',
+    estimate: {
+      defaultMarkupBps: 2000,
+      taxRateBps: 850,
+      categories: [{ categoryId: 'cat-1', code: '100', name: 'Finish Scope' }],
+      items: [
+        { itemId: 'itm-base', categoryId: 'cat-1', code: '100.1', name: 'Base Scope' },
+        { itemId: 'itm-alw', categoryId: 'cat-1', code: '100.2', name: 'Mixed Fixture Allowance', allowance: true },
+      ],
+      lines: [
+        { lineId: 'ln-base', itemId: 'itm-base', name: 'Base work', unit: 'LS', quantityThousandths: 1000, unitCostCents: 200_000, markupBps: null, taxable: true },
+        { lineId: 'ln-alw-a', itemId: 'itm-alw', name: 'Part A', unit: 'LS', quantityThousandths: 1000, unitCostCents: 100_000, markupBps: 1000, taxable: true, allowance: true },
+        { lineId: 'ln-alw-b', itemId: 'itm-alw', name: 'Part B', unit: 'LS', quantityThousandths: 1000, unitCostCents: 100_000, markupBps: 2000, taxable: true, allowance: true },
+      ],
+    },
+  }) as { result: { revision: number } }).result;
+  call('estimate.accept', { jobId, estimateRevision: imp.revision, requestId: 'acc-ui-alw' });
+
+  const savedJob = store.readJob(jobId)!;
+  let record: LocalRecord = {
+    snapshot: savedJob.snapshot,
+    baseRevision: savedJob.revision,
+    pending: null,
+    conflict: null,
+    tabNotice: null,
+    saveState: 'synced',
+    documentSync: {},
+    documentLocal: {},
+    pinnedPreview: null,
+    localRevision: 1,
+    stored: true,
+    browserSaveError: false,
+    writerId: 'synthetic-tab',
+  };
+
+  const prevFetch = globalThis.fetch;
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  (globalThis as { window?: unknown }).window = {
+    addEventListener() {},
+    removeEventListener() {},
+    setTimeout,
+    clearTimeout,
+  };
+  globalThis.fetch = (async (url: string | URL, init?: RequestInit) => {
+    const op = String(url).split('/api/operations/')[1] ?? '';
+    const parsed = init?.body ? JSON.parse(String(init.body)) as { input?: Record<string, unknown> } : {};
+    const answer: OperationAnswer = call(op, parsed.input ?? {});
+    return new Response(JSON.stringify(answer), { status: answer.ok ? 200 : 422, headers: { 'content-type': 'application/json' } });
+  }) as typeof fetch;
+
+  const { PreviewScreen } = await vite.ssrLoadModule('/src/ui/PreviewScreen.tsx?wiring') as typeof import('./PreviewScreen.tsx');
+  const { ContractBar } = await vite.ssrLoadModule('/src/ui/ContractBar.tsx') as typeof import('./ContractBar.tsx');
+  const frame = hookFrame();
+  t.after(() => {
+    frame.unmount();
+    globalThis.fetch = prevFetch;
+    if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = prevWindow;
+  });
+
+  const renderTree = () => frame.render(() => PreviewScreen({
+    record,
+    unsavedEdit: false,
+    loadRefreshSettled: true,
+    refreshSavedCopy: async () => {},
+    isCurrent: (candidate: LocalRecord) => candidate === record,
+    onPin: (next: LocalRecord) => { record = next; },
+    view: 'contract',
+    onViewChange: () => {},
+  }));
+  async function settle() {
+    let tree: ReactNode = null;
+    for (let i = 0; i < 6; i += 1) {
+      tree = renderTree();
+      frame.flush();
+      await setImmediate();
+      await setImmediate();
+    }
+    return tree;
+  }
+
+  let tree = await settle();
+  const findBar = (node: ReactNode) => elements(node).find((el) => el.type === ContractBar);
+  let keep = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
+  keep.template!.onTemplateChange('sample-remodel-contract-v1');
+  tree = await settle();
+  keep = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
+
+  // Enter all fields EXCEPT with a mismatched allowance markup (20% instead of reconciling 15%):
+  const badInputs = syntheticExplicitInputs({
+    'allowances.row1.item': '100.2 Mixed Fixture Allowance',
+    'allowances.row1.scope': 'Materials + setting',
+    'allowances.row1.markup': '20%',
+  });
+  for (const [k, v] of Object.entries(badInputs)) keep.template!.onTemplateInputChange(k, v);
+  keep.template!.onCancellationNoticeChange(false);
+  tree = await settle();
+  keep = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
+  keep.template!.onTemplateInputsCommit();
+  tree = await settle();
+  keep = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
+
+  assert.equal(keep.template!.preview?.filledDocx, null, 'Mismatched markup must block filled DOCX generation in UI');
+  assert.equal(keep.template!.preview?.bindingDigest, null, 'Mismatched markup must block bindingDigest & PDF attachment in UI');
+  assert.equal(keep.canKeep, false);
+  assert.ok(keep.readiness?.issues.some((issue) => /reconciles to \$2,400\.00, not included pretax allowance \(\$2,300\.00\)/.test(issue)));
+
+  // Correct the agreed markup to 15% ($2,000 * 1.15 === $2,300) -> filledDocx & bindingDigest appear, while Keep stays disabled!
+  keep.template!.onTemplateInputChange('allowances.row1.markup', '15%');
+  tree = await settle();
+  keep = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
+  keep.template!.onTemplateInputsCommit();
+  tree = await settle();
+  keep = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
+
+  assert.ok(keep.template!.preview?.filledDocx, 'Reconciled markup generates filled DOCX');
+  assert.match(keep.template!.preview?.bindingDigest ?? '', /^[0-9a-f]{64}$/);
+  assert.equal(keep.canKeep, false, 'Original template working preview never enables Keep');
 });

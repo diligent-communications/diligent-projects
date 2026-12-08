@@ -10,7 +10,10 @@ import type { Business } from '../billing/model.ts';
 import { formatMoney, formatRate } from '../draws/model.ts';
 import { sha256Hex, sha256HexBytes } from '../draws/packet.ts';
 import {
+  chargeBeforeTaxCentsAtMicroPercent,
+  formatMarkupMicroPercent,
   groupedEstimateAmounts,
+  lineMarkupMicroPercent,
   projectLine,
   readEstimateDraft,
   type EstimateItem,
@@ -66,8 +69,16 @@ export type TemplateValueBinding =
   | 'sov.total'
   | 'sov.row.label'
   | 'sov.row.pretax'
+  | 'allowance.row.label'
+  | 'allowance.row.name'
+  | 'allowance.row.code'
+  | 'allowance.row.specification'
   | 'allowance.row.basis'
-  | 'allowance.row.pretax';
+  | 'allowance.row.directCost'
+  | 'allowance.row.markup'
+  | 'allowance.row.pretax'
+  | 'allowance.row.tax'
+  | 'allowance.row.budget';
 
 export type TemplatePinField = {
   /** Address in word/document.xml: `P<n>#<k>` or `T<t>.r<row>.c<cell>#<k>`. */
@@ -99,6 +110,8 @@ export type TemplatePinField = {
   /** Optional repeating-table group and 1-based sample row index for Schedule of Values or Allowances. */
   repeatGroup?: TemplateRepeatGroup;
   repeatIndex?: number;
+  /** Optional per-field key template for dynamically cloned repeating rows (must contain "{n}"). */
+  repeatKeyTemplate?: string;
 };
 
 export type OriginalContractTemplatePin = {
@@ -166,6 +179,7 @@ export type OriginalTemplateErrorCode =
   | 'template_structure_mismatch'
   | 'template_token_not_found'
   | 'template_docx_invalid'
+  | 'template_fill_incomplete'
   | 'accepted_revision_unavailable'
   | 'cost_plus_cap_unsupported'
   | 'mixed_pricing_unsupported'
@@ -200,6 +214,12 @@ export type ScheduleOfValuesRow = {
   totalCents: number;
 };
 
+export type AllowanceMarkupStatus =
+  | 'unambiguous'
+  | 'mixed_line_markups'
+  | 'rounding_mismatch'
+  | 'missing_markup';
+
 /**
  * Structured allowance row model derived from the exact accepted revision so allowance entries can
  * reference components, direct cost, markup basis, and pretax amount without stacking general markup.
@@ -210,8 +230,17 @@ export type AllowanceRowModel = {
   name: string;
   specification: string | null;
   directCostCents: number;
+  /** Distinct whole-basis-point markup rates on this allowance's lines (when expressible in whole bps). */
   markupRatesBps: readonly number[];
+  /** All distinct exact markup rates in millionths of a percent across this allowance's non-owner lines. */
+  markupMicroPercents: readonly number[];
   mixedMarkup: boolean;
+  /**
+   * Unambiguous single markup rate in millionths of a percent ONLY when all lines share one exact rate
+   * AND `chargeBeforeTaxCentsAtMicroPercent(directCostCents, rate) === pretaxCents`. Never blended or tax-inclusive.
+   */
+  inferredMarkupMicroPercent: number | null;
+  markupReconciliationStatus: AllowanceMarkupStatus;
   pretaxCents: number;
   taxCents: number;
   /** Tax-inclusive included allowance budget (`pretaxCents + taxCents === packet.allowances[].budgetCents`). */
@@ -330,8 +359,16 @@ const validBindings = new Set<TemplateValueBinding>([
   'sov.total',
   'sov.row.label',
   'sov.row.pretax',
+  'allowance.row.label',
+  'allowance.row.name',
+  'allowance.row.code',
+  'allowance.row.specification',
   'allowance.row.basis',
+  'allowance.row.directCost',
+  'allowance.row.markup',
   'allowance.row.pretax',
+  'allowance.row.tax',
+  'allowance.row.budget',
 ]);
 const sourceBoundBindings = new Set<TemplateValueBinding>([
   'business.registrationNumber',
@@ -345,7 +382,10 @@ const sourceBoundBindings = new Set<TemplateValueBinding>([
   'sov.total',
   'sov.row.label',
   'sov.row.pretax',
+  'allowance.row.directCost',
   'allowance.row.pretax',
+  'allowance.row.tax',
+  'allowance.row.budget',
 ]);
 const defaultRuledBlank = '________________________';
 
@@ -369,6 +409,208 @@ function isIsoDate(value: string): boolean {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
   const parsed = Date.parse(`${value}T00:00:00.000Z`);
   return Number.isFinite(parsed) && new Date(parsed).toISOString().slice(0, 10) === value;
+}
+
+function sortRepeatingFields(fields: readonly TemplatePinField[]): TemplatePinField[] {
+  return [...fields].sort((a, b) => {
+    const am = tableLocPattern.exec(a.loc);
+    const bm = tableLocPattern.exec(b.loc);
+    const aCell = am ? Number(am[3]) : 0;
+    const bCell = bm ? Number(bm[3]) : 0;
+    if (aCell !== bCell) return aCell - bCell;
+    if (a.paragraphInCell !== b.paragraphInCell) return a.paragraphInCell - b.paragraphInCell;
+    const aOrder = am ? Number(am[4]) : 0;
+    const bOrder = bm ? Number(bm[4]) : 0;
+    return aOrder - bOrder;
+  });
+}
+
+function deriveRepeatingFieldKey(
+  pin: OriginalContractTemplatePin,
+  sampleRowsByIndex: ReadonlyMap<number, readonly TemplatePinField[]>,
+  group: TemplateRepeatGroup,
+  rowNumber: number,
+  slotIndex: number,
+): string {
+  const exactRow = sampleRowsByIndex.get(rowNumber);
+  if (exactRow?.[slotIndex]) return exactRow[slotIndex]!.key;
+
+  const sampleCount = sampleRowsByIndex.size;
+  const firstRow = sampleRowsByIndex.get(1);
+  const lastRow = sampleRowsByIndex.get(sampleCount);
+  const firstField = firstRow?.[slotIndex];
+  const lastField = lastRow?.[slotIndex] ?? firstField;
+  if (!lastField) return `${group}[${rowNumber}].slot${slotIndex + 1}`;
+
+  if (lastField.repeatKeyTemplate) {
+    return lastField.repeatKeyTemplate.replace(/\{n\}/g, String(rowNumber));
+  }
+  if (firstField?.repeatKeyTemplate) {
+    return firstField.repeatKeyTemplate.replace(/\{n\}/g, String(rowNumber));
+  }
+  if (
+    group === 'allowance'
+    && pin.allowanceBasisKeyTemplate
+    && lastField.cls === 'explicit_input'
+    && (lastRow?.filter((f) => f.cls === 'explicit_input').length ?? 0) === 1
+  ) {
+    return pin.allowanceBasisKeyTemplate.replace(/\{n\}/g, String(rowNumber));
+  }
+  if (firstField && sampleCount >= 2) {
+    const a = firstField.key;
+    const b = lastField.key;
+    let prefixLen = 0;
+    while (prefixLen < a.length && prefixLen < b.length && a[prefixLen] === b[prefixLen]) {
+      prefixLen += 1;
+    }
+    let suffixLen = 0;
+    while (
+      suffixLen < a.length - prefixLen
+      && suffixLen < b.length - prefixLen
+      && a[a.length - 1 - suffixLen] === b[b.length - 1 - suffixLen]
+    ) {
+      suffixLen += 1;
+    }
+    const aMid = a.slice(prefixLen, a.length - suffixLen);
+    const bMid = b.slice(prefixLen, b.length - suffixLen);
+    if (aMid === '1' && bMid === String(sampleCount)) {
+      return `${a.slice(0, prefixLen)}${rowNumber}${a.slice(a.length - suffixLen)}`;
+    }
+  }
+  if (firstField && firstField.key.includes('1')) {
+    const idx = firstField.key.lastIndexOf('1');
+    return `${firstField.key.slice(0, idx)}${rowNumber}${firstField.key.slice(idx + 1)}`;
+  }
+  return `${lastField.key}[${rowNumber}]`;
+}
+
+export type AllowanceMarkupVerification =
+  | { ok: true; kind: 'percent'; microPercent: number }
+  | { ok: true; kind: 'fixed_fee'; feeCents: number }
+  | {
+      ok: false;
+      reason:
+        | 'missing'
+        | 'invalid_markup'
+        | 'ambiguous_format'
+        | 'precision_exceeded'
+        | 'out_of_range'
+        | 'unapproved_markup'
+        | 'reconciliation_mismatch'
+        | 'unverifiable_markup';
+      message: string;
+    };
+
+/**
+ * Parse an operator-entered agreed markup basis for an allowance row and verify that direct-cost budget
+ * plus markup and half-up cent rounding reconcile exactly to the source-verified included pretax allowance.
+ * Refuses missing/empty input (never assumes zero), tax-inclusive rates, unapproved overrides of an
+ * unambiguous accepted rate, and any 1-cent rounding mismatch.
+ */
+export function parseAndVerifyAllowanceMarkupBasis(raw: string, row: AllowanceRowModel): AllowanceMarkupVerification {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return {
+      ok: false,
+      reason: 'missing',
+      message: `Allowance "${row.name}" requires an agreed markup basis (absence is never assumed to be 0%).`,
+    };
+  }
+  if (/(?:^|[\s(])-\s*[\d$]/.test(trimmed)) {
+    return {
+      ok: false,
+      reason: 'invalid_markup',
+      message: `Allowance "${row.name}" markup basis ("${trimmed}") cannot be negative.`,
+    };
+  }
+  const pctMatches = [...trimmed.matchAll(/(?<![\d.$])(\d+(?:\.\d+)?)\s*%/g)];
+  const dollarMatches = [...trimmed.matchAll(/\$\s*(\d{1,3}(?:,\d{3})*|\d+)(?:\.(\d+))?(?!\d)/g)];
+  if ((pctMatches.length > 0 && dollarMatches.length > 0) || pctMatches.length > 1 || dollarMatches.length > 1) {
+    return {
+      ok: false,
+      reason: 'ambiguous_format',
+      message: `Allowance "${row.name}" markup basis ("${trimmed}") must specify a single unambiguous markup percentage or fixed dollar markup.`,
+    };
+  }
+  if (pctMatches.length === 1) {
+    const numText = pctMatches[0]![1]!;
+    const [wholePart, fracPart = ''] = numText.split('.');
+    if (fracPart.length > 6) {
+      return {
+        ok: false,
+        reason: 'precision_exceeded',
+        message: `Allowance "${row.name}" markup percentage (${numText}%) exceeds supported 6-decimal precision.`,
+      };
+    }
+    const microBig = BigInt(wholePart!) * 1_000_000n + BigInt(fracPart.padEnd(6, '0'));
+    if (microBig > 1_000_000_000n) {
+      return {
+        ok: false,
+        reason: 'out_of_range',
+        message: `Allowance "${row.name}" markup percentage (${numText}%) is out of range.`,
+      };
+    }
+    const microPercent = Number(microBig);
+    if (row.inferredMarkupMicroPercent !== null && microPercent !== row.inferredMarkupMicroPercent) {
+      return {
+        ok: false,
+        reason: 'unapproved_markup',
+        message: `Allowance "${row.name}" markup (${formatMarkupMicroPercent(microPercent)}) does not match the unambiguous accepted markup (${formatMarkupMicroPercent(row.inferredMarkupMicroPercent)}).`,
+      };
+    }
+    const computedPretax = chargeBeforeTaxCentsAtMicroPercent(row.directCostCents, microPercent);
+    if (computedPretax !== row.pretaxCents) {
+      const taxHint = computedPretax === row.budgetCents && row.taxCents > 0
+        ? ' (entered rate reconciles to tax-inclusive budget rather than pretax)'
+        : '';
+      return {
+        ok: false,
+        reason: 'reconciliation_mismatch',
+        message: `Allowance "${row.name}" direct-cost budget (${formatMoney(row.directCostCents)}) with markup ${formatMarkupMicroPercent(microPercent)} reconciles to ${formatMoney(computedPretax)}, not included pretax allowance (${formatMoney(row.pretaxCents)})${taxHint}.`,
+      };
+    }
+    return { ok: true, kind: 'percent', microPercent };
+  }
+  if (dollarMatches.length === 1) {
+    if (row.inferredMarkupMicroPercent !== null) {
+      return {
+        ok: false,
+        reason: 'unapproved_markup',
+        message: `Allowance "${row.name}" has an unambiguous accepted percentage markup (${formatMarkupMicroPercent(row.inferredMarkupMicroPercent)}); confirm that percentage rather than substituting a dollar markup.`,
+      };
+    }
+    const wholeDigits = dollarMatches[0]![1]!.replace(/,/g, '');
+    const centsDigits = dollarMatches[0]![2];
+    if (centsDigits !== undefined && centsDigits.length !== 2) {
+      return {
+        ok: false,
+        reason: 'invalid_markup',
+        message: `Allowance "${row.name}" fixed dollar markup ("${trimmed}") must specify whole dollars or exact cents.`,
+      };
+    }
+    const feeBig = BigInt(wholeDigits) * 100n + BigInt(centsDigits ?? '0');
+    if (feeBig > BigInt(Number.MAX_SAFE_INTEGER)) {
+      return {
+        ok: false,
+        reason: 'out_of_range',
+        message: `Allowance "${row.name}" fixed dollar markup is out of range.`,
+      };
+    }
+    const feeCents = Number(feeBig);
+    if (BigInt(row.directCostCents) + BigInt(feeCents) !== BigInt(row.pretaxCents)) {
+      return {
+        ok: false,
+        reason: 'reconciliation_mismatch',
+        message: `Allowance "${row.name}" direct-cost budget (${formatMoney(row.directCostCents)}) plus fixed markup (${formatMoney(feeCents)}) reconciles to ${formatMoney(row.directCostCents + feeCents)}, not included pretax allowance (${formatMoney(row.pretaxCents)}).`,
+      };
+    }
+    return { ok: true, kind: 'fixed_fee', feeCents };
+  }
+  return {
+    ok: false,
+    reason: 'unverifiable_markup',
+    message: `Allowance "${row.name}" markup basis ("${trimmed}") must state a verifiable markup rate (for example, 15%) that reconciles direct-cost budget (${formatMoney(row.directCostCents)}) to included pretax allowance (${formatMoney(row.pretaxCents)}).`,
+  };
 }
 
 /** Deterministic SHA-256 digest of a validated template pin's canonical JSON. */
@@ -420,7 +662,7 @@ export function validateOriginalTemplatePin(value: unknown): OriginalContractTem
     const {
       loc, paragraphInCell, token, dollarPrefixed, key, cls,
       source, note, label, suggestedLiteral, mustMatchBusinessName,
-      allowBlankKeyword, blankBehavior, repeatGroup, repeatIndex,
+      allowBlankKeyword, blankBehavior, repeatGroup, repeatIndex, repeatKeyTemplate,
     } = entry;
     if (typeof loc !== 'string' || (!bodyLocPattern.test(loc) && !tableLocPattern.test(loc))) {
       throw new OriginalTemplateError('template_pin_invalid', `Field entry ${index} has invalid address "${String(loc)}".`);
@@ -446,6 +688,13 @@ export function validateOriginalTemplatePin(value: unknown): OriginalContractTem
     }
     if (source !== undefined && (typeof source !== 'string' || !validBindings.has(source as TemplateValueBinding))) {
       throw new OriginalTemplateError('template_pin_invalid', `Field "${loc}" has unsupported source binding "${String(source)}".`);
+    }
+    if ((cls === 'app_value' || cls === 'calculated') && source === undefined) {
+      throw new OriginalTemplateError(
+        'template_pin_invalid',
+        `Field "${loc}" (${cls}) must specify a source binding so it cannot remain unresolved.`,
+        { loc, key, cls },
+      );
     }
     if (cls === 'explicit_input' && source !== undefined && sourceBoundBindings.has(source as TemplateValueBinding)) {
       throw new OriginalTemplateError(
@@ -483,6 +732,14 @@ export function validateOriginalTemplatePin(value: unknown): OriginalContractTem
     }
     if ((repeatGroup !== undefined) !== (repeatIndex !== undefined)) {
       throw new OriginalTemplateError('template_pin_invalid', `Field "${loc}" must specify both repeatGroup and repeatIndex together.`);
+    }
+    if (repeatKeyTemplate !== undefined) {
+      if (repeatGroup === undefined) {
+        throw new OriginalTemplateError('template_pin_invalid', `Field "${loc}" repeatKeyTemplate is only valid on repeating fields.`);
+      }
+      if (typeof repeatKeyTemplate !== 'string' || !repeatKeyTemplate.includes('{n}') || repeatKeyTemplate.length > 120) {
+        throw new OriginalTemplateError('template_pin_invalid', `Field "${loc}" repeatKeyTemplate must be a string containing "{n}".`);
+      }
     }
     if (repeatGroup !== undefined) {
       if (typeof repeatGroup !== 'string' || !validRepeatGroups.has(repeatGroup as TemplateRepeatGroup)) {
@@ -526,8 +783,65 @@ export function validateOriginalTemplatePin(value: unknown): OriginalContractTem
       ...(allowBlankKeyword ? { allowBlankKeyword: true } : {}),
       ...(blankBehavior !== undefined ? { blankBehavior: blankBehavior as TemplateBlankBehavior } : {}),
       ...(repeatGroup !== undefined ? { repeatGroup: repeatGroup as TemplateRepeatGroup, repeatIndex: repeatIndex as number } : {}),
+      ...(repeatKeyTemplate !== undefined ? { repeatKeyTemplate } : {}),
     };
   });
+
+  // Verify repeating sample rows are contiguous (1..K), have distinct per-row non-signing keys,
+  // and match slot structure across sample rows so cloned overflow rows have exact per-field placement.
+  for (const group of validRepeatGroups) {
+    const byIndex = new Map<number, TemplatePinField[]>();
+    for (const field of fields) {
+      if (field.repeatGroup !== group || field.repeatIndex === undefined) continue;
+      const list = byIndex.get(field.repeatIndex) ?? [];
+      list.push(field);
+      byIndex.set(field.repeatIndex, list);
+    }
+    if (byIndex.size === 0) continue;
+    const indices = [...byIndex.keys()].sort((a, b) => a - b);
+    for (let i = 0; i < indices.length; i += 1) {
+      if (indices[i] !== i + 1) {
+        throw new OriginalTemplateError(
+          'template_pin_invalid',
+          `Repeating group "${group}" must number sample rows contiguously starting at 1.`,
+        );
+      }
+    }
+    const firstSorted = sortRepeatingFields(byIndex.get(1)!);
+    for (const idx of indices) {
+      const rowSorted = sortRepeatingFields(byIndex.get(idx)!);
+      const seenRowKeys = new Set<string>();
+      for (const field of rowSorted) {
+        if (field.cls !== 'blank_until_signing') {
+          if (seenRowKeys.has(field.key)) {
+            throw new OriginalTemplateError(
+              'template_pin_invalid',
+              `Repeating group "${group}" row ${idx} reuses key "${field.key}" across multiple places; each repeating field needs a distinct key.`,
+              { group, repeatIndex: idx, key: field.key, loc: field.loc },
+            );
+          }
+          seenRowKeys.add(field.key);
+        }
+      }
+      if (rowSorted.length !== firstSorted.length) {
+        throw new OriginalTemplateError(
+          'template_pin_invalid',
+          `Repeating group "${group}" row ${idx} has ${rowSorted.length} fields, expected ${firstSorted.length} matching row 1.`,
+        );
+      }
+      for (let slot = 0; slot < firstSorted.length; slot += 1) {
+        const ref = firstSorted[slot]!;
+        const cur = rowSorted[slot]!;
+        if (cur.cls !== ref.cls || cur.source !== ref.source) {
+          throw new OriginalTemplateError(
+            'template_pin_invalid',
+            `Repeating group "${group}" row ${idx} slot ${slot + 1} (${cur.cls}/${cur.source ?? 'none'}) does not match row 1 (${ref.cls}/${ref.source ?? 'none'}).`,
+            { group, repeatIndex: idx, slot, loc: cur.loc },
+          );
+        }
+      }
+    }
+  }
 
   let pricingMethodLabels: OriginalContractTemplatePin['pricingMethodLabels'];
   if (value.pricingMethodLabels !== undefined) {
@@ -705,17 +1019,19 @@ export function reconcileOriginalTemplateMoney(
         taxCents: 0,
         totalCents: 0,
         markupRatesBps: [] as number[],
+        markupMicroPercents: [] as number[],
         mixedMarkup: false,
       };
     }
-    const rates = new Set<number>();
-    let hasMicroMarkup = false;
+    const microRates = new Set<number>();
     for (const child of children) {
-      if (child.markupMicroPercent !== undefined) hasMicroMarkup = true;
-      else rates.add(child.markupBps ?? draft.defaultMarkupBps);
+      microRates.add(lineMarkupMicroPercent(child, draft.defaultMarkupBps));
     }
-    const markupRatesBps = [...rates].sort((a, b) => a - b);
-    const mixedMarkup = hasMicroMarkup || markupRatesBps.length > 1;
+    const markupMicroPercents = [...microRates].sort((a, b) => a - b);
+    const markupRatesBps = markupMicroPercents
+      .filter((rate) => rate % 10_000 === 0)
+      .map((rate) => rate / 10_000);
+    const mixedMarkup = markupMicroPercents.length !== 1;
     if (item.grouped) {
       const grouped = groupedEstimateAmounts(draft, children);
       if (
@@ -732,6 +1048,7 @@ export function reconcileOriginalTemplateMoney(
           taxCents: 0,
           totalCents: 0,
           markupRatesBps,
+          markupMicroPercents,
           mixedMarkup,
         };
       }
@@ -743,6 +1060,7 @@ export function reconcileOriginalTemplateMoney(
         taxCents: grouped.taxCents,
         totalCents: grouped.totalCents,
         markupRatesBps,
+        markupMicroPercents,
         mixedMarkup,
       };
     }
@@ -767,6 +1085,7 @@ export function reconcileOriginalTemplateMoney(
           taxCents: 0,
           totalCents: 0,
           markupRatesBps,
+          markupMicroPercents,
           mixedMarkup,
         };
       }
@@ -783,6 +1102,7 @@ export function reconcileOriginalTemplateMoney(
       taxCents: Number(tax),
       totalCents: Number(total),
       markupRatesBps,
+      markupMicroPercents,
       mixedMarkup,
     };
   }
@@ -880,6 +1200,20 @@ export function reconcileOriginalTemplateMoney(
     const budgetLineRecord = item.allowanceBudget
       ? draft.lines.find((line) => line.lineId === item.allowanceBudget!.lineId)
       : undefined;
+    let inferredMarkupMicroPercent: number | null = null;
+    let markupReconciliationStatus: AllowanceMarkupStatus = 'missing_markup';
+    if (priced.markupMicroPercents.length === 1) {
+      const singleRate = priced.markupMicroPercents[0]!;
+      const expectedPretax = chargeBeforeTaxCentsAtMicroPercent(priced.directCostCents, singleRate);
+      if (expectedPretax === priced.pretaxCents) {
+        inferredMarkupMicroPercent = singleRate;
+        markupReconciliationStatus = 'unambiguous';
+      } else {
+        markupReconciliationStatus = 'rounding_mismatch';
+      }
+    } else if (priced.markupMicroPercents.length > 1) {
+      markupReconciliationStatus = 'mixed_line_markups';
+    }
     allowances.push({
       itemId: item.itemId,
       code: item.code,
@@ -887,7 +1221,10 @@ export function reconcileOriginalTemplateMoney(
       specification: item.specification ?? null,
       directCostCents: priced.directCostCents,
       markupRatesBps: priced.markupRatesBps,
+      markupMicroPercents: priced.markupMicroPercents,
       mixedMarkup: priced.mixedMarkup,
+      inferredMarkupMicroPercent,
+      markupReconciliationStatus,
       pretaxCents: priced.pretaxCents,
       taxCents: priced.taxCents,
       budgetCents: packetEntry.budgetCents,
@@ -947,18 +1284,78 @@ function scheduleDateBounds(packet: AcceptedContractSource['packet']): {
   };
 }
 
+function allowanceLabel(row: AllowanceRowModel): string {
+  return [row.code.trim(), row.name.trim()].filter(Boolean).join(' ');
+}
+
 function allowanceBasisSuggestion(row: AllowanceRowModel): string {
-  const head = [row.code.trim(), row.name.trim()].filter(Boolean).join(' ');
+  const head = allowanceLabel(row);
   const parts = [head];
   if (row.specification?.trim()) parts.push(row.specification.trim());
   parts.push(`Direct cost: ${formatMoney(row.directCostCents)}`);
-  if (row.mixedMarkup) {
-    parts.push('Markup: mixed line rates (confirm basis)');
-  } else if (row.markupRatesBps.length === 1) {
-    parts.push(`Markup: ${formatRate(row.markupRatesBps[0]!)}`);
+  if (row.inferredMarkupMicroPercent !== null) {
+    parts.push(`Markup: ${formatMarkupMicroPercent(row.inferredMarkupMicroPercent)}`);
+  } else if (row.markupReconciliationStatus === 'mixed_line_markups') {
+    parts.push('Markup: mixed line rates (agreed basis required)');
+  } else if (row.markupReconciliationStatus === 'rounding_mismatch') {
+    parts.push('Markup: rounding mismatch (agreed basis required)');
   }
   parts.push(`Included pretax: ${formatMoney(row.pretaxCents)}`);
   return parts.join(' | ');
+}
+
+function resolveAllowanceBindingForRow(
+  row: AllowanceRowModel,
+  field: TemplatePinField,
+  isSuggestion: boolean,
+): string | null {
+  switch (field.source) {
+    case 'allowance.row.pretax':
+      return formatMoneyValue(row.pretaxCents, field.dollarPrefixed);
+    case 'allowance.row.directCost':
+      return formatMoneyValue(row.directCostCents, field.dollarPrefixed);
+    case 'allowance.row.budget':
+      return formatMoneyValue(row.budgetCents, field.dollarPrefixed);
+    case 'allowance.row.tax':
+      return formatMoneyValue(row.taxCents, field.dollarPrefixed);
+    case 'allowance.row.markup':
+      // Never infer a blended, tax-inclusive, or 0% markup when accepted data is ambiguous or fails rounding reconciliation.
+      return row.inferredMarkupMicroPercent !== null
+        ? formatMarkupMicroPercent(row.inferredMarkupMicroPercent)
+        : null;
+    case 'allowance.row.label':
+      return allowanceLabel(row) || null;
+    case 'allowance.row.name':
+      return row.name.trim() || null;
+    case 'allowance.row.code':
+      return row.code.trim() || null;
+    case 'allowance.row.specification':
+      return row.specification?.trim() || null;
+    case 'allowance.row.basis':
+      return isSuggestion ? allowanceBasisSuggestion(row) : (row.specification?.trim() || allowanceLabel(row) || null);
+    default:
+      return null;
+  }
+}
+
+function resolveZeroAllowanceCalculatedBinding(field: TemplatePinField): string | null {
+  switch (field.source) {
+    case 'allowance.row.pretax':
+    case 'allowance.row.directCost':
+    case 'allowance.row.budget':
+    case 'allowance.row.tax':
+      return formatMoneyValue(0, field.dollarPrefixed);
+    case 'allowance.row.markup':
+    case 'allowance.row.code':
+    case 'allowance.row.specification':
+      return 'N/A';
+    case 'allowance.row.label':
+    case 'allowance.row.name':
+    case 'allowance.row.basis':
+      return 'None';
+    default:
+      return null;
+  }
 }
 
 function effectiveProofOptions(options?: OriginalTemplateProofOptions): Required<OriginalTemplateProofOptions> {
@@ -967,23 +1364,6 @@ function effectiveProofOptions(options?: OriginalTemplateProofOptions): Required
     zeroAllowanceMode: options?.zeroAllowanceMode ?? 'none_row',
     signingBlankMode: options?.signingBlankMode ?? 'ruled_blank',
   };
-}
-
-function allowanceRowKey(
-  pin: OriginalContractTemplatePin,
-  sampleBasisByIndex: Map<number, TemplatePinField>,
-  rowNumber: number,
-): string {
-  const exact = sampleBasisByIndex.get(rowNumber);
-  if (exact) return exact.key;
-  if (pin.allowanceBasisKeyTemplate) {
-    return pin.allowanceBasisKeyTemplate.replace(/\{n\}/g, String(rowNumber));
-  }
-  const first = sampleBasisByIndex.get(1);
-  if (first && first.key.includes('1')) {
-    return first.key.replace('1', String(rowNumber));
-  }
-  return `allowance[${rowNumber}].basis`;
 }
 
 /**
@@ -1033,9 +1413,9 @@ export function resolveOriginalTemplatePlaces(input: ResolveOriginalTemplateInpu
 
   function resolveBindingValue(binding: TemplateValueBinding, dollarPrefixed: boolean): string | null {
     switch (binding) {
-      case 'business.registrationNumber': return regNumber;
-      case 'business.registrationExpiration': return regExpFormatted;
-      case 'business.signerNameTitle': return builderSigner;
+      case 'business.registrationNumber': return regNumber || null;
+      case 'business.registrationExpiration': return regExpFormatted || null;
+      case 'business.signerNameTitle': return builderSigner || null;
       case 'business.name': return business.name.trim() || null;
       case 'business.contact': return builderContactParts.length ? builderContactParts.join('; ') : null;
       case 'customer.name': return packet.customerName.trim() || null;
@@ -1060,16 +1440,23 @@ export function resolveOriginalTemplatePlaces(input: ResolveOriginalTemplateInpu
       case 'sov.total': return formatMoneyValue(reconciliation.pretaxCents, dollarPrefixed);
       case 'sov.row.label':
       case 'sov.row.pretax':
+      case 'allowance.row.label':
+      case 'allowance.row.name':
+      case 'allowance.row.code':
+      case 'allowance.row.specification':
       case 'allowance.row.basis':
+      case 'allowance.row.directCost':
+      case 'allowance.row.markup':
       case 'allowance.row.pretax':
+      case 'allowance.row.tax':
+      case 'allowance.row.budget':
         return null;
     }
   }
 
   const fieldByKey = new Map<string, TemplatePinField[]>();
-  const sampleAllowanceBasisByIndex = new Map<number, TemplatePinField>();
-  const sampleSovByIndex = new Map<number, TemplatePinField[]>();
-  const sampleAllowanceByIndex = new Map<number, TemplatePinField[]>();
+  const rawSovByIndex = new Map<number, TemplatePinField[]>();
+  const rawAllowanceByIndex = new Map<number, TemplatePinField[]>();
 
   for (const field of pin.fields) {
     const list = fieldByKey.get(field.key);
@@ -1077,18 +1464,22 @@ export function resolveOriginalTemplatePlaces(input: ResolveOriginalTemplateInpu
     else fieldByKey.set(field.key, [field]);
 
     if (field.repeatGroup === 'sov' && field.repeatIndex !== undefined) {
-      const groupList = sampleSovByIndex.get(field.repeatIndex) ?? [];
+      const groupList = rawSovByIndex.get(field.repeatIndex) ?? [];
       groupList.push(field);
-      sampleSovByIndex.set(field.repeatIndex, groupList);
+      rawSovByIndex.set(field.repeatIndex, groupList);
     } else if (field.repeatGroup === 'allowance' && field.repeatIndex !== undefined) {
-      const groupList = sampleAllowanceByIndex.get(field.repeatIndex) ?? [];
+      const groupList = rawAllowanceByIndex.get(field.repeatIndex) ?? [];
       groupList.push(field);
-      sampleAllowanceByIndex.set(field.repeatIndex, groupList);
-      if (field.cls === 'explicit_input' || field.source === 'allowance.row.basis') {
-        sampleAllowanceBasisByIndex.set(field.repeatIndex, field);
-      }
+      rawAllowanceByIndex.set(field.repeatIndex, groupList);
     }
   }
+
+  const sampleSovByIndex = new Map<number, readonly TemplatePinField[]>(
+    [...rawSovByIndex.entries()].map(([idx, list]) => [idx, sortRepeatingFields(list)] as const),
+  );
+  const sampleAllowanceByIndex = new Map<number, readonly TemplatePinField[]>(
+    [...rawAllowanceByIndex.entries()].map(([idx, list]) => [idx, sortRepeatingFields(list)] as const),
+  );
 
   const resolvedValues: Record<string, string> = {};
   const lockedSourceKeys = new Set<string>();
@@ -1096,9 +1487,32 @@ export function resolveOriginalTemplatePlaces(input: ResolveOriginalTemplateInpu
     resolvedValues[key] = value;
   };
 
+  // Collect ALL locked source keys (non-repeating, sample repeating, AND cloned overflow repeating rows)
+  // so an operator can never override source-verified revision, price, or direct-cost fields on any row.
   for (const field of pin.fields) {
     if (field.cls === 'app_value' || field.cls === 'calculated') {
       lockedSourceKeys.add(field.key);
+    }
+  }
+  const firstSovSample = sampleSovByIndex.get(1) ?? [];
+  for (let rowNum = 1; rowNum <= reconciliation.scheduleOfValues.length; rowNum += 1) {
+    for (let slot = 0; slot < firstSovSample.length; slot += 1) {
+      const ref = firstSovSample[slot]!;
+      if (ref.cls === 'app_value' || ref.cls === 'calculated') {
+        lockedSourceKeys.add(deriveRepeatingFieldKey(pin, sampleSovByIndex, 'sov', rowNum, slot));
+      }
+    }
+  }
+  const firstAllowanceSample = sampleAllowanceByIndex.get(1) ?? [];
+  const activeAllowanceRowCount = reconciliation.allowances.length > 0
+    ? reconciliation.allowances.length
+    : (proofOptions.zeroAllowanceMode === 'none_row' && firstAllowanceSample.length > 0 ? 1 : 0);
+  for (let rowNum = 1; rowNum <= activeAllowanceRowCount; rowNum += 1) {
+    for (let slot = 0; slot < firstAllowanceSample.length; slot += 1) {
+      const ref = firstAllowanceSample[slot]!;
+      if (ref.cls === 'app_value' || ref.cls === 'calculated') {
+        lockedSourceKeys.add(deriveRepeatingFieldKey(pin, sampleAllowanceByIndex, 'allowance', rowNum, slot));
+      }
     }
   }
 
@@ -1107,44 +1521,53 @@ export function resolveOriginalTemplatePlaces(input: ResolveOriginalTemplateInpu
     if (lockedSourceKeys.has(key) && typeof raw === 'string' && raw.trim().length > 0) {
       throw new OriginalTemplateError(
         'reconciliation_mismatch',
-        `Typed input "${key}" cannot override a source-bound accepted revision, price, or business registration field.`,
+        `Typed input "${key}" cannot override a source-bound accepted revision, price, direct-cost budget, or business registration field.`,
         { key },
       );
     }
   }
 
+  const settingsHandledBindings = new Set<TemplateValueBinding>([
+    'business.registrationNumber',
+    'business.registrationExpiration',
+    'business.signerNameTitle',
+  ]);
+  const reportedMissingRequiredKeys = new Set<string>();
+
   // 1. Resolve non-repeating app_value & calculated places generically via pin source bindings.
   for (const field of pin.fields) {
     if (field.repeatGroup !== undefined) continue;
     if (field.cls !== 'app_value' && field.cls !== 'calculated') continue;
-    if (!field.source) continue;
-    const resolved = resolveBindingValue(field.source, field.dollarPrefixed);
-    if (resolved !== null) setValue(field.key, resolved);
+    const resolved = field.source ? resolveBindingValue(field.source, field.dollarPrefixed) : null;
+    if (resolved !== null && resolved.trim().length > 0) {
+      setValue(field.key, resolved);
+    } else if (!reportedMissingRequiredKeys.has(field.key)) {
+      reportedMissingRequiredKeys.add(field.key);
+      if (!field.source || !settingsHandledBindings.has(field.source)) {
+        issues.push(
+          `Missing required source value for pinned place "${field.label ?? field.key}" (${field.loc}).`,
+        );
+      }
+    }
   }
 
-  // 2. Resolve repeating SOV and Allowance calculated values generically using pin repeatGroup/source.
-  const firstSovSample = sampleSovByIndex.get(1) ?? [];
-  const sovPretaxSample = firstSovSample.find((field) => field.source === 'sov.row.pretax');
+  // 2. Resolve repeating SOV calculated/app_value fields generically across sample AND cloned overflow rows.
   reconciliation.scheduleOfValues.forEach((row, index) => {
-    const n = index + 1;
-    const rowFields = sampleSovByIndex.get(n);
-    const labelField = rowFields?.find((field) => field.source === 'sov.row.label');
-    const pretaxField = rowFields?.find((field) => field.source === 'sov.row.pretax') ?? sovPretaxSample;
-    if (labelField) setValue(labelField.key, row.label);
-    if (pretaxField && rowFields?.some((field) => field.source === 'sov.row.pretax')) {
-      setValue(pretaxField.key, formatMoneyValue(row.pretaxCents, pretaxField.dollarPrefixed));
-    }
-  });
-
-  const firstAllowanceSample = sampleAllowanceByIndex.get(1) ?? [];
-  const allowancePretaxSample = firstAllowanceSample.find((field) => field.source === 'allowance.row.pretax');
-  reconciliation.allowances.forEach((row, index) => {
-    const n = index + 1;
-    const rowFields = sampleAllowanceByIndex.get(n);
-    const pretaxField = rowFields?.find((field) => field.source === 'allowance.row.pretax') ?? allowancePretaxSample;
-    if (pretaxField && rowFields?.some((field) => field.source === 'allowance.row.pretax')) {
-      setValue(pretaxField.key, formatMoneyValue(row.pretaxCents, pretaxField.dollarPrefixed));
-    }
+    const rowNum = index + 1;
+    const sampleRow = sampleSovByIndex.get(rowNum) ?? sampleSovByIndex.get(sampleSovByIndex.size) ?? [];
+    sampleRow.forEach((field, slot) => {
+      if (field.cls !== 'app_value' && field.cls !== 'calculated') return;
+      const key = deriveRepeatingFieldKey(pin, sampleSovByIndex, 'sov', rowNum, slot);
+      let resolved: string | null = null;
+      if (field.source === 'sov.row.label') resolved = row.label.trim() || null;
+      else if (field.source === 'sov.row.pretax') resolved = formatMoneyValue(row.pretaxCents, field.dollarPrefixed);
+      else if (field.source) resolved = resolveBindingValue(field.source, field.dollarPrefixed);
+      if (resolved !== null && resolved.trim().length > 0) {
+        setValue(key, resolved);
+      } else {
+        issues.push(`Missing required Schedule of Values field "${key}" for row ${rowNum} (${row.label}).`);
+      }
+    });
   });
 
   // 3. Explicit inputs: suggestions derived from pin metadata + generic source bindings (NEVER auto-confirmed).
@@ -1158,12 +1581,13 @@ export function resolveOriginalTemplatePlaces(input: ResolveOriginalTemplateInpu
     mustMatchBusinessName: boolean;
     allowBlankKeyword: boolean;
     sampleToken: string;
+    allowanceMarkupRow?: AllowanceRowModel;
   }[] = [];
   const seenExplicit = new Set<string>();
 
   for (const field of pin.fields) {
     if (field.cls !== 'explicit_input') continue;
-    if (field.repeatGroup === 'allowance') continue;
+    if (field.repeatGroup !== undefined) continue;
     if (seenExplicit.has(field.key)) continue;
     seenExplicit.add(field.key);
     const siblings = fieldByKey.get(field.key) ?? [field];
@@ -1182,45 +1606,142 @@ export function resolveOriginalTemplatePlaces(input: ResolveOriginalTemplateInpu
     });
   }
 
-  // Dynamic allowance basis explicit inputs: derived from the pin's allowance table metadata.
-  const allowanceBasisSample1 = sampleAllowanceBasisByIndex.get(1);
-  const allowanceTableMatch = allowanceBasisSample1 ? tableLocPattern.exec(allowanceBasisSample1.loc) : null;
-  const allowanceTableNum = allowanceTableMatch ? Number(allowanceTableMatch[1]) : null;
-  const allowanceCellNum = allowanceTableMatch ? Number(allowanceTableMatch[3]) : 0;
-
-  if (reconciliation.allowances.length > 0 && sampleAllowanceBasisByIndex.size > 0) {
-    reconciliation.allowances.forEach((row, index) => {
-      const n = index + 1;
-      const sampleField = sampleAllowanceBasisByIndex.get(n) ?? allowanceBasisSample1!;
-      const key = allowanceRowKey(pin, sampleAllowanceBasisByIndex, n);
+  // Also support any explicit_input fields inside repeating SOV rows if a pin declares them.
+  reconciliation.scheduleOfValues.forEach((row, index) => {
+    const rowNum = index + 1;
+    const sampleRow = sampleSovByIndex.get(rowNum) ?? sampleSovByIndex.get(sampleSovByIndex.size) ?? [];
+    sampleRow.forEach((field, slot) => {
+      if (field.cls !== 'explicit_input') return;
+      const key = deriveRepeatingFieldKey(pin, sampleSovByIndex, 'sov', rowNum, slot);
+      if (seenExplicit.has(key)) return;
+      seenExplicit.add(key);
       const existingLocs = (fieldByKey.get(key) ?? []).map((item) => item.loc);
-      const fallbackLoc = allowanceTableNum !== null ? `T${allowanceTableNum}.r${n}.c${allowanceCellNum}#0` : `allowance[${n}]`;
+      const tMatch = tableLocPattern.exec(field.loc);
+      const fallbackLoc = tMatch ? `T${tMatch[1]}.r${rowNum}.c${tMatch[3]}#${tMatch[4]}` : `sov[${rowNum}].slot${slot + 1}`;
       activeExplicitKeys.push({
         key,
-        ...(sampleField.label ? { label: `${sampleField.label} (${n})` } : {}),
+        ...(field.label ? { label: `${field.label} (${rowNum})` } : {}),
         locs: existingLocs.length ? existingLocs : [fallbackLoc],
-        suggestion: allowanceBasisSuggestion(row),
-        note: row.mixedMarkup
-          ? 'Mixed line markups on this allowance: confirm basis, included components, and responsibility.'
-          : (sampleField.note ?? 'Confirm included components and allowance basis.'),
-        dollarPrefixed: sampleField.dollarPrefixed,
+        suggestion: field.source === 'sov.row.label' ? row.label : (field.suggestedLiteral ?? null),
+        note: field.note ?? `Confirm Schedule of Values entry for row ${rowNum}.`,
+        dollarPrefixed: field.dollarPrefixed,
         mustMatchBusinessName: false,
-        allowBlankKeyword: false,
-        sampleToken: sampleField.token,
+        allowBlankKeyword: field.allowBlankKeyword === true,
+        sampleToken: field.token,
       });
     });
-  } else if (sampleAllowanceBasisByIndex.size > 0 && proofOptions.zeroAllowanceMode === 'none_row') {
-    const sampleField = allowanceBasisSample1!;
-    activeExplicitKeys.push({
-      key: sampleField.key,
-      ...(sampleField.label ? { label: sampleField.label } : {}),
-      locs: [sampleField.loc],
-      suggestion: 'None',
-      note: 'No allowances in accepted estimate; operator explicitly confirms "None".',
-      dollarPrefixed: sampleField.dollarPrefixed,
-      mustMatchBusinessName: false,
-      allowBlankKeyword: false,
-      sampleToken: sampleField.token,
+  });
+
+  // 4. Repeating Allowance rows: resolve every per-field calculated/app_value binding AND collect every
+  //    explicit_input field per row (supporting multiple distinct typed inputs per row with exact placement).
+  const hasExplicitAllowanceMarkupField = firstAllowanceSample.some(
+    (field) => field.cls === 'explicit_input' && field.source === 'allowance.row.markup',
+  );
+
+  if (reconciliation.allowances.length > 0 && sampleAllowanceByIndex.size > 0) {
+    reconciliation.allowances.forEach((row, index) => {
+      const rowNum = index + 1;
+      const sampleRow = sampleAllowanceByIndex.get(rowNum) ?? sampleAllowanceByIndex.get(sampleAllowanceByIndex.size)!;
+
+      // If the accepted allowance cannot infer an unambiguous single reconciling markup and the template
+      // has no explicit markup basis input to collect and verify an agreed basis, fail closed.
+      if (!hasExplicitAllowanceMarkupField && row.inferredMarkupMicroPercent === null) {
+        issues.push(
+          row.markupReconciliationStatus === 'mixed_line_markups'
+            ? `Allowance "${row.name}" has mixed line markups and requires an agreed markup basis that reconciles direct-cost budget (${formatMoney(row.directCostCents)}) to included pretax allowance (${formatMoney(row.pretaxCents)}).`
+            : `Allowance "${row.name}" markup and rounding do not unambiguously reconcile direct-cost budget (${formatMoney(row.directCostCents)}) to included pretax allowance (${formatMoney(row.pretaxCents)}).`,
+        );
+      }
+
+      sampleRow.forEach((field, slot) => {
+        if (field.cls === 'blank_until_signing') return;
+        const key = deriveRepeatingFieldKey(pin, sampleAllowanceByIndex, 'allowance', rowNum, slot);
+
+        if (field.cls === 'app_value' || field.cls === 'calculated') {
+          const resolved = resolveAllowanceBindingForRow(row, field, false);
+          if (resolved !== null && resolved.trim().length > 0) {
+            setValue(key, resolved);
+          } else if (field.source === 'allowance.row.markup') {
+            issues.push(
+              row.markupReconciliationStatus === 'mixed_line_markups'
+                ? `Allowance "${row.name}" has mixed line markups; markup cannot be inferred unambiguously for calculated place "${key}".`
+                : `Allowance "${row.name}" markup does not unambiguously reconcile direct-cost budget (${formatMoney(row.directCostCents)}) to included pretax allowance (${formatMoney(row.pretaxCents)}).`,
+            );
+          } else {
+            issues.push(`Missing required source value for allowance row ${rowNum} field "${key}" (${row.name}).`);
+          }
+          return;
+        }
+
+        // explicit_input field inside repeating allowance row
+        if (seenExplicit.has(key)) return;
+        seenExplicit.add(key);
+        const existingLocs = (fieldByKey.get(key) ?? []).map((item) => item.loc);
+        const tMatch = tableLocPattern.exec(field.loc);
+        const fallbackLoc = tMatch ? `T${tMatch[1]}.r${rowNum}.c${tMatch[3]}#${tMatch[4]}` : `allowance[${rowNum}].slot${slot + 1}`;
+        const suggestion = resolveAllowanceBindingForRow(row, field, true) ?? field.suggestedLiteral ?? null;
+        let note = field.note ?? 'Confirm allowance entry.';
+        if (field.source === 'allowance.row.markup') {
+          if (row.inferredMarkupMicroPercent !== null) {
+            note = field.note ?? `Confirm agreed markup basis (${formatMarkupMicroPercent(row.inferredMarkupMicroPercent)} reconciles ${formatMoney(row.directCostCents)} direct cost to ${formatMoney(row.pretaxCents)} pretax).`;
+          } else if (row.markupReconciliationStatus === 'mixed_line_markups') {
+            note = `Mixed line markups on "${row.name}": enter an agreed markup basis reconciling ${formatMoney(row.directCostCents)} direct cost to ${formatMoney(row.pretaxCents)} pretax (never blended or assumed 0%).`;
+          } else {
+            note = `Enter an agreed markup basis reconciling ${formatMoney(row.directCostCents)} direct cost to ${formatMoney(row.pretaxCents)} pretax.`;
+          }
+        } else if (field.source === 'allowance.row.basis' && row.mixedMarkup) {
+          note = 'Mixed line markups on this allowance: confirm basis, included components, and responsibility.';
+        }
+        activeExplicitKeys.push({
+          key,
+          ...(field.label ? { label: `${field.label} (${rowNum})` } : {}),
+          locs: existingLocs.length ? existingLocs : [fallbackLoc],
+          suggestion,
+          note,
+          dollarPrefixed: field.dollarPrefixed,
+          mustMatchBusinessName: false,
+          allowBlankKeyword: field.allowBlankKeyword === true,
+          sampleToken: field.token,
+          ...(field.source === 'allowance.row.markup' ? { allowanceMarkupRow: row } : {}),
+        });
+      });
+    });
+  } else if (reconciliation.allowances.length === 0 && sampleAllowanceByIndex.size > 0 && proofOptions.zeroAllowanceMode === 'none_row') {
+    const firstRow = sampleAllowanceByIndex.get(1)!;
+    let firstExplicitAssigned = false;
+    firstRow.forEach((field) => {
+      if (field.cls === 'blank_until_signing') return;
+      if (field.cls === 'app_value' || field.cls === 'calculated') {
+        const resolved = resolveZeroAllowanceCalculatedBinding(field);
+        if (resolved !== null && resolved.trim().length > 0) {
+          setValue(field.key, resolved);
+        } else {
+          issues.push(`Missing required zero-allowance value for pinned place "${field.key}" (${field.loc}).`);
+        }
+        return;
+      }
+      if (seenExplicit.has(field.key)) return;
+      seenExplicit.add(field.key);
+      const isPrimary = !firstExplicitAssigned && (
+        field.source === 'allowance.row.basis'
+        || field.source === 'allowance.row.label'
+        || field.source === 'allowance.row.name'
+        || field.source === undefined
+      );
+      if (isPrimary) firstExplicitAssigned = true;
+      activeExplicitKeys.push({
+        key: field.key,
+        ...(field.label ? { label: field.label } : {}),
+        locs: [field.loc],
+        suggestion: isPrimary ? 'None' : 'N/A',
+        note: isPrimary
+          ? 'No allowances in accepted estimate; operator explicitly confirms "None".'
+          : 'No allowances in accepted estimate; operator explicitly confirms "N/A" or "None".',
+        dollarPrefixed: field.dollarPrefixed,
+        mustMatchBusinessName: false,
+        allowBlankKeyword: field.allowBlankKeyword === true,
+        sampleToken: field.token,
+      });
     });
   }
 
@@ -1246,6 +1767,13 @@ export function resolveOriginalTemplatePlaces(input: ResolveOriginalTemplateInpu
       setValue(item.key, proofOptions.signingBlankMode === 'ruled_blank' ? defaultRuledBlank : item.sampleToken);
     } else {
       const value = item.dollarPrefixed ? confirmed.replace(/^\$/, '') : confirmed;
+      if (item.allowanceMarkupRow) {
+        const verifiedMarkup = parseAndVerifyAllowanceMarkupBasis(value, item.allowanceMarkupRow);
+        if (!verifiedMarkup.ok) {
+          issues.push(verifiedMarkup.message);
+          continue;
+        }
+      }
       setValue(item.key, value);
       if (item.mustMatchBusinessName && settingsName && value.toLowerCase() !== settingsName.toLowerCase()) {
         issues.push(`Registered business name ("${value}") does not match Settings business name ("${settingsName}").`);
@@ -1266,7 +1794,7 @@ export function resolveOriginalTemplatePlaces(input: ResolveOriginalTemplateInpu
     issues.push('A statutory cancellation notice applies to this signing, and no approved cancellation notice form is held. Do not generate one.');
   }
 
-  // 4. Signing blanks (explicitly separated from missing explicit inputs).
+  // 5. Signing blanks (explicitly separated from missing explicit inputs).
   const signingBlanks = pin.fields
     .filter((field) => field.cls === 'blank_until_signing')
     .map((field) => ({
@@ -1731,21 +2259,22 @@ function replaceInRowXml(
 
 /**
  * Fill an original DOCX template from a `TemplateReadinessReport`.
+ * Refuses before rendering unless every required pinned non-signing place has a verified value.
  * Replaces only pinned tokens at their exact addresses, clones/prunes repeating rows preserving row XML
- * formatting, preserves untouched blank sections, and keeps every other DOCX entry byte-for-byte intact.
+ * formatting, preserves explicit signing blanks, and keeps every other DOCX entry byte-for-byte intact.
  */
 export function fillOriginalContractDocx(
   docxBytes: Uint8Array,
   pin: OriginalContractTemplatePin,
   report: TemplateReadinessReport,
   codecs: RawDeflateCodecs,
-  options?: { allowIncompleteDraft?: boolean; limits?: DocxZipLimits },
+  options?: { limits?: DocxZipLimits },
 ): FilledOriginalTemplateDocx {
-  if (!options?.allowIncompleteDraft && !report.customerReady) {
+  if (!report.customerReady) {
     throw new OriginalTemplateError(
-      'reconciliation_mismatch',
-      `Cannot fill a customer-ready contract template while readiness issues remain: ${report.issues.join(' ')}`,
-      { issues: report.issues },
+      'template_fill_incomplete',
+      `Cannot fill contract template while required places or checks remain unresolved: ${report.issues.join(' ')}`,
+      { issues: report.issues, missingExplicitInputs: report.missingExplicitInputs },
     );
   }
 
@@ -1762,7 +2291,6 @@ export function fillOriginalContractDocx(
   };
   const sovSampleRows = new Map<number, SampleRowSpec>();
   const allowanceSampleRows = new Map<number, SampleRowSpec>();
-  const sampleAllowanceBasisByIndex = new Map<number, TemplatePinField>();
   const repeatingLocs = new Set<string>();
 
   for (const field of pin.fields) {
@@ -1780,11 +2308,21 @@ export function fillOriginalContractDocx(
       const spec = allowanceSampleRows.get(field.repeatIndex) ?? { table, rowIndex, seq: field.repeatIndex, fields: [] };
       spec.fields.push(field);
       allowanceSampleRows.set(field.repeatIndex, spec);
-      if (field.cls === 'explicit_input' || field.source === 'allowance.row.basis') {
-        sampleAllowanceBasisByIndex.set(field.repeatIndex, field);
-      }
     }
   }
+
+  const sampleSovByIndex = new Map<number, readonly TemplatePinField[]>(
+    [...sovSampleRows.entries()].map(([idx, spec]) => {
+      spec.fields = sortRepeatingFields(spec.fields);
+      return [idx, spec.fields] as const;
+    }),
+  );
+  const sampleAllowanceByIndex = new Map<number, readonly TemplatePinField[]>(
+    [...allowanceSampleRows.entries()].map(([idx, spec]) => {
+      spec.fields = sortRepeatingFields(spec.fields);
+      return [idx, spec.fields] as const;
+    }),
+  );
 
   let replacedPlaces = 0;
   let signingBlanksPreserved = 0;
@@ -1803,8 +2341,12 @@ export function fillOriginalContractDocx(
       return { value: defaultRuledBlank, preserveToken: false };
     }
     const found = Object.hasOwn(resolvedValues, field.key) ? resolvedValues[field.key] : undefined;
-    if (found === undefined) {
-      return { value: field.token, preserveToken: true };
+    if (found === undefined || found.trim().length === 0) {
+      throw new OriginalTemplateError(
+        'template_fill_incomplete',
+        `Required pinned non-signing place "${field.key}" at ${field.loc} has no resolved value.`,
+        { loc: field.loc, key: field.key },
+      );
     }
     replacedPlaces += 1;
     return { value: found, preserveToken: false };
@@ -1879,34 +2421,72 @@ export function fillOriginalContractDocx(
   function fillSampleRowXml(
     templateRowXml: string,
     templateSpec: SampleRowSpec,
-    valuesBySource: Partial<Record<TemplateValueBinding, string>>,
+    resolveSlot: (field: TemplatePinField, slotIndex: number) => { value: string; allowBlank?: boolean },
   ): string {
     const byCell = new Map<string, { cellIndex: number; paraIndex: number; items: { order: number; loc: string; token: string; value: string; dollarPrefixed: boolean; preserveToken: boolean }[] }>();
-    for (const field of templateSpec.fields) {
+    templateSpec.fields.forEach((field, slotIndex) => {
       const tMatch = tableLocPattern.exec(field.loc)!;
       const cellIndex = Number(tMatch[3]);
       const order = Number(tMatch[4]);
-      const val = field.source ? valuesBySource[field.source] : undefined;
-      const preserveToken = val === undefined;
-      if (!preserveToken) replacedPlaces += 1;
+      let value: string;
+      let preserveToken = false;
+      if (field.cls === 'blank_until_signing') {
+        signingBlanksPreserved += 1;
+        if (field.blankBehavior === 'leave_untouched' || proofOptions.signingBlankMode === 'keep_token') {
+          value = field.token;
+          preserveToken = true;
+        } else {
+          value = defaultRuledBlank;
+        }
+      } else {
+        const resolved = resolveSlot(field, slotIndex);
+        if (!resolved.allowBlank && resolved.value.trim().length === 0) {
+          throw new OriginalTemplateError(
+            'template_fill_incomplete',
+            `Required repeating place "${field.key}" at ${field.loc} has no resolved value.`,
+            { loc: field.loc, key: field.key, slotIndex },
+          );
+        }
+        value = resolved.value;
+        replacedPlaces += 1;
+      }
       const cellKey = `${cellIndex}:${field.paragraphInCell}`;
       const bucket = byCell.get(cellKey) ?? { cellIndex, paraIndex: field.paragraphInCell, items: [] };
       bucket.items.push({
         order,
         loc: field.loc,
         token: field.token,
-        value: val ?? field.token,
+        value,
         dollarPrefixed: field.dollarPrefixed,
         preserveToken,
       });
       byCell.set(cellKey, bucket);
-    }
+    });
     const cellEdits = [...byCell.values()].map((bucket) => ({
       cellIndex: bucket.cellIndex,
       paraIndex: bucket.paraIndex,
       items: bucket.items.sort((a, b) => a.order - b.order),
     }));
     return replaceInRowXml(templateRowXml, cellEdits);
+  }
+
+  function resolveRepeatingSlotValue(
+    sampleByIndex: ReadonlyMap<number, readonly TemplatePinField[]>,
+    group: TemplateRepeatGroup,
+    rowNumber: number,
+    field: TemplatePinField,
+    slotIndex: number,
+  ): { value: string } {
+    const key = deriveRepeatingFieldKey(pin, sampleByIndex, group, rowNumber, slotIndex);
+    const val = Object.hasOwn(resolvedValues, key) ? resolvedValues[key] : undefined;
+    if (val === undefined || val.trim().length === 0) {
+      throw new OriginalTemplateError(
+        'template_fill_incomplete',
+        `Required repeating non-signing place "${key}" (${group} row ${rowNumber}, ${field.loc}) has no resolved value.`,
+        { group, rowNumber, key, loc: field.loc },
+      );
+    }
+    return { value: val };
   }
 
   for (const tableIndex of affectedTables) {
@@ -1952,21 +2532,15 @@ export function fillOriginalContractDocx(
         const span = rowElements[spec.rowIndex]!.span;
         const origRow = tableXml.slice(span.start, span.end);
         if (i < actualCount) {
-          const row = reconciliation.scheduleOfValues[i]!;
-          const pretaxField = spec.fields.find((field) => field.source === 'sov.row.pretax');
-          const filled = fillSampleRowXml(origRow, spec, {
-            'sov.row.label': row.label,
-            'sov.row.pretax': formatMoneyValue(row.pretaxCents, pretaxField?.dollarPrefixed ?? true),
-          });
+          const filled = fillSampleRowXml(origRow, spec, (field, slot) =>
+            resolveRepeatingSlotValue(sampleSovByIndex, 'sov', i + 1, field, slot),
+          );
           if (i === sampleCount - 1 && actualCount > sampleCount) {
             const extras: string[] = [filled];
-            const lastPretaxField = lastSpec.fields.find((field) => field.source === 'sov.row.pretax');
             for (let extraIdx = sampleCount; extraIdx < actualCount; extraIdx += 1) {
-              const extraRow = reconciliation.scheduleOfValues[extraIdx]!;
-              extras.push(fillSampleRowXml(lastRowTemplateXml, lastSpec, {
-                'sov.row.label': extraRow.label,
-                'sov.row.pretax': formatMoneyValue(extraRow.pretaxCents, lastPretaxField?.dollarPrefixed ?? true),
-              }));
+              extras.push(fillSampleRowXml(lastRowTemplateXml, lastSpec, (field, slot) =>
+                resolveRepeatingSlotValue(sampleSovByIndex, 'sov', extraIdx + 1, field, slot),
+              ));
             }
             clonedRows.push({ table: tableIndex, added: actualCount - sampleCount });
             rowEdits.push({ start: span.start, end: span.end, replacement: extras.join('') });
@@ -1977,7 +2551,7 @@ export function fillOriginalContractDocx(
           removed += 1;
           rowEdits.push({ start: span.start, end: span.end, replacement: '' });
         } else {
-          const blanked = fillSampleRowXml(origRow, spec, { 'sov.row.label': '', 'sov.row.pretax': '' });
+          const blanked = fillSampleRowXml(origRow, spec, () => ({ value: '', allowBlank: true }));
           rowEdits.push({ start: span.start, end: span.end, replacement: blanked });
         }
       }
@@ -1994,24 +2568,20 @@ export function fillOriginalContractDocx(
       let removed = 0;
 
       if (actualCount === 0) {
-        const firstBasisKey = sampleAllowanceBasisByIndex.get(1)?.key;
         for (let i = 0; i < sampleCount; i += 1) {
           const spec = allowanceList[i]!;
           const span = rowElements[spec.rowIndex]!.span;
           const origRow = tableXml.slice(span.start, span.end);
           if (i === 0 && proofOptions.zeroAllowanceMode === 'none_row') {
-            const noneLabel = firstBasisKey ? resolvedValues[firstBasisKey] : undefined;
-            const pretaxField = spec.fields.find((field) => field.source === 'allowance.row.pretax');
-            const filled = fillSampleRowXml(origRow, spec, {
-              ...(noneLabel !== undefined ? { 'allowance.row.basis': noneLabel } : {}),
-              'allowance.row.pretax': formatMoneyValue(0, pretaxField?.dollarPrefixed ?? true),
-            });
+            const filled = fillSampleRowXml(origRow, spec, (field, slot) =>
+              resolveRepeatingSlotValue(sampleAllowanceByIndex, 'allowance', 1, field, slot),
+            );
             rowEdits.push({ start: span.start, end: span.end, replacement: filled });
           } else if (proofOptions.unusedRowMode === 'remove' || proofOptions.zeroAllowanceMode === 'remove') {
             removed += 1;
             rowEdits.push({ start: span.start, end: span.end, replacement: '' });
           } else {
-            const blanked = fillSampleRowXml(origRow, spec, { 'allowance.row.basis': '', 'allowance.row.pretax': '' });
+            const blanked = fillSampleRowXml(origRow, spec, () => ({ value: '', allowBlank: true }));
             rowEdits.push({ start: span.start, end: span.end, replacement: blanked });
           }
         }
@@ -2021,25 +2591,15 @@ export function fillOriginalContractDocx(
           const span = rowElements[spec.rowIndex]!.span;
           const origRow = tableXml.slice(span.start, span.end);
           if (i < actualCount) {
-            const row = reconciliation.allowances[i]!;
-            const basisKey = allowanceRowKey(pin, sampleAllowanceBasisByIndex, i + 1);
-            const basisValue = resolvedValues[basisKey];
-            const pretaxField = spec.fields.find((field) => field.source === 'allowance.row.pretax');
-            const filled = fillSampleRowXml(origRow, spec, {
-              ...(basisValue !== undefined ? { 'allowance.row.basis': basisValue } : {}),
-              'allowance.row.pretax': formatMoneyValue(row.pretaxCents, pretaxField?.dollarPrefixed ?? true),
-            });
+            const filled = fillSampleRowXml(origRow, spec, (field, slot) =>
+              resolveRepeatingSlotValue(sampleAllowanceByIndex, 'allowance', i + 1, field, slot),
+            );
             if (i === sampleCount - 1 && actualCount > sampleCount) {
               const extras: string[] = [filled];
-              const lastPretaxField = lastSpec.fields.find((field) => field.source === 'allowance.row.pretax');
               for (let extraIdx = sampleCount; extraIdx < actualCount; extraIdx += 1) {
-                const extraRow = reconciliation.allowances[extraIdx]!;
-                const extraKey = allowanceRowKey(pin, sampleAllowanceBasisByIndex, extraIdx + 1);
-                const extraBasis = resolvedValues[extraKey];
-                extras.push(fillSampleRowXml(lastRowTemplateXml, lastSpec, {
-                  ...(extraBasis !== undefined ? { 'allowance.row.basis': extraBasis } : {}),
-                  'allowance.row.pretax': formatMoneyValue(extraRow.pretaxCents, lastPretaxField?.dollarPrefixed ?? true),
-                }));
+                extras.push(fillSampleRowXml(lastRowTemplateXml, lastSpec, (field, slot) =>
+                  resolveRepeatingSlotValue(sampleAllowanceByIndex, 'allowance', extraIdx + 1, field, slot),
+                ));
               }
               clonedRows.push({ table: tableIndex, added: actualCount - sampleCount });
               rowEdits.push({ start: span.start, end: span.end, replacement: extras.join('') });
@@ -2050,7 +2610,7 @@ export function fillOriginalContractDocx(
             removed += 1;
             rowEdits.push({ start: span.start, end: span.end, replacement: '' });
           } else {
-            const blanked = fillSampleRowXml(origRow, spec, { 'allowance.row.basis': '', 'allowance.row.pretax': '' });
+            const blanked = fillSampleRowXml(origRow, spec, () => ({ value: '', allowBlank: true }));
             rowEdits.push({ start: span.start, end: span.end, replacement: blanked });
           }
         }

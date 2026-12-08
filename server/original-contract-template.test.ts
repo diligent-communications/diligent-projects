@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { inflateSync } from 'node:zlib';
+import { inflateRawSync, inflateSync } from 'node:zlib';
 import { pinSyntheticNoticeForm } from '../checks/approved-form-fixture.ts';
 import { syntheticContractBusiness, syntheticContractWording } from '../checks/contract-paper-fixture.ts';
 import {
@@ -12,10 +12,23 @@ import {
   syntheticOriginalContractTemplate,
   syntheticRenderedAgreementPdf,
   syntheticUnrelatedPdf,
+  syntheticZeroAllowanceInputs,
 } from '../checks/contract-template-fixture.ts';
 import type { ContractPacketDocument } from '../src/documents/contract-packet.ts';
+import { extractZipPart, readDocxZip } from '../src/documents/docx-zip.ts';
 import type { PaperFile } from '../src/documents/paper.ts';
 import { PdfFile, type PdfValue } from '../src/documents/pdf-page-import.ts';
+import {
+  legacyAllowanceNoteV1,
+  proposalAllowanceDisclosureDigest,
+  proposalPaper,
+  proposalPaperIdentity,
+  proposalTextMode,
+  renderProposalPaper,
+  type ProposalPaperDocument,
+} from '../src/documents/proposal-paper.ts';
+import { proposalPaperMatchesPacket } from '../src/ui/preview-read.ts';
+import { jsPDF } from 'jspdf';
 import { backupZip } from './backup.ts';
 import { createJobStore } from './job-store.ts';
 import { httpStatus, runOperation, type OperationAnswer } from './operations.ts';
@@ -143,7 +156,7 @@ test('private original contract template custody verifies against installed pin,
   assert.equal(loaded.template.state, 'verified');
   assert.equal(loaded.template.verificationScope, 'installed_pin');
   assert.match(loaded.template.pinDigest, /^[0-9a-f]{64}$/);
-  assert.equal(loaded.template.places, 30);
+  assert.equal(loaded.template.places, 36);
 
   const status = ok<{ templates: Array<{ templateId: string; state: string; templateSha256: string; verificationScope: string }> }>(call('documents.template_status'));
   assert.equal(status.templates.length, 1);
@@ -159,7 +172,7 @@ test('original-template PDF binding is fail-closed across preview, stale revisio
   ok(call('documents.load_form', { form: 'F625-030-000', bytesBase64: formPin.base64 }));
   ok(call('documents.load_contract_template', { templateId: 'sample-remodel-contract-v1', pin, docxBase64 }));
 
-  const explicitInputs = syntheticExplicitInputs({ 'allowances.row1.details': 'None' });
+  const explicitInputs = syntheticZeroAllowanceInputs();
   const diskBefore = snapshotDataDir(directory);
 
   // 1. Working preview returns server-owned bindingDigest, filled DOCX, and marks keepEligible=false / customerReady=false.
@@ -397,4 +410,386 @@ test('template status distinguishes unreadable installed template from missing t
   assert.equal(status.templates[0]!.templateId, 'sample-remodel-contract-v1');
   assert.equal(status.templates[0]!.state, 'unreadable');
   assert.equal(status.templates[0]!.reason, 'pin_unreadable');
+});
+
+test('missing or mismatched allowance inputs fail closed in server paper.contract and contract.keep_paper entry points with zero disk writes', (t) => {
+  const formPin = pinSyntheticNoticeForm(t);
+  const directory = mkdtempSync(join(tmpdir(), 'projects-orig-alw-srv-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const store = createJobStore(directory);
+  const call = (name: string, input: Record<string, unknown> = {}) =>
+    runOperation(store, name, input, actor, () => '2026-12-05T16:00:00.000Z', () => '2026-12-05');
+
+  const settings = ok<{ revision: number }>(call('billing.get_settings'));
+  ok(call('billing.update_settings', { baseRevision: settings.revision, requestId: 'biz', business: syntheticContractBusiness }));
+  const { terms, defectNotice } = syntheticContractWording;
+  ok(call('documents.load_wording', {
+    baseRevision: 1,
+    requestId: 'wording',
+    pack: {
+      schema: 'wording-pack/v1',
+      source: 'Synthetic notices',
+      sample: false,
+      papers: {
+        'contract.terms': { body: terms.body },
+        'contract.defect_notice': { title: defectNotice.title, citation: defectNotice.citation, body: defectNotice.body },
+      },
+    },
+  }));
+  ok(call('documents.load_form', { form: 'F625-030-000', bytesBase64: formPin.base64 }));
+  const { docxBase64, pin } = syntheticOriginalContractTemplate();
+  ok(call('documents.load_contract_template', { templateId: 'sample-remodel-contract-v1', pin, docxBase64 }));
+
+  // Import a synthetic job with 2 allowances: one unambiguous 15% and one mixed-markup ($1,000 @ 10% + $1,000 @ 20% => direct $2,000, pretax $2,300).
+  const jobId = 'SAMPLE-ALW-SRV';
+  const imported = ok<{ revision: number }>(call('estimate.import', {
+    jobId,
+    customerName: 'Alder Creek Sample Household',
+    siteLabel: '118 Maple Court, Sampleburg, WA',
+    estimate: {
+      defaultMarkupBps: 2000,
+      taxRateBps: 850,
+      categories: [
+        { categoryId: 'cat-1', code: '100', name: 'General Scope' },
+        { categoryId: 'cat-2', code: '200', name: 'Finish Allowances' },
+      ],
+      items: [
+        { itemId: 'itm-base', categoryId: 'cat-1', code: '100.1', name: 'Framing & Prep' },
+        { itemId: 'itm-alw-1', categoryId: 'cat-2', code: '200.1', name: 'Fixture Allowance', allowance: true, specification: 'Supply fixtures' },
+        { itemId: 'itm-alw-2', categoryId: 'cat-2', code: '200.2', name: 'Tile & Setting Allowance', allowance: true, specification: 'Tile and setting' },
+      ],
+      lines: [
+        { lineId: 'ln-base', itemId: 'itm-base', name: 'Base labor', unit: 'LS', quantityThousandths: 1000, unitCostCents: 300_000, markupBps: null, taxable: true },
+        { lineId: 'ln-alw-1', itemId: 'itm-alw-1', name: 'Fixture budget', unit: 'LS', quantityThousandths: 1000, unitCostCents: 100_000, markupBps: 1500, taxable: true, allowance: true },
+        { lineId: 'ln-alw-2a', itemId: 'itm-alw-2', name: 'Tile material', unit: 'LS', quantityThousandths: 1000, unitCostCents: 100_000, markupBps: 1000, taxable: true, allowance: true },
+        { lineId: 'ln-alw-2b', itemId: 'itm-alw-2', name: 'Tile setting', unit: 'LS', quantityThousandths: 1000, unitCostCents: 100_000, markupBps: 2000, taxable: true, allowance: true },
+      ],
+    },
+  }));
+  const accepted = ok<{ revision: number }>(call('estimate.accept', {
+    jobId,
+    estimateRevision: imported.revision,
+    requestId: 'accept-alw',
+  }));
+  const lock = ok<{ packet: { digest: string } }>(call('estimate.lock_status', { jobId }));
+  const diskBefore = snapshotDataDir(directory);
+  const workingPdfBase64 = Buffer.from(syntheticRenderedAgreementPdf()).toString('base64');
+
+  // 1. Missing inputs: paper.contract returns report/prefills for UI editing, but filledDocx and bindingDigest are null!
+  const missingPreview = ok<{
+    readiness: { customerReady: boolean; issues: string[] };
+    originalTemplate: {
+      filledDocx: null;
+      bindingDigest: null;
+      report: { prefills: Array<{ key: string; suggestion: string | null }>; missingExplicitInputs: string[] };
+    };
+  }>(call('paper.contract', {
+    jobId, preview: true, templateId: 'sample-remodel-contract-v1',
+  }));
+  assert.equal(missingPreview.originalTemplate.filledDocx, null);
+  assert.equal(missingPreview.originalTemplate.bindingDigest, null);
+  assert.equal(missingPreview.originalTemplate.report.prefills.find((p) => p.key === 'allowances.row1.markup')!.suggestion, '15%');
+  assert.equal(missingPreview.originalTemplate.report.prefills.find((p) => p.key === 'allowances.row2.markup')!.suggestion, null, 'Mixed-markup row never suggests a blended rate');
+
+  // Attaching a PDF while inputs are missing refuses fail-closed (422 template_fill_incomplete).
+  refused(
+    call('paper.contract', {
+      jobId, preview: true, templateId: 'sample-remodel-contract-v1',
+      renderedAgreementPdfBase64: workingPdfBase64,
+      renderedAgreementBindingDigest: 'a'.repeat(64),
+    }),
+    'template_fill_incomplete',
+    422,
+  );
+  refused(
+    call('contract.keep_paper', {
+      jobId, baseRevision: accepted.revision, requestId: 'keep-missing',
+      estimateRevision: imported.revision, packetDigest: lock.packet.digest,
+      templateId: 'sample-remodel-contract-v1',
+      renderedAgreementPdfBase64: workingPdfBase64,
+      renderedAgreementBindingDigest: 'a'.repeat(64),
+    }),
+    'template_fill_incomplete',
+    422,
+  );
+
+  // 2. Mismatched allowance markup fails closed: filledDocx=null, bindingDigest=null, PDF attach refused.
+  const mismatchedInputs = syntheticExplicitInputs({
+    'allowances.row1.item': '200.1 Fixture Allowance',
+    'allowances.row1.scope': 'Contractor supplies fixtures',
+    'allowances.row1.markup': '15%',
+    'allowances.row2.item': '200.2 Tile & Setting Allowance',
+    'allowances.row2.scope': 'Tile and setting included',
+    'allowances.row2.markup': '20%',
+  });
+  const badMarkupPreview = ok<{
+    readiness: { customerReady: boolean; issues: string[] };
+    originalTemplate: { filledDocx: null; bindingDigest: null };
+  }>(call('paper.contract', {
+    jobId, preview: true, templateId: 'sample-remodel-contract-v1',
+    templateInputs: mismatchedInputs, cancellationNoticeApplies: false,
+  }));
+  assert.equal(badMarkupPreview.originalTemplate.filledDocx, null);
+  assert.equal(badMarkupPreview.originalTemplate.bindingDigest, null);
+  assert.ok(badMarkupPreview.readiness.issues.some((issue) => /reconciles to \$2,400\.00, not included pretax allowance \(\$2,300\.00\)/.test(issue)));
+
+  // 3. Operator price/direct-cost override refuses immediately (422 reconciliation_mismatch).
+  for (const overrideKey of ['allowances.row1.directCost', 'allowances.row1.amount', 'allowances.row2.directCost', 'allowances.row2.amount']) {
+    refused(
+      call('paper.contract', {
+        jobId, preview: true, templateId: 'sample-remodel-contract-v1',
+        templateInputs: { ...mismatchedInputs, 'allowances.row2.markup': '15%', [overrideKey]: '1.00' },
+        cancellationNoticeApplies: false,
+      }),
+      'reconciliation_mismatch',
+      422,
+    );
+  }
+
+  // 4. Valid reconciled inputs produce filled DOCX with zero unresolved non-signing placeholders, while Keep stays refused.
+  const validInputs = { ...mismatchedInputs, 'allowances.row2.markup': '15%' };
+  const readyPreview = ok<{
+    originalTemplate: {
+      bindingDigest: string;
+      keepEligible: false;
+      filledDocx: { sha256: string; bytesBase64: string };
+    };
+  }>(call('paper.contract', {
+    jobId, preview: true, templateId: 'sample-remodel-contract-v1',
+    templateInputs: validInputs, cancellationNoticeApplies: false,
+  }));
+  assert.match(readyPreview.originalTemplate.bindingDigest, /^[0-9a-f]{64}$/);
+  assert.equal(readyPreview.originalTemplate.keepEligible, false);
+  const docxBytes = Buffer.from(readyPreview.originalTemplate.filledDocx.bytesBase64, 'base64');
+  const docPart = readDocxZip(docxBytes).find((part) => part.name === 'word/document.xml')!;
+  const outXml = new TextDecoder('utf-8').decode(
+    extractZipPart(docPart, { inflateRaw: (bytes, max) => new Uint8Array(inflateRawSync(bytes, max !== undefined ? { maxOutputLength: max } : undefined)) }),
+  );
+  assert.deepEqual([...outXml.matchAll(/\[\[K\d+\]\]/g)].map((m) => m[0]), ['[[K35]]', '[[K36]]']);
+  assert.match(outXml, /\$2,000\.00/);
+  assert.match(outXml, /\$2,300\.00/);
+
+  // Keep still fails closed (unverified manual PDF) and zero bytes were written anywhere on disk.
+  refused(
+    call('contract.keep_paper', {
+      jobId, baseRevision: accepted.revision, requestId: 'keep-alw-unverified',
+      estimateRevision: imported.revision, packetDigest: lock.packet.digest,
+      templateId: 'sample-remodel-contract-v1',
+      templateInputs: validInputs, cancellationNoticeApplies: false,
+      renderedAgreementPdfBase64: workingPdfBase64,
+      renderedAgreementBindingDigest: readyPreview.originalTemplate.bindingDigest,
+    }),
+    'rendered_agreement_pdf_unverified',
+    422,
+  );
+  assert.deepEqual(snapshotDataDir(directory), diskBefore);
+});
+
+test('versioned allowance disclosure preserves legacy accepted v1 proposals while validating v2 provenance across reopen, compose, replacement, removal, and sample refusal', (t) => {
+  const formPin = pinSyntheticNoticeForm(t);
+  const directory = mkdtempSync(join(tmpdir(), 'projects-alw-disc-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  let store = createJobStore(directory);
+  let now = '2026-12-05T16:00:00.000Z';
+  const call = (name: string, input: Record<string, unknown> = {}) =>
+    runOperation(store, name, input, actor, () => now, () => now.slice(0, 10));
+
+  const settings = ok<{ revision: number }>(call('billing.get_settings'));
+  ok(call('billing.update_settings', { baseRevision: settings.revision, requestId: 'biz', business: syntheticContractBusiness }));
+  const { terms, defectNotice } = syntheticContractWording;
+  let wordingRev = ok<{ revision: number }>(call('documents.load_wording', {
+    baseRevision: 1,
+    requestId: 'wording-base',
+    pack: {
+      schema: 'wording-pack/v1',
+      source: 'Synthetic notices',
+      sample: false,
+      papers: {
+        'contract.terms': { body: terms.body },
+        'contract.defect_notice': { title: defectNotice.title, citation: defectNotice.citation, body: defectNotice.body },
+      },
+    },
+  })).revision;
+  ok(call('documents.load_form', { form: 'F625-030-000', bytesBase64: formPin.base64 }));
+  const { docxBase64, pin } = syntheticOriginalContractTemplate();
+  ok(call('documents.load_contract_template', { templateId: 'sample-remodel-contract-v1', pin, docxBase64 }));
+
+  function createAllowanceJob(jobId: string, withAllowance: boolean) {
+    const res = ok<{ revision: number }>(call('estimate.import', {
+      jobId,
+      customerName: 'Alder Creek Sample Household',
+      siteLabel: '118 Maple Court, Sampleburg, WA',
+      estimate: {
+        defaultMarkupBps: 2000,
+        taxRateBps: 850,
+        categories: [{ categoryId: 'cat-1', code: '100', name: 'General Scope' }],
+        items: [
+          { itemId: 'itm-base', categoryId: 'cat-1', code: '100.1', name: 'Base Scope' },
+          ...(withAllowance ? [{ itemId: 'itm-alw', categoryId: 'cat-1', code: '100.2', name: 'Sample Finish Allowance', allowance: true }] : []),
+        ],
+        lines: [
+          { lineId: 'ln-base', itemId: 'itm-base', name: 'Base work', unit: 'LS', quantityThousandths: 1000, unitCostCents: 200_000, markupBps: null, taxable: true },
+          ...(withAllowance ? [{ lineId: 'ln-alw', itemId: 'itm-alw', name: 'Finish material', unit: 'LS', quantityThousandths: 1000, unitCostCents: 100_000, markupBps: 1500, taxable: true, allowance: true }] : []),
+        ],
+      },
+    }));
+    return res.revision;
+  }
+
+  // 1. Accept Job A (legacy v1) BEFORE any `proposal.allowance_disclosure` wording is loaded.
+  const revA = createAllowanceJob('JOB-LEGACY-V1', true);
+  const accA = ok<{ revision: number }>(call('estimate.accept', { jobId: 'JOB-LEGACY-V1', estimateRevision: revA, requestId: 'acc-a' }));
+  const lockA = ok<{ packet: { digest: string; [key: string]: unknown } }>(call('estimate.lock_status', { jobId: 'JOB-LEGACY-V1' }));
+  const keptPropA1 = ok<PaperFile & { preview: ProposalPaperDocument }>(call('paper.estimate', { jobId: 'JOB-LEGACY-V1', preview: true }));
+  assert.equal(keptPropA1.preview.model.allowances?.note, legacyAllowanceNoteV1);
+  assert.equal(keptPropA1.preview.model.allowances?.disclosure, undefined);
+
+  // 2. Load invented private approved future disclosure text V2-A into `proposal.allowance_disclosure`.
+  now = '2026-12-06T12:00:00.000Z';
+  const inventedV2A = 'Synthetic v2 allowance disclosure A: selection overages or credits reconcile direct cost and agreed markup before tax.';
+  wordingRev = ok<{ revision: number }>(call('documents.load_wording', {
+    baseRevision: wordingRev,
+    requestId: 'load-alw-v2a',
+    pack: {
+      schema: 'wording-pack/v1',
+      source: 'Synthetic Approved Pack V2-A',
+      sample: false,
+      papers: { 'proposal.allowance_disclosure': { body: inventedV2A } },
+    },
+  })).revision;
+
+  // 3. Legacy v1 Job A still regenerates exact immutable bytes, reopens unchanged, and composes BOTH standard and original-template contracts!
+  const regeneratedA = proposalPaper({
+    packet: { ...(lockA.packet as Parameters<typeof proposalPaper>[0]['packet']), contract: null },
+    business: keptPropA1.preview.letterhead,
+    projectName: keptPropA1.preview.model.projectName,
+    date: '2026-12-05',
+    mode: 'accepted',
+    requireAcceptedReady: true,
+  });
+  const scriptFont = readFileSync(new URL('../src/documents/fonts/AlexBrush-Regular.ttf', import.meta.url));
+  const regeneratedPdfA = renderProposalPaper(jsPDF, regeneratedA, proposalPaperIdentity(regeneratedA), scriptFont, { textMode: proposalTextMode(regeneratedA) });
+  assert.equal(sha(regeneratedPdfA), keptPropA1.sha256, 'Legacy v1 proposal regenerates exact identical immutable PDF bytes');
+
+  const keptPropA2 = ok<PaperFile & { preview: ProposalPaperDocument }>(call('paper.estimate', { jobId: 'JOB-LEGACY-V1', preview: true }));
+  assert.equal(keptPropA2.sha256, keptPropA1.sha256);
+  assert.equal(keptPropA2.preview.model.allowances?.note, legacyAllowanceNoteV1);
+
+  const origPreviewA = ok<{ originalTemplate: { bindingDigest: string } }>(call('paper.contract', {
+    jobId: 'JOB-LEGACY-V1',
+    preview: true,
+    templateId: 'sample-remodel-contract-v1',
+    templateInputs: syntheticExplicitInputs({
+      'allowances.row1.item': '100.2 Sample Finish Allowance',
+      'allowances.row1.scope': 'Finish material only',
+      'allowances.row1.markup': '15%',
+    }),
+    cancellationNoticeApplies: false,
+  }));
+  assert.match(origPreviewA.originalTemplate.bindingDigest, /^[0-9a-f]{64}$/);
+  ok(call('contract.keep_paper', {
+    jobId: 'JOB-LEGACY-V1',
+    baseRevision: accA.revision,
+    requestId: 'keep-a',
+    estimateRevision: revA,
+    packetDigest: lockA.packet.digest,
+  }));
+
+  // 4. New draft Job B uses invented V2-A in working preview, passes UI proposalPaperMatchesPacket, accepts, reopens, and composes!
+  const revB = createAllowanceJob('JOB-NEW-V2', true);
+  const workingPreviewB = ok<PaperFile & { preview: ProposalPaperDocument }>(call('paper.estimate', { jobId: 'JOB-NEW-V2', preview: true }));
+  const workingPacketB = ok<{ packet: Parameters<typeof proposalPaperMatchesPacket>[1] }>(call('preview.read', { jobId: 'JOB-NEW-V2' })).packet;
+  assert.equal(workingPreviewB.preview.model.allowances?.note, inventedV2A);
+  assert.equal(workingPreviewB.preview.model.allowances?.disclosure?.version, 2);
+  assert.equal(workingPreviewB.preview.model.allowances?.disclosure?.source, 'Synthetic Approved Pack V2-A');
+  assert.equal(workingPreviewB.preview.model.allowances?.disclosure?.sha256, proposalAllowanceDisclosureDigest(inventedV2A));
+  assert.equal(proposalPaperMatchesPacket(workingPreviewB.preview, workingPacketB), true);
+
+  const accB = ok<{ revision: number }>(call('estimate.accept', { jobId: 'JOB-NEW-V2', estimateRevision: revB, requestId: 'acc-b' }));
+  const lockB = ok<{ packet: { digest: string } }>(call('estimate.lock_status', { jobId: 'JOB-NEW-V2' }));
+  const keptPropB = ok<PaperFile & { preview: ProposalPaperDocument }>(call('paper.estimate', { jobId: 'JOB-NEW-V2', preview: true }));
+  assert.equal(keptPropB.preview.model.allowances?.note, inventedV2A);
+  assert.equal(keptPropB.preview.model.allowances?.disclosure?.version, 2);
+
+  // 5. Replace `proposal.allowance_disclosure` with V2-B, then remove it entirely -> Job B STILL reopens and composes cleanly using wording history provenance!
+  now = '2026-12-07T10:00:00.000Z';
+  const inventedV2B = 'Synthetic v2 allowance disclosure B: updated replacement wording for later drafts.';
+  wordingRev = ok<{ revision: number }>(call('documents.load_wording', {
+    baseRevision: wordingRev,
+    requestId: 'load-alw-v2b',
+    pack: {
+      schema: 'wording-pack/v1',
+      source: 'Synthetic Approved Pack V2-B',
+      sample: false,
+      papers: { 'proposal.allowance_disclosure': { body: inventedV2B } },
+    },
+  })).revision;
+  wordingRev = ok<{ revision: number }>(call('documents.remove_wording', {
+    baseRevision: wordingRev,
+    requestId: 'remove-alw-v2',
+    paper: 'proposal.allowance_disclosure',
+  })).revision;
+
+  store = createJobStore(directory);
+  const reopenedB = ok<PaperFile & { preview: ProposalPaperDocument }>(call('paper.estimate', { jobId: 'JOB-NEW-V2', preview: true }));
+  assert.equal(reopenedB.sha256, keptPropB.sha256);
+  assert.equal(reopenedB.preview.model.allowances?.note, inventedV2A);
+  ok(call('contract.keep_paper', {
+    jobId: 'JOB-NEW-V2',
+    baseRevision: accB.revision,
+    requestId: 'keep-b',
+    estimateRevision: revB,
+    packetDigest: lockB.packet.digest,
+  }));
+
+  // 6. Sample wording in `proposal.allowance_disclosure` blocks acceptance for drafts WITH allowances,
+  //    while drafts WITHOUT allowances still accept cleanly!
+  wordingRev = ok<{ revision: number }>(call('documents.load_wording', {
+    baseRevision: wordingRev,
+    requestId: 'load-alw-sample',
+    pack: {
+      schema: 'wording-pack/v1',
+      source: 'Synthetic Sample Pack',
+      sample: true,
+      papers: { 'proposal.allowance_disclosure': { body: 'Synthetic sample allowance wording.' } },
+    },
+  })).revision;
+  const revC = createAllowanceJob('JOB-SAMPLE-BLOCK', true);
+  const workingC = ok<PaperFile & { preview: ProposalPaperDocument }>(call('paper.estimate', { jobId: 'JOB-SAMPLE-BLOCK', preview: true }));
+  const workingPacketC = ok<{ packet: Parameters<typeof proposalPaperMatchesPacket>[1] }>(call('preview.read', { jobId: 'JOB-SAMPLE-BLOCK' })).packet;
+  assert.equal(workingC.preview.model.allowances?.disclosure?.sample, true);
+  assert.match(workingC.preview.model.allowances?.note ?? '', /SAMPLE WORDING/);
+  assert.equal(proposalPaperMatchesPacket(workingC.preview, workingPacketC), true);
+  refused(
+    call('estimate.accept', { jobId: 'JOB-SAMPLE-BLOCK', estimateRevision: revC, requestId: 'acc-c-sample' }),
+    'wording_is_sample',
+    422,
+  );
+
+  const revD = createAllowanceJob('JOB-NO-ALLOWANCES', false);
+  ok(call('estimate.accept', { jobId: 'JOB-NO-ALLOWANCES', estimateRevision: revD, requestId: 'acc-d-no-alw' }));
+
+  // 7. Tampering a kept v2 proposal's disclosure provenance to unapproved text fails closed on contract composition!
+  wordingRev = ok<{ revision: number }>(call('documents.load_wording', {
+    baseRevision: wordingRev,
+    requestId: 'load-alw-v2c',
+    pack: {
+      schema: 'wording-pack/v1',
+      source: 'Synthetic Approved Pack V2-C',
+      sample: false,
+      papers: { 'proposal.allowance_disclosure': { body: 'Synthetic approved text V2-C.' } },
+    },
+  })).revision;
+  const revE = createAllowanceJob('JOB-TAMPER-V2', true);
+  ok(call('estimate.accept', { jobId: 'JOB-TAMPER-V2', estimateRevision: revE, requestId: 'acc-e' }));
+  const keptPropE = ok<PaperFile & { preview: ProposalPaperDocument }>(call('paper.estimate', { jobId: 'JOB-TAMPER-V2', preview: true }));
+  const metaPathE = join(directory, 'paper', keptPropE.sha256, 'file.json');
+  const rawMetaE = JSON.parse(readFileSync(metaPathE, 'utf8')) as { preview: ProposalPaperDocument };
+  const forgedBody = 'Forged unapproved allowance clause never loaded in wording store.';
+  rawMetaE.preview.model.allowances!.note = forgedBody;
+  rawMetaE.preview.model.allowances!.disclosure!.sha256 = proposalAllowanceDisclosureDigest(forgedBody);
+  rawMetaE.preview.model.allowances!.disclosure!.wordingSha256 = 'f'.repeat(64);
+  writeFileSync(metaPathE, `${JSON.stringify(rawMetaE)}\n`);
+  // Even before provenance check, previewDigest mismatch catches tampering in paper-store; also verify direct composeContractPacket provenance check!
+  refused(call('paper.contract', { jobId: 'JOB-TAMPER-V2', preview: true }), 'paper_file_damaged', 500);
 });

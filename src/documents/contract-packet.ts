@@ -39,6 +39,8 @@ import {
   frameProposalPaper,
   proposalPaper,
   proposalPaperLayout,
+  validateProposalAllowanceDisclosure,
+  type ProposalAllowanceDisclosureInput,
   type ProposalPaperDocument,
 } from './proposal-paper.ts';
 import type {
@@ -135,20 +137,26 @@ export type ContractPacketInput = {
   /**
    * Optional original-template contract working preview metadata.
    * Manually supplied PDFs remain unverified working previews only and cannot be kept until a trusted renderer proves correspondence.
+   * `filledDocxSha256` and `bindingDigest` are null until all required non-signing places and checks pass.
    */
   originalTemplate?: {
     templateId: string;
     title: string;
     templateSha256: string;
     pinDigest: string;
-    filledDocxSha256: string;
-    bindingDigest: string;
-    binding: OriginalTemplateBindingIdentity;
+    filledDocxSha256: string | null;
+    bindingDigest: string | null;
+    binding: OriginalTemplateBindingIdentity | null;
     renderedPdfSha256: string | null;
     pdfVerification: 'none' | 'unverified_working_preview';
     pageCount: number;
     report: TemplateReadinessReport;
   };
+  /**
+   * Optional approved (non-sample) `proposal.allowance_disclosure` wording entries (current + historical from wording store).
+   * When provided and the kept accepted proposal carries a versioned v2 allowance disclosure, composition verifies exact provenance.
+   */
+  approvedAllowanceDisclosures?: readonly ProposalAllowanceDisclosureInput[];
   /** When true, throws ContractCompositionError('contract_not_ready') if required wording or setup is missing or sample. */
   requireCustomerReady?: boolean;
 };
@@ -159,8 +167,8 @@ export type OriginalContractTemplateFill = {
   title: string;
   templateSha256: string;
   pinDigest: string;
-  filledDocxSha256: string;
-  bindingDigest: string;
+  filledDocxSha256: string | null;
+  bindingDigest: string | null;
   renderedPdfSha256: string | null;
   pdfVerification: 'none' | 'unverified_working_preview';
   pageCount: number;
@@ -361,6 +369,7 @@ function resolveAndVerifyProposal(
   packet: AcceptedContractPacket,
   proposal: ProposalPaperDocument | null | undefined,
   explicitAcceptedDate?: string,
+  approvedAllowanceDisclosures?: readonly ProposalAllowanceDisclosureInput[],
 ): { acceptedDate: string; proposal: ProposalPaperDocument } {
   if (!proposal) {
     throw new ContractCompositionError('proposal_missing', 'A verified kept accepted proposal preview is required to compose the contract.');
@@ -441,6 +450,48 @@ function resolveAndVerifyProposal(
     );
   }
 
+  // Validate versioned allowance disclosure provenance separately from legacy v1 accepted proposals.
+  // Legacy v1 proposals omit `model.allowances.disclosure` and continue validating against v1 bytes/text unchanged.
+  let verifiedAllowanceDisclosure: ProposalAllowanceDisclosureInput | undefined;
+  const keptAllowances = proposal.model.allowances;
+  if (keptAllowances && keptAllowances.disclosure !== undefined) {
+    let parsedDisclosure: ProposalAllowanceDisclosureInput;
+    try {
+      parsedDisclosure = validateProposalAllowanceDisclosure(keptAllowances.note, keptAllowances.disclosure);
+    } catch (error) {
+      throw new ContractCompositionError(
+        'proposal_damaged',
+        error instanceof Error ? error.message : 'Kept accepted proposal allowance disclosure is damaged.',
+      );
+    }
+    if (parsedDisclosure.sample) {
+      throw new ContractCompositionError(
+        'wording_invalid',
+        'Kept accepted proposal carries sample allowance disclosure wording and cannot be composed.',
+      );
+    }
+    if (approvedAllowanceDisclosures !== undefined) {
+      const matched = approvedAllowanceDisclosures.some((candidate) => (
+        !candidate.sample
+        && candidate.version === parsedDisclosure.version
+        && candidate.paper === parsedDisclosure.paper
+        && candidate.sha256 === parsedDisclosure.sha256
+        && candidate.wordingSha256 === parsedDisclosure.wordingSha256
+        && candidate.body === parsedDisclosure.body
+        && candidate.source === parsedDisclosure.source
+        && candidate.loadedAt === parsedDisclosure.loadedAt
+      ));
+      if (!matched) {
+        throw new ContractCompositionError(
+          'proposal_mismatch',
+          'Kept accepted proposal allowance disclosure does not match any approved wording provenance.',
+          { sha256: parsedDisclosure.sha256, wordingSha256: parsedDisclosure.wordingSha256 },
+        );
+      }
+    }
+    verifiedAllowanceDisclosure = parsedDisclosure;
+  }
+
   // Rebuild the canonical Condensed proposal from the frozen packet and verify exact model equality.
   let expectedProposal: ProposalPaperDocument;
   try {
@@ -452,6 +503,7 @@ function resolveAndVerifyProposal(
       date: resolvedAcceptedDate,
       mode: 'accepted',
       requireAcceptedReady: true,
+      ...(verifiedAllowanceDisclosure ? { allowanceDisclosure: verifiedAllowanceDisclosure } : {}),
     });
   } catch (error) {
     throw new ContractCompositionError(
@@ -717,7 +769,13 @@ function prepareContractInput(input: ContractPacketInput): {
   contractInput: ContractPaperInput;
 } {
   const packet = verifyAcceptedSource(input.accepted);
-  const { acceptedDate, proposal } = resolveAndVerifyProposal(input.accepted, packet, input.proposal, input.acceptedDate);
+  const { acceptedDate, proposal } = resolveAndVerifyProposal(
+    input.accepted,
+    packet,
+    input.proposal,
+    input.acceptedDate,
+    input.approvedAllowanceDisclosures,
+  );
   const proposalPaperRef = validateProposalPaperReference(input.proposalPaper);
   const pricing = buildVerifiedPricing(packet);
 
@@ -1246,14 +1304,18 @@ function frameNoticeForm(fill: NoticeFormFill): PaperCommand[] {
 
 function checkOriginalTemplateFill(fill: OriginalContractTemplateFill) {
   const hex64 = /^[0-9a-f]{64}$/;
+  const hasFilledDocx = fill.filledDocxSha256 !== null;
+  const hasBindingDigest = fill.bindingDigest !== null;
   if (
     !isRecord(fill)
     || typeof fill.templateId !== 'string' || !fill.templateId.trim()
     || typeof fill.title !== 'string' || !fill.title.trim()
     || typeof fill.templateSha256 !== 'string' || !hex64.test(fill.templateSha256)
     || typeof fill.pinDigest !== 'string' || !hex64.test(fill.pinDigest)
-    || typeof fill.filledDocxSha256 !== 'string' || !hex64.test(fill.filledDocxSha256)
-    || typeof fill.bindingDigest !== 'string' || !hex64.test(fill.bindingDigest)
+    || hasFilledDocx !== hasBindingDigest
+    || (fill.filledDocxSha256 !== null && (typeof fill.filledDocxSha256 !== 'string' || !hex64.test(fill.filledDocxSha256)))
+    || (fill.bindingDigest !== null && (typeof fill.bindingDigest !== 'string' || !hex64.test(fill.bindingDigest)))
+    || (!hasBindingDigest && (fill.renderedPdfSha256 !== null || fill.pdfVerification !== 'none'))
     || (fill.renderedPdfSha256 !== null && (typeof fill.renderedPdfSha256 !== 'string' || !hex64.test(fill.renderedPdfSha256)))
     || (fill.pdfVerification !== 'none' && fill.pdfVerification !== 'unverified_working_preview')
     || !isWholeNonNegative(fill.pageCount) || fill.pageCount < 1
@@ -1275,11 +1337,12 @@ function frameOriginalTemplatePlaceholder(
   const line = (value: string, y: number, size: number, face: 'plain' | 'bold' | 'serif', ink: 'dark' | 'muted'): PaperCommand =>
     ({ kind: 'text', value, x: middle, y, size, face, ink, center: true });
   const rec = fill.reconciliation;
+  const bindingSummary = fill.bindingDigest ? `binding ${fill.bindingDigest.slice(0, 12)}` : 'binding pending';
   return [
     ...(markCommand ? [{ ...markCommand }] : []),
     { kind: 'box', x: 54, y: 54, width: 612 - 108, height: 792 - 108, ink: 'rule' },
     line(fill.title, 212, 20, 'serif', 'dark'),
-    line(`Template ${fill.templateId} · template ${fill.templateSha256.slice(0, 12)} · binding ${fill.bindingDigest.slice(0, 12)}`, 234, 9.5, 'plain', 'muted'),
+    line(`Template ${fill.templateId} · template ${fill.templateSha256.slice(0, 12)} · ${bindingSummary}`, 234, 9.5, 'plain', 'muted'),
     line(`${mark} WORKING PREVIEW - NOT FOR KEEP OR SIGNING`, 270, 12, 'bold', 'dark'),
     line('Filled DOCX output is for working review only; Keep is blocked without trusted PDF correspondence.', 292, 9.5, 'plain', 'dark'),
     line(`Accepted revision ${rec.estimateRevision} · Pretax ${formatMoney(rec.pretaxCents)} · Tax ${formatMoney(rec.taxCents)} · Total ${formatMoney(rec.totalCents)}`, 316, 10, 'plain', 'dark'),
@@ -1287,7 +1350,9 @@ function frameOriginalTemplatePlaceholder(
     line(
       fill.renderedPdfSha256
         ? `Unverified working preview PDF (${fill.pageCount} pages, ${fill.renderedPdfSha256.slice(0, 12)}) — correspondence to filled DOCX is not verified.`
-        : 'No working preview PDF attached. Download the filled DOCX for local review.',
+        : fill.filledDocxSha256
+          ? 'No working preview PDF attached. Download the filled DOCX for local review.'
+          : 'Complete all required template entries before generating the filled DOCX.',
       362,
       9.5,
       'plain',
@@ -1301,7 +1366,7 @@ function frameOriginalTemplatePages(fill: OriginalContractTemplateFill): PaperCo
   const rec = fill.reconciliation;
   const summary = [
     { label: 'Template', value: `${fill.templateId} (${fill.templateSha256.slice(0, 12)})` },
-    { label: 'Binding', value: fill.bindingDigest.slice(0, 12) },
+    { label: 'Binding', value: fill.bindingDigest ? fill.bindingDigest.slice(0, 12) : 'pending' },
     { label: 'Accepted revision', value: `Revision ${rec.estimateRevision}` },
     { label: 'Pretax subtotal', value: formatMoney(rec.pretaxCents) },
     { label: 'Estimated tax', value: formatMoney(rec.taxCents) },
@@ -1320,7 +1385,7 @@ function frameOriginalTemplatePages(fill: OriginalContractTemplateFill): PaperCo
     height: 792,
     title: fill.title,
     templateSha256: fill.templateSha256,
-    bindingDigest: fill.bindingDigest,
+    bindingDigest: fill.bindingDigest!,
     renderedPdfSha256: fill.renderedPdfSha256!,
     workingPreviewOnly: fill.pdfVerification !== 'none',
     pageIndex,

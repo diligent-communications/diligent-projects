@@ -57,7 +57,12 @@ import { checkDrawIssue, drawInvoiceFacts, drawInvoiceFactsFor, drawInvoiceId, f
 import { keepDrawPaper, paperProfile, stageDrawInvoicePaper, stageAcceptedProposalPaper, finishJobProposalPapers } from './paper-operations.ts';
 import { drawPaper, drawPaperFileName } from '../src/documents/draw-paper.ts';
 import type { KeptDrawPaper } from '../src/documents/paper.ts';
-import { proposalPaper, proposalPaperReadiness } from '../src/documents/proposal-paper.ts';
+import {
+  proposalAllowanceDisclosureFromWording,
+  proposalAllowanceDisclosurePaperId,
+  proposalPaper,
+  proposalPaperReadiness,
+} from '../src/documents/proposal-paper.ts';
 import { scheduleStoreFor } from './schedule-operations.ts';
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1417,7 +1422,17 @@ const acceptEstimate: OperationDefinition = {
         const acceptedJob = existing ? ownerAcceptanceJob(operationContext.store, job, existing, ownerAdjustmentCount) : job;
         const frozenPacket = freezeAcceptedEstimatePacket(acceptedJob, book, settings, acceptedAt, datedSchedule);
         const proposalSource: Packet = { ...frozenPacket, contract: null };
-        const readiness = proposalPaperReadiness({ packet: proposalSource });
+        const allowanceWording = frozenPacket.allowances?.length
+          ? billingStoreFor(operationContext.store).wording.peek(acceptedAt).papers[proposalAllowanceDisclosurePaperId]
+          : undefined;
+        if (allowanceWording?.sample) {
+          throw new DrawsRefusal('wording_is_sample', undefined, { paper: proposalAllowanceDisclosurePaperId });
+        }
+        const allowanceDisclosure = proposalAllowanceDisclosureFromWording(allowanceWording);
+        const readiness = proposalPaperReadiness({
+          packet: proposalSource,
+          ...(allowanceDisclosure ? { allowanceDisclosure } : {}),
+        });
         if (!readiness.acceptable) {
           const emptyRegularItems = frozenPacket.categories?.flatMap((category) =>
             category.items.filter((item) => !item.allowance && (item.incomplete || item.pricedTotalCents === null)),
@@ -1441,6 +1456,7 @@ const acceptEstimate: OperationDefinition = {
           date: localBusinessDate(acceptedAt),
           mode: 'accepted',
           requireAcceptedReady: true,
+          ...(allowanceDisclosure ? { allowanceDisclosure } : {}),
         });
         const proposalPaperRef = stageAcceptedProposalPaper(operationContext.store.directory, proposalDoc, jobId, acceptedAt);
         nextAcceptedPackets = [
