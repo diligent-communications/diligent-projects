@@ -6,6 +6,7 @@ import type { EstimateLockStatus } from '../draws/http-transport';
 import { readBillDocumentView } from '../draws/vendor-bills';
 import { removeStatusItem, setStatusItem } from '../shell/status';
 import { changeContract, readContractStanding, readRecordAcceptance, readSignedCopy, type ContractStanding, type InstalledContractTemplate, type RecordAcceptance } from './contract-transport';
+import type { TemplateDraftReviewNotice } from './contract-template-draft.ts';
 import type { OriginalTemplatePreviewPayload } from './preview-read';
 import { RecordSignedDialog, type UnconfirmedSigning } from './RecordSignedDialog';
 import type { RecordDraft, ShownPaper } from './record-signed-state';
@@ -66,6 +67,8 @@ export type ContractTemplateControls = {
   selectedTemplateId: string;
   selectionIssue?: { kind: 'read_failed' | 'missing' | 'unreadable'; message: string } | null;
   templatesReadError?: string | null;
+  draftReview?: TemplateDraftReviewNotice | null;
+  onAcknowledgeDraftReview?: () => void;
   onTemplateChange: (templateId: string) => void;
   templateInputs: Record<string, string>;
   onTemplateInputChange: (key: string, value: string) => void;
@@ -322,6 +325,23 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signi
           Original contract templates could not be read ({contractKeep.template.templatesReadError}). Standard composed contract remains available.
         </p>
       ) : null}
+      {!readOnlyHeld && contractKeep && !contractKeep.kept && !state?.signing && contractKeep.template?.draftReview ? (
+        <div
+          className={`alert-strip ${contractKeep.template.draftReview.kind === 'temporary_pdf_cleared' ? 'is-attention' : 'is-danger'} contract-keep-alert`}
+          role="alert"
+          data-contract-template-review={contractKeep.template.draftReview.kind}
+        >
+          <p>{contractKeep.template.draftReview.message}</p>
+          {contractKeep.template.onAcknowledgeDraftReview ? (
+            <button
+              type="button"
+              className="button"
+              disabled={contractKeep.busy}
+              onClick={contractKeep.template.onAcknowledgeDraftReview}
+            >{contractKeep.template.draftReview.actionLabel}</button>
+          ) : null}
+        </div>
+      ) : null}
       {!readOnlyHeld && contractKeep && !contractKeep.kept && !state?.signing && contractKeep.template?.selectedTemplateId && !contractKeep.template.selectionIssue ? (
         <div className="contract-template-bar" data-contract-template-controls="">
           <div className="contract-template-row">
@@ -363,7 +383,12 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signi
                   type="file"
                   accept="application/pdf,.pdf"
                   aria-label="Attach unverified working preview PDF"
-                  disabled={contractKeep.busy || !contractKeep.template.preview?.bindingDigest}
+                  disabled={
+                    contractKeep.busy
+                    || !contractKeep.template.preview?.bindingDigest
+                    || contractKeep.template.draftReview?.kind === 'acceptance_changed'
+                    || contractKeep.template.draftReview?.kind === 'template_changed'
+                  }
                   onChange={(event) => {
                     const chosen = event.currentTarget.files?.[0];
                     event.currentTarget.value = '';

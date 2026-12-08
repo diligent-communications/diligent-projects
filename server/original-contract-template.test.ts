@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -32,6 +34,7 @@ import { proposalPaperMatchesPacket } from '../src/ui/preview-read.ts';
 import { jsPDF } from 'jspdf';
 import { backupZip } from './backup.ts';
 import { createJobStore } from './job-store.ts';
+import { handleApi } from './local-api.ts';
 import { httpStatus, runOperation, type OperationAnswer } from './operations.ts';
 
 const actor = { kind: 'agent', label: 'Original template custody test' } as const;
@@ -958,4 +961,263 @@ test('runtime template load and paper.contract fail closed on repeating-row deri
     'template_pin_invalid',
     422,
   );
+});
+
+test('accepted single-rate allowance with per-line rounding difference preserves true frozen rate, rejects substitute rates and dollar fees, and writes nothing on refusals', (t) => {
+  const formPin = pinSyntheticNoticeForm(t);
+  const directory = mkdtempSync(join(tmpdir(), 'projects-alw-round-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const store = createJobStore(directory);
+  const call = (name: string, input: Record<string, unknown> = {}) =>
+    runOperation(store, name, input, actor, () => '2026-12-05T16:00:00.000Z', () => '2026-12-05');
+
+  const settings = ok<{ revision: number }>(call('billing.get_settings'));
+  ok(call('billing.update_settings', { baseRevision: settings.revision, requestId: 'biz', business: syntheticContractBusiness }));
+  const { terms, defectNotice } = syntheticContractWording;
+  ok(call('documents.load_wording', {
+    baseRevision: 1,
+    requestId: 'wording',
+    pack: {
+      schema: 'wording-pack/v1',
+      source: 'Synthetic notices pack',
+      sample: false,
+      papers: {
+        'contract.terms': { body: terms.body },
+        'contract.defect_notice': { title: defectNotice.title, citation: defectNotice.citation, body: defectNotice.body },
+      },
+    },
+  }));
+  ok(call('documents.load_form', { form: 'F625-030-000', bytesBase64: formPin.base64 }));
+  const { docxBase64, pin } = syntheticOriginalContractTemplate();
+  ok(call('documents.load_contract_template', { templateId: 'sample-remodel-contract-v1', pin, docxBase64 }));
+
+  // Invented single-rate allowance: two $100.10 lines at 15%.
+  // Estimate rounds each line ($100.10 * 1.15 = $115.115 -> $115.12) and totals $230.24 pretax;
+  // applying 15% to the aggregate base ($200.20 * 1.15) yields $230.23.
+  const jobId = 'JOB-SINGLE-RATE-ROUND';
+  const imported = ok<{ revision: number }>(call('estimate.import', {
+    jobId,
+    customerName: 'Alder Creek Sample Household',
+    siteLabel: '118 Maple Court, Sampleburg, WA',
+    estimate: {
+      defaultMarkupBps: 2000,
+      taxRateBps: 850,
+      categories: [{ categoryId: 'cat-1', code: '100', name: 'General Scope' }],
+      items: [
+        { itemId: 'itm-base', categoryId: 'cat-1', code: '100.1', name: 'Base Scope' },
+        { itemId: 'itm-alw', categoryId: 'cat-1', code: '100.2', name: 'Sample Tile Package', allowance: true },
+      ],
+      lines: [
+        { lineId: 'ln-base', itemId: 'itm-base', name: 'Base work', unit: 'LS', quantityThousandths: 1000, unitCostCents: 100_000, markupBps: null, taxable: true },
+        { lineId: 'ln-alw-1', itemId: 'itm-alw', name: 'Tile field lot A', unit: 'lot', quantityThousandths: 1000, unitCostCents: 10_010, markupBps: 1500, taxable: true, allowance: true },
+        { lineId: 'ln-alw-2', itemId: 'itm-alw', name: 'Tile field lot B', unit: 'lot', quantityThousandths: 1000, unitCostCents: 10_010, markupBps: 1500, taxable: true, allowance: true },
+      ],
+    },
+  }));
+  const accepted = ok<{ revision: number }>(call('estimate.accept', { jobId, estimateRevision: imported.revision, requestId: 'acc-round' }));
+  const lock = ok<{ packet: { digest: string } }>(call('estimate.lock_status', { jobId }));
+  const workingPdfBase64 = Buffer.from(syntheticRenderedAgreementPdf()).toString('base64');
+
+  // Probe working preview first so staged proposal finishes, then snapshot disk to prove zero writes on all preview/refusal calls.
+  const probe = ok<{
+    originalTemplate: {
+      filledDocx: null;
+      bindingDigest: null;
+      report: {
+        customerReady: boolean;
+        prefills: { key: string; suggestion: string | null }[];
+        reconciliation: {
+          allowances: {
+            directCostCents: number;
+            pretaxCents: number;
+            inferredMarkupMicroPercent: number | null;
+            markupReconciliationStatus: string;
+          }[];
+        };
+      };
+    };
+  }>(call('paper.contract', {
+    jobId,
+    preview: true,
+    templateId: 'sample-remodel-contract-v1',
+  }));
+  const diskBefore = snapshotDataDir(directory);
+
+  // Accepted Estimate totals are preserved unaltered ($200.20 direct cost, $230.24 pretax) and true frozen 15% rate is preserved.
+  assert.equal(probe.originalTemplate.report.reconciliation.allowances.length, 1);
+  const alw = probe.originalTemplate.report.reconciliation.allowances[0]!;
+  assert.equal(alw.directCostCents, 20_020);
+  assert.equal(alw.pretaxCents, 23_024);
+  assert.equal(alw.inferredMarkupMicroPercent, 15_000_000);
+  assert.equal(alw.markupReconciliationStatus, 'unambiguous');
+  assert.equal(probe.originalTemplate.report.prefills.find((p) => p.key === 'allowances.row1.markup')?.suggestion, '15%');
+
+  const baseInputs = syntheticExplicitInputs({
+    'allowances.row1.item': '100.2 Sample Tile Package',
+    'allowances.row1.scope': 'Tile lots A and B supplied by contractor',
+  });
+
+  // 1. True frozen 15% rate succeeds along paper.contract working-preview path and preserves exact $200.20 / 15% / $230.24 in filled DOCX.
+  const validPreview = ok<{
+    originalTemplate: {
+      bindingDigest: string;
+      keepEligible: false;
+      filledDocx: { sha256: string; bytesBase64: string };
+      report: { customerReady: boolean; issues: string[] };
+    };
+  }>(call('paper.contract', {
+    jobId,
+    preview: true,
+    templateId: 'sample-remodel-contract-v1',
+    templateInputs: { ...baseInputs, 'allowances.row1.markup': '15%' },
+    cancellationNoticeApplies: false,
+  }));
+  assert.equal(validPreview.originalTemplate.report.customerReady, true, validPreview.originalTemplate.report.issues.join('; '));
+  assert.match(validPreview.originalTemplate.bindingDigest, /^[0-9a-f]{64}$/);
+  assert.equal(validPreview.originalTemplate.keepEligible, false);
+  const docxBytes = Buffer.from(validPreview.originalTemplate.filledDocx.bytesBase64, 'base64');
+  const docPart = readDocxZip(docxBytes).find((part) => part.name === 'word/document.xml')!;
+  const outXml = new TextDecoder('utf-8').decode(
+    extractZipPart(docPart, { inflateRaw: (bytes, max) => new Uint8Array(inflateRawSync(bytes, max !== undefined ? { maxOutputLength: max } : undefined)) }),
+  );
+  assert.deepEqual([...outXml.matchAll(/\[\[K\d+\]\]/g)].map((m) => m[0]), ['[[K35]]', '[[K36]]']);
+  assert.match(outXml, /\$200\.20/);
+  assert.match(outXml, />15%</);
+  assert.match(outXml, /\$230\.24/);
+
+  // 2. Substitute typed rates that happen to yield $230.24 (aggregate 15.005% or per-line 15.004%) and dollar fee ($30.04) MUST be refused.
+  for (const badMarkup of ['15.005%', '15.004%', '$30.04', '$30.04 fixed markup', '0%']) {
+    const rejected = ok<{
+      readiness: { customerReady: boolean; issues: string[] };
+      originalTemplate: { filledDocx: null; bindingDigest: null };
+    }>(call('paper.contract', {
+      jobId,
+      preview: true,
+      templateId: 'sample-remodel-contract-v1',
+      templateInputs: { ...baseInputs, 'allowances.row1.markup': badMarkup },
+      cancellationNoticeApplies: false,
+    }));
+    assert.equal(rejected.readiness.customerReady, false, `Substitute markup "${badMarkup}" must not be customerReady`);
+    assert.equal(rejected.originalTemplate.filledDocx, null, `Substitute markup "${badMarkup}" must block filledDocx`);
+    assert.equal(rejected.originalTemplate.bindingDigest, null, `Substitute markup "${badMarkup}" must block bindingDigest`);
+    assert.ok(
+      rejected.readiness.issues.some((issue) => /does not match|confirm that percentage rather than substituting/i.test(issue)),
+      `Expected unapproved markup refusal for "${badMarkup}", got: ${rejected.readiness.issues.join('; ')}`,
+    );
+    // Attempting to attach a working preview PDF with a substitute rate or fee fails closed with template_fill_incomplete (422).
+    refused(
+      call('paper.contract', {
+        jobId,
+        preview: true,
+        templateId: 'sample-remodel-contract-v1',
+        templateInputs: { ...baseInputs, 'allowances.row1.markup': badMarkup },
+        cancellationNoticeApplies: false,
+        renderedAgreementPdfBase64: workingPdfBase64,
+        renderedAgreementBindingDigest: validPreview.originalTemplate.bindingDigest,
+      }),
+      'template_fill_incomplete',
+      422,
+    );
+  }
+
+  // Keep remains refused (unverified manual PDF) and zero bytes were written anywhere on disk.
+  refused(
+    call('contract.keep_paper', {
+      jobId,
+      baseRevision: accepted.revision,
+      requestId: 'keep-round-unverified',
+      estimateRevision: imported.revision,
+      packetDigest: lock.packet.digest,
+      templateId: 'sample-remodel-contract-v1',
+      templateInputs: { ...baseInputs, 'allowances.row1.markup': '15%' },
+      cancellationNoticeApplies: false,
+      renderedAgreementPdfBase64: workingPdfBase64,
+      renderedAgreementBindingDigest: validPreview.originalTemplate.bindingDigest,
+    }),
+    'rendered_agreement_pdf_unverified',
+    422,
+  );
+  assert.deepEqual(snapshotDataDir(directory), diskBefore, 'Working previews and refusals must write zero files');
+
+  // 3. Missing saved revision provenance fails closed with typed accepted_revision_unavailable (409), clear recovery guidance, and zero disk writes.
+  // While locked, an allowed rename advances the job to revision 2; removing revision 1's snapshot simulates missing revision provenance.
+  ok(call('estimate.rename_item', { jobId, baseRevision: imported.revision, requestId: 'rename-locked', itemId: 'itm-base', name: 'Base Scope Updated' }));
+  const jobsPath = join(directory, 'jobs.json');
+  const jobsDb = JSON.parse(readFileSync(jobsPath, 'utf8')) as { jobs: Record<string, { snapshots?: Record<string, unknown> }> };
+  delete jobsDb.jobs[jobId]!.snapshots?.[String(imported.revision)];
+  writeFileSync(jobsPath, `${JSON.stringify(jobsDb)}\n`);
+  const reloadedStore = createJobStore(directory);
+  const diskAfterMissingRev = snapshotDataDir(directory);
+  const missingRevErr = refused(
+    runOperation(reloadedStore, 'paper.contract', {
+      jobId,
+      preview: true,
+      templateId: 'sample-remodel-contract-v1',
+      templateInputs: { ...baseInputs, 'allowances.row1.markup': '15%' },
+      cancellationNoticeApplies: false,
+    }, actor, () => '2026-12-05T16:00:00.000Z', () => '2026-12-05'),
+    'accepted_revision_unavailable',
+    409,
+  );
+  assert.match(missingRevErr.message, /Restore|re-accept/i);
+  assert.deepEqual(snapshotDataDir(directory), diskAfterMissingRev, 'Missing provenance refusal must write zero files');
+});
+
+test('local HTTP API JSON body loads representative synthetic DOCX above Windows argv size limit cleanly', async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'projects-tpl-http-'));
+  const store = createJobStore(directory);
+  const server = createServer((request, response) => void handleApi(store, request, response));
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+
+  // Build an invented synthetic DOCX with a ~60 KB opaque non-compressible asset (>80,000 base64 chars, well past Windows 32 KB argv limit).
+  const base = syntheticOriginalContractTemplate();
+  const existingParts = readDocxZip(base.docxBytes).map((part) => ({
+    name: part.name,
+    content: extractZipPart(part, {
+      inflateRaw: (bytes, max) => new Uint8Array(inflateRawSync(bytes, max !== undefined ? { maxOutputLength: max } : undefined)),
+    }),
+  }));
+  const opaqueMedia = new Uint8Array(64_000);
+  for (let offset = 0; offset < opaqueMedia.length; offset += 32) {
+    const block = createHash('sha256').update(`synthetic-pad-${offset}`).digest();
+    opaqueMedia.set(block.subarray(0, Math.min(32, opaqueMedia.length - offset)), offset);
+  }
+  const largeDocx = createDocxZip(
+    [...existingParts, { name: 'word/media/synthetic-pad.bin', content: opaqueMedia }],
+    { deflateRaw: (bytes) => new Uint8Array(deflateRawSync(bytes)) },
+  );
+  const largeBase64 = Buffer.from(largeDocx).toString('base64');
+  assert.ok(largeBase64.length > 60_000, `Expected >60,000 base64 chars, got ${largeBase64.length}`);
+  const largePin = {
+    ...base.pin,
+    templateId: 'sample-large-http-v1',
+    templateSha256: sha(largeDocx),
+    templateByteLength: largeDocx.byteLength,
+  };
+
+  const response = await fetch(`http://127.0.0.1:${address.port}/api/operations/documents.load_contract_template`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      actor: { kind: 'agent', label: 'HTTP body size proof' },
+      input: { templateId: 'sample-large-http-v1', pin: largePin, docxBase64: largeBase64 },
+    }),
+  });
+  assert.equal(response.status, 200);
+  const body = await response.json() as {
+    ok: boolean;
+    result?: { loaded: boolean; template: { templateId: string; templateSha256: string; state: string } };
+  };
+  assert.equal(body.ok, true);
+  assert.equal(body.result?.loaded, true);
+  assert.equal(body.result?.template.templateId, 'sample-large-http-v1');
+  assert.equal(body.result?.template.templateSha256, sha(largeDocx));
+  assert.equal(body.result?.template.state, 'verified');
 });

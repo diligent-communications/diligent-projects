@@ -793,3 +793,339 @@ test('mounted PreviewScreen fails closed on mismatched allowance markup in UI an
   assert.match(keep.template!.preview?.bindingDigest ?? '', /^[0-9a-f]{64}$/);
   assert.equal(keep.canKeep, false, 'Original template working preview never enables Keep');
 });
+
+test('mounted PreviewScreen preserves template selection and typed draft across Settings navigation, reload, external re-acceptance, and template replacement without leaking across jobs or sessions', async (t) => {
+  const formPin = pinSyntheticNoticeForm(t);
+  const directory = mkdtempSync(join(tmpdir(), 'projects-orig-f1-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const store = createJobStore(directory);
+  const actor = { kind: 'agent', label: 'Mounted F1 persistence test' } as const;
+  const call = (name: string, input: Record<string, unknown> = {}) =>
+    runOperation(store, name, input, actor, () => '2026-12-05T16:00:00.000Z', () => '2026-12-05');
+
+  const settings = (call('billing.get_settings') as { result: { revision: number } }).result;
+  call('billing.update_settings', { baseRevision: settings.revision, requestId: 'biz', business: syntheticContractBusiness });
+  call('documents.load_wording', {
+    baseRevision: 1,
+    requestId: 'wording',
+    pack: {
+      schema: 'wording-pack/v1',
+      source: 'Synthetic notices',
+      sample: false,
+      papers: {
+        'contract.terms': { body: syntheticContractWording.terms.body },
+        'contract.defect_notice': {
+          title: syntheticContractWording.defectNotice.title,
+          citation: syntheticContractWording.defectNotice.citation,
+          body: syntheticContractWording.defectNotice.body,
+        },
+      },
+    },
+  });
+  call('documents.load_form', { form: 'F625-030-000', bytesBase64: formPin.base64 });
+  const { docxBase64, pin } = syntheticOriginalContractTemplate();
+  call('documents.load_contract_template', { templateId: 'sample-remodel-contract-v1', pin, docxBase64 });
+
+  function makeAcceptedJob(jobId: string, customerName: string, siteLabel: string) {
+    call('estimate.import', {
+      jobId,
+      customerName,
+      siteLabel,
+      estimate: {
+        defaultMarkupBps: 2000,
+        taxRateBps: 850,
+        categories: [{ categoryId: 'cat-1', code: '100', name: 'General Scope' }],
+        items: [{ itemId: 'itm-1', categoryId: 'cat-1', code: '100.1', name: 'Base Scope' }],
+        lines: [{ lineId: 'ln-1', itemId: 'itm-1', name: 'Base work', unit: 'LS', quantityThousandths: 1000, unitCostCents: 100_000, markupBps: null, taxable: true }],
+      },
+    });
+    call('estimate.accept', { jobId, estimateRevision: 1, requestId: `acc-${jobId}-1` });
+    const saved = store.readJob(jobId)!;
+    const record: LocalRecord = {
+      snapshot: saved.snapshot,
+      baseRevision: saved.revision,
+      pending: null,
+      conflict: null,
+      tabNotice: null,
+      saveState: 'synced',
+      documentSync: {},
+      documentLocal: {},
+      pinnedPreview: null,
+      localRevision: 1,
+      stored: true,
+      browserSaveError: false,
+      writerId: 'synthetic-tab',
+    };
+    return record;
+  }
+
+  const jobA = 'JOB-F1-TEMPLATE';
+  const jobB = 'JOB-F1-STANDARD';
+  let recordA = makeAcceptedJob(jobA, 'Alder Creek Sample Household', '118 Maple Court, Sampleburg, WA');
+  let recordB = makeAcceptedJob(jobB, 'Birch Lane Standard Household', '224 Birch Lane, Sampleburg, WA');
+
+  function makeMemoryStorage() {
+    const map = new Map<string, string>();
+    return {
+      map,
+      getItem: (key: string) => map.get(key) ?? null,
+      setItem: (key: string, value: string) => { map.set(key, value); },
+      removeItem: (key: string) => { map.delete(key); },
+    };
+  }
+
+  const sessionA = makeMemoryStorage();
+  const prevFetch = globalThis.fetch;
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const listeners = new Map<string, Set<() => void>>();
+  const fakeWindow = {
+    sessionStorage: sessionA,
+    addEventListener(type: string, fn: () => void) {
+      let set = listeners.get(type);
+      if (!set) { set = new Set(); listeners.set(type, set); }
+      set.add(fn);
+    },
+    removeEventListener(type: string, fn: () => void) { listeners.get(type)?.delete(fn); },
+    setTimeout,
+    clearTimeout,
+  };
+  (globalThis as { window?: unknown }).window = fakeWindow;
+  const calledOps: Array<{ op: string; input: Record<string, unknown> }> = [];
+  globalThis.fetch = (async (url: string | URL, init?: RequestInit) => {
+    const op = String(url).split('/api/operations/')[1] ?? '';
+    const parsed = init?.body ? JSON.parse(String(init.body)) as { input?: Record<string, unknown> } : {};
+    const opInput = parsed.input ?? {};
+    calledOps.push({ op, input: opInput });
+    const answer: OperationAnswer = call(op, opInput);
+    return new Response(JSON.stringify(answer), { status: answer.ok ? 200 : 422, headers: { 'content-type': 'application/json' } });
+  }) as typeof fetch;
+
+  const { PreviewScreen } = await vite.ssrLoadModule('/src/ui/PreviewScreen.tsx?wiring') as typeof import('./PreviewScreen.tsx');
+  const { ContractBar } = await vite.ssrLoadModule('/src/ui/ContractBar.tsx') as typeof import('./ContractBar.tsx');
+  let activeFrame = hookFrame();
+  t.after(() => {
+    activeFrame.unmount();
+    globalThis.fetch = prevFetch;
+    if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = prevWindow;
+  });
+
+  let activeRecord = recordA;
+  const refreshSavedCopy = async () => {};
+  const onViewChange = () => {};
+  const isCurrent = (candidate: LocalRecord) => candidate === activeRecord;
+  const onPin = (next: LocalRecord) => {
+    activeRecord = next;
+    if (next.snapshot.jobId === jobA) recordA = next;
+    else recordB = next;
+  };
+  const findBar = (node: ReactNode) => elements(node).find((el) => el.type === ContractBar);
+  async function settle() {
+    let tree: ReactNode = null;
+    for (let i = 0; i < 6; i += 1) {
+      tree = activeFrame.render(() => PreviewScreen({
+        record: activeRecord,
+        unsavedEdit: false,
+        loadRefreshSettled: true,
+        refreshSavedCopy,
+        isCurrent,
+        onPin,
+        view: 'contract',
+        onViewChange,
+      }));
+      activeFrame.flush();
+      await setImmediate();
+      await setImmediate();
+    }
+    return tree;
+  }
+
+  // 1. Select template on Job A, complete entries, attach working preview PDF on revision 1.
+  let tree = await settle();
+  let keep = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
+  keep.template!.onTemplateChange('sample-remodel-contract-v1');
+  tree = await settle();
+  keep = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
+  const completeInputs = syntheticZeroAllowanceInputs({ 'client.name': 'Private Draft Client A' });
+  for (const [k, v] of Object.entries(completeInputs)) keep.template!.onTemplateInputChange(k, v);
+  keep.onProjectNameChange('Maple Court Remodel Draft');
+  keep.template!.onCancellationNoticeChange(false);
+  tree = await settle();
+  keep = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
+  keep.onProjectNameCommit();
+  keep.template!.onTemplateInputsCommit();
+  tree = await settle();
+  keep = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
+  assert.ok(keep.template!.preview?.filledDocx);
+  assert.equal(keep.canKeep, false);
+
+  const pdfBytes = syntheticRenderedAgreementPdf([{ heading: 'REV 1 WORKING PDF', lines: ['Sample'] }]);
+  keep.template!.onAttachRenderedPdf({
+    name: 'rev1-preview.pdf',
+    arrayBuffer: async () => pdfBytes.buffer.slice(pdfBytes.byteOffset, pdfBytes.byteOffset + pdfBytes.byteLength),
+  } as unknown as File);
+  tree = await settle();
+  keep = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
+  assert.equal(
+    keep.template!.renderedPdfName,
+    'rev1-preview.pdf',
+    `Attach failed: ${JSON.stringify({ bindingDigest: keep.template!.preview?.bindingDigest, renderedSha: keep.template!.preview?.renderedPdfSha256, error: keep.error, previewUpdating: keep.previewUpdating, lastOps: calledOps.slice(-3).map((x) => ({ op: x.op, hasPdf: Boolean(x.input.renderedAgreementPdfBase64), projectName: x.input.projectName })) })}`,
+  );
+  assert.equal(keep.canKeep, false);
+
+  // Verify raw PDF base64 bytes are never stored in sessionStorage.
+  for (const storedValue of sessionA.map.values()) {
+    assert.equal(storedValue.includes('JVBERi0'), false, 'Raw PDF bytes must not be persisted to sessionStorage');
+  }
+
+  // 2. Simulate visiting Settings then pressing Back (unmount + remount PreviewScreen with same sessionStorage).
+  calledOps.length = 0;
+  activeFrame.unmount();
+  activeFrame = hookFrame();
+  tree = await settle();
+  keep = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
+  assert.equal(keep.template!.selectedTemplateId, 'sample-remodel-contract-v1', 'Settings->Back must preserve selected template');
+  assert.equal(keep.template!.templateInputs['client.name'], 'Private Draft Client A', 'Settings->Back must preserve typed entries');
+  assert.equal(keep.projectName, 'Maple Court Remodel Draft', 'Settings->Back must preserve edited project name');
+  assert.equal(keep.template!.cancellationNoticeApplies, false, 'Settings->Back must preserve cancellation choice');
+  assert.equal(keep.canKeep, false, 'Settings->Back must not silently enable Standard Keep');
+  assert.equal(keep.template!.renderedPdfName, null, 'Temporary PDF bytes are not reused after unmount/reload');
+  assert.equal(keep.template!.draftReview?.kind, 'temporary_pdf_cleared');
+  assert.equal(
+    calledOps.some((entry) => entry.op === 'paper.contract' && !entry.input.templateId),
+    false,
+    'Must not silently fetch Standard contract on Settings->Back restore',
+  );
+
+  // 3. Re-attach working PDF, then externally unlock + edit + re-accept Job A (revision 1 -> revision 2) and trigger focus!
+  keep.template!.onAttachRenderedPdf({
+    name: 'rev1-again.pdf',
+    arrayBuffer: async () => pdfBytes.buffer.slice(pdfBytes.byteOffset, pdfBytes.byteOffset + pdfBytes.byteLength),
+  } as unknown as File);
+  tree = await settle();
+  keep = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
+  assert.equal(keep.template!.renderedPdfName, 'rev1-again.pdf');
+
+  // External unlock -> quantity change -> re-accept at revision 2.
+  const lock1 = (call('estimate.lock_status', { jobId: jobA }) as { result: { drawRevision: number } }).result;
+  call('estimate.unlock', { jobId: jobA, baseRevision: lock1.drawRevision, requestId: 'unlock-1', reason: 'Update scope' });
+  const qRev = (call('estimate.set_quantity', { jobId: jobA, baseRevision: 1, requestId: 'qty-2', lineId: 'ln-1', quantity: 2 }) as { result: { revision: number } }).result.revision;
+  call('estimate.accept', { jobId: jobA, estimateRevision: qRev, requestId: 'acc-2' });
+  const savedAfter = store.readJob(jobA)!;
+  recordA = { ...recordA, snapshot: savedAfter.snapshot, baseRevision: savedAfter.revision };
+  activeRecord = recordA;
+
+  calledOps.length = 0;
+  for (const fn of listeners.get('focus') ?? []) fn();
+  tree = await settle();
+  keep = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
+
+  // F1 core check: re-acceptance MUST keep original template selected, preserve typed entries, clear stale PDF, show review notice, and NOT enable Standard Keep!
+  assert.equal(keep.template!.selectedTemplateId, 'sample-remodel-contract-v1', 'Re-acceptance must not fall back to Standard');
+  assert.equal(keep.template!.templateInputs['client.name'], 'Private Draft Client A', 'Re-acceptance must preserve typed entries');
+  assert.equal(keep.template!.renderedPdfName, null, 'Re-acceptance must invalidate stale attached PDF');
+  assert.equal(keep.canKeep, false, 'Re-acceptance must not enable Standard Keep');
+  assert.equal(keep.template!.draftReview?.kind, 'acceptance_changed');
+  assert.match(keep.template!.draftReview?.message ?? '', /revision 1 to revision 2/i);
+  assert.equal(
+    calledOps.some((entry) => entry.op === 'paper.contract' && !entry.input.templateId),
+    false,
+    'Re-acceptance must not silently fetch Standard composed contract',
+  );
+  assert.equal(
+    calledOps.some((entry) => entry.op === 'paper.contract' && Boolean(entry.input.renderedAgreementPdfBase64)),
+    false,
+    'Re-acceptance must not resend stale PDF bytes to server',
+  );
+
+  // Verify ContractBar renders the acceptance_changed review banner and disables preview PDF attachment until reviewed.
+  const reviewBarHtml = renderToStaticMarkup(createElement(ContractBar, {
+    jobId: jobA,
+    refreshKey: 1,
+    locked: true,
+    acceptedRevision: 2,
+    signingLock: null,
+    paper: null,
+    verifiedPaper: null,
+    draft: null,
+    setDraft: () => {},
+    contractKeep: keep,
+  }));
+  assert.match(reviewBarHtml, /data-contract-template-review="acceptance_changed"/);
+  assert.match(reviewBarHtml, /Mark reviewed/);
+
+  // 4. Reload after re-acceptance STILL keeps selection, typed entries, review notice, and Keep disabled.
+  activeFrame.unmount();
+  activeFrame = hookFrame();
+  tree = await settle();
+  keep = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
+  assert.equal(keep.template!.selectedTemplateId, 'sample-remodel-contract-v1');
+  assert.equal(keep.template!.templateInputs['client.name'], 'Private Draft Client A');
+  assert.equal(keep.template!.draftReview?.kind, 'acceptance_changed');
+  assert.equal(keep.canKeep, false);
+
+  // Attempting to attach a working PDF before acknowledging review is refused client-side (no stale reuse).
+  keep.template!.onAttachRenderedPdf({
+    name: 'unreviewed.pdf',
+    arrayBuffer: async () => pdfBytes.buffer.slice(pdfBytes.byteOffset, pdfBytes.byteOffset + pdfBytes.byteLength),
+  } as unknown as File);
+  tree = await settle();
+  keep = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
+  assert.equal(keep.template!.renderedPdfName, null, 'Must not attach working PDF while acceptance_changed review is unacknowledged');
+
+  // Acknowledging review clears the acceptance_changed notice while keeping template selected & Keep disabled.
+  keep.template!.onAcknowledgeDraftReview!();
+  tree = await settle();
+  keep = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
+  assert.equal(keep.template!.draftReview, null);
+  assert.equal(keep.canKeep, false);
+
+  // 5. Replacing the installed template under the same ID (new pinDigest) invalidates binding/PDF and flags template_changed review!
+  const updatedPin = { ...pin, title: 'Sample Remodel Work Contract v2' };
+  call('documents.load_contract_template', { templateId: 'sample-remodel-contract-v1', pin: updatedPin, docxBase64 });
+  for (const fn of listeners.get('focus') ?? []) fn();
+  tree = await settle();
+  const keepAfterReplace = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
+  assert.equal(keepAfterReplace.template!.selectedTemplateId, 'sample-remodel-contract-v1');
+  assert.equal(keepAfterReplace.template!.templateInputs['client.name'], 'Private Draft Client A');
+  assert.equal(keepAfterReplace.template!.draftReview?.kind, 'template_changed');
+  assert.equal(keepAfterReplace.canKeep, false);
+
+  // Explicit switch to Standard enables Keep on Job A only after operator chooses Standard; switching back preserves entries.
+  keepAfterReplace.template!.onTemplateChange('');
+  tree = await settle();
+  keep = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
+  assert.equal(keep.template!.selectedTemplateId, '');
+  assert.equal(keep.canKeep, true, 'Explicit switch to Standard enables Standard Keep');
+  keep.template!.onTemplateChange('sample-remodel-contract-v1');
+  tree = await settle();
+  keep = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
+  assert.equal(keep.template!.templateInputs['client.name'], 'Private Draft Client A');
+  assert.equal(keep.canKeep, false);
+
+  // 6. Cross-job isolation: opening Job B in the same session sees ZERO private draft data from Job A and remains Standard-keepable!
+  activeRecord = recordB;
+  calledOps.length = 0;
+  tree = await settle();
+  const keepB = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
+  assert.equal(keepB.template!.selectedTemplateId, '', 'Ordinary Standard job must not inherit another job template selection');
+  assert.deepEqual(keepB.template!.templateInputs, {}, 'Private typed inputs must not leak across jobs');
+  assert.equal(keepB.canKeep, true, 'Ordinary Standard-only job remains keepable');
+
+  // Keeping Job B as a Standard contract leaves the kept contract unaffected by any template drafts!
+  keepB.onKeep();
+  tree = await settle();
+  const keptBarB = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
+  assert.equal(keptBarB.kept, true, 'Ordinary Standard job keeps normally');
+  assert.equal(keptBarB.verified, true);
+
+  // 7. Cross-session isolation: opening Job A in a brand-new browser session (fresh empty sessionStorage) leaks ZERO private draft data!
+  fakeWindow.sessionStorage = makeMemoryStorage();
+  activeRecord = recordA;
+  activeFrame.unmount();
+  activeFrame = hookFrame();
+  tree = await settle();
+  const keepNewSession = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
+  assert.equal(keepNewSession.template!.selectedTemplateId, '', 'New browser session must not leak prior session draft');
+  assert.deepEqual(keepNewSession.template!.templateInputs, {}, 'New browser session must not leak prior typed inputs');
+});

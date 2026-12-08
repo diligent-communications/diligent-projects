@@ -17,6 +17,16 @@ import {
   type ContractStanding,
   type InstalledContractTemplate,
 } from './contract-transport';
+import {
+  browserContractTemplateDraftStorage,
+  contractTemplateDraftReview,
+  createContractTemplateDraftEntry,
+  emptyContractTemplateJobDraft,
+  loadContractTemplateJobDraft,
+  saveContractTemplateJobDraft,
+  type ContractTemplateDraftStorage,
+  type ContractTemplateJobDraft,
+} from './contract-template-draft.ts';
 import { OwnerContractFacts } from '../draws/OwnerItemAdjustment.tsx';
 import { PacketPreview, type PacketView } from './PacketPreview';
 import { fetchPreviewPin, previewPacketDigest, previewPacketMatches, previewPinStep } from './preview-pin';
@@ -37,6 +47,7 @@ type PreviewProps = {
   onViewChange: (view: PacketView) => void;
   onDownloadProposal?: (file: EstimatePaperPreviewFile) => void;
   onDownloadContract?: (file: ContractPaperPreviewFile) => void;
+  templateDraftStorage?: ContractTemplateDraftStorage;
 };
 
 /** Explicit composition refusals that fall back to the existing packet view and signing flow when no contract PDF is kept. */
@@ -137,9 +148,11 @@ export function templatePreviewQueryKey(input: {
 }
 
 export function PreviewScreen({
-  record, unsavedEdit, loadRefreshSettled, refreshSavedCopy, isCurrent, onPin, view, onViewChange, onDownloadProposal, onDownloadContract,
+  record, unsavedEdit, loadRefreshSettled, refreshSavedCopy, isCurrent, onPin, view, onViewChange, onDownloadProposal, onDownloadContract, templateDraftStorage,
 }: PreviewProps) {
   const jobId = record.snapshot.jobId;
+  const [fallbackDraftStorage] = useState<ContractTemplateDraftStorage>(() => browserContractTemplateDraftStorage());
+  const draftStorage = templateDraftStorage ?? fallbackDraftStorage;
   const [visit, setVisit] = useState<{
     jobId: string;
     lock: EstimateLockStatus | null;
@@ -197,10 +210,21 @@ export function PreviewScreen({
     | { ok: false; message: string }
     | null
   >(null);
-  const [selectedTemplate, setSelectedTemplate] = useState<{ key: string; templateId: string } | null>(null);
-  const [templateInputsByDraft, setTemplateInputsByDraft] = useState<Record<string, Record<string, string>>>({});
-  const [committedTemplateInputsByDraft, setCommittedTemplateInputsByDraft] = useState<Record<string, Record<string, string>>>({});
-  const [cancellationChoiceByDraft, setCancellationChoiceByDraft] = useState<Record<string, boolean | null>>({});
+  const [jobDraft, setJobDraft] = useState<ContractTemplateJobDraft | null>(() => loadContractTemplateJobDraft(draftStorage, jobId));
+  const jobDraftRef = useRef<ContractTemplateJobDraft | null>(jobDraft);
+  const [committedInputsState, setCommittedInputsState] = useState<{
+    jobId: string;
+    templateId: string;
+    inputs: Record<string, string>;
+  } | null>(() => {
+    const initialTemplateId = jobDraft?.selectedTemplateId ?? '';
+    if (!initialTemplateId) return null;
+    return {
+      jobId,
+      templateId: initialTemplateId,
+      inputs: { ...(jobDraft?.templates[initialTemplateId]?.templateInputs ?? {}) },
+    };
+  });
   const [renderedPdf, setRenderedPdf] = useState<{
     key: string;
     identityKey: string;
@@ -212,7 +236,23 @@ export function PreviewScreen({
   const latestAttachmentIdentityRef = useRef<string>('');
   const { baseRevision, snapshot } = record;
 
-  useEffect(() => { setRecordDraft(null); }, [jobId]);
+  useEffect(() => {
+    setRecordDraft(null);
+    setRenderedPdf(null);
+    setProjectNameEdit(null);
+    setPreviewProjectName(null);
+    setKeepError(null);
+    keepRequestRef.current = null;
+    const loaded = loadContractTemplateJobDraft(draftStorage, jobId);
+    jobDraftRef.current = loaded;
+    setJobDraft(loaded);
+    const restoredTemplateId = loaded?.selectedTemplateId ?? '';
+    setCommittedInputsState(
+      restoredTemplateId
+        ? { jobId, templateId: restoredTemplateId, inputs: { ...(loaded?.templates[restoredTemplateId]?.templateInputs ?? {}) } }
+        : null,
+    );
+  }, [jobId, draftStorage]);
 
   useEffect(() => {
     const onFocus = () => setFocus((count) => count + 1);
@@ -292,25 +332,41 @@ export function PreviewScreen({
   const standingReadyForUnkeptDraft = keptContract || (contractStandingChecked && Boolean(contractStanding));
   const standingUnavailableForUnkeptDraft = composedContract && !keptContract && contractStandingChecked && !contractStanding;
   const acceptanceKey = `${jobId}:${revision ?? ''}:${expectedDigest ?? ''}`;
+  const lockedAcceptanceKey = lock?.locked && revision !== null && expectedDigest ? acceptanceKey : null;
+  const activeJobDraft = jobDraft && jobDraft.jobId === jobId ? jobDraft : loadContractTemplateJobDraft(draftStorage, jobId);
+  if (jobDraftRef.current?.jobId !== jobId) {
+    jobDraftRef.current = activeJobDraft;
+  }
+  const requestedTemplateId = !keptContract ? (activeJobDraft?.selectedTemplateId ?? '') : '';
+  const activeTemplateEntry = requestedTemplateId ? (activeJobDraft?.templates[requestedTemplateId] ?? null) : null;
   const defaultProjectName = lock?.packet?.siteLabel?.trim() || pinned?.packet?.siteLabel?.trim() || snapshot.siteLabel.trim();
-  const currentProjectName = projectNameEdit?.key === acceptanceKey ? projectNameEdit.value : defaultProjectName;
-  const activePreviewProjectName = previewProjectName?.key === acceptanceKey ? previewProjectName.value : defaultProjectName;
+  const savedTemplateProjectName = activeTemplateEntry?.projectName ?? null;
+  const currentProjectName = requestedTemplateId
+    ? (savedTemplateProjectName ?? defaultProjectName)
+    : (projectNameEdit?.key === acceptanceKey ? projectNameEdit.value : defaultProjectName);
+  const activePreviewProjectName = previewProjectName?.key === acceptanceKey
+    ? previewProjectName.value
+    : (requestedTemplateId ? (savedTemplateProjectName ?? defaultProjectName) : defaultProjectName);
   const installedTemplates = templatesState?.ok ? templatesState.templates : [];
   const verifiedTemplates = installedTemplates.filter((item) => item.state === 'verified');
-  const requestedTemplateId = selectedTemplate?.key === acceptanceKey ? selectedTemplate.templateId : '';
+  const templateLoading = Boolean(requestedTemplateId && templatesState === null && !currentVisit?.contractStandingChecked);
   const templateResolution = resolveTemplateSelection(requestedTemplateId, templatesState);
   const templateBlocked = templateResolution.kind === 'read_failed'
     || templateResolution.kind === 'missing'
     || templateResolution.kind === 'unreadable';
+  const visibleSelectionIssue = !templateLoading && templateBlocked
+    ? { kind: templateResolution.kind, message: templateResolution.message }
+    : null;
   const activeTemplateRecord = templateResolution.kind === 'selected' ? templateResolution.template : null;
   const activeTemplateId = activeTemplateRecord?.templateId ?? '';
   const activeTemplatePinDigest = activeTemplateRecord?.pinDigest ?? '';
-  const templateDraftKey = requestedTemplateId ? `${acceptanceKey}::${requestedTemplateId}` : '';
-  const currentTemplateInputs = templateDraftKey ? (templateInputsByDraft[templateDraftKey] ?? {}) : {};
-  const activeTemplateInputs = templateDraftKey ? (committedTemplateInputsByDraft[templateDraftKey] ?? {}) : {};
-  const activeCancellationApplies = templateDraftKey && Object.hasOwn(cancellationChoiceByDraft, templateDraftKey)
-    ? cancellationChoiceByDraft[templateDraftKey]!
-    : null;
+  const currentTemplateInputs = activeTemplateEntry?.templateInputs ?? {};
+  const activeTemplateInputs = requestedTemplateId
+    ? (committedInputsState && committedInputsState.jobId === jobId && committedInputsState.templateId === requestedTemplateId
+        ? committedInputsState.inputs
+        : currentTemplateInputs)
+    : {};
+  const activeCancellationApplies = activeTemplateEntry?.cancellationNoticeApplies ?? null;
   const currentTemplateIdentityKey = activeTemplateId
     ? templateAttachmentIdentityKey({
         acceptanceKey,
@@ -325,13 +381,25 @@ export function PreviewScreen({
   const currentServerBindingDigest = contractPaperState?.acceptanceKey === acceptanceKey
     ? (contractPaperState.file?.originalTemplate?.bindingDigest ?? null)
     : null;
-  const activeRenderedPdf = renderedPdf
+  const rawActiveRenderedPdf = renderedPdf
     && !templateBlocked
+    && !templateLoading
     && renderedPdf.key === acceptanceKey
     && renderedPdf.identityKey === currentTemplateIdentityKey
     && (!currentServerBindingDigest || renderedPdf.bindingDigest === currentServerBindingDigest)
     ? renderedPdf
     : null;
+  const draftReview = composedContract && !keptContract && requestedTemplateId
+    ? contractTemplateDraftReview({
+        entry: activeTemplateEntry,
+        currentAcceptanceKey: lockedAcceptanceKey,
+        currentRevision: revision,
+        activeTemplate: activeTemplateRecord,
+        hasActiveRenderedPdf: Boolean(rawActiveRenderedPdf),
+      })
+    : null;
+  const draftNeedsReviewConfirmation = draftReview?.kind === 'acceptance_changed' || draftReview?.kind === 'template_changed';
+  const activeRenderedPdf = draftNeedsReviewConfirmation ? null : rawActiveRenderedPdf;
   const templateQueryKey = activeTemplateId
     ? templatePreviewQueryKey({
         templateId: activeTemplateId,
@@ -344,11 +412,23 @@ export function PreviewScreen({
     : '';
   const checked = attempt?.key === currentVisit?.key && attempt?.revision === revision && (!needProposalPaper || attempt.proposalChecked);
 
+  function mutateJobDraft(updater: (previous: ContractTemplateJobDraft) => ContractTemplateJobDraft) {
+    const base = jobDraftRef.current && jobDraftRef.current.jobId === jobId
+      ? jobDraftRef.current
+      : (loadContractTemplateJobDraft(draftStorage, jobId) ?? emptyContractTemplateJobDraft(jobId));
+    const next = updater(base);
+    jobDraftRef.current = next;
+    setJobDraft(next);
+    saveContractTemplateJobDraft(draftStorage, next);
+  }
+
   useEffect(() => {
     if (
       renderedPdf
       && (
         templateBlocked
+        || templateLoading
+        || draftNeedsReviewConfirmation
         || renderedPdf.key !== acceptanceKey
         || renderedPdf.identityKey !== currentTemplateIdentityKey
         || (currentServerBindingDigest !== null && renderedPdf.bindingDigest !== currentServerBindingDigest)
@@ -356,7 +436,7 @@ export function PreviewScreen({
     ) {
       setRenderedPdf(null);
     }
-  }, [renderedPdf, templateBlocked, acceptanceKey, currentTemplateIdentityKey, currentServerBindingDigest]);
+  }, [renderedPdf, templateBlocked, templateLoading, draftNeedsReviewConfirmation, acceptanceKey, currentTemplateIdentityKey, currentServerBindingDigest]);
 
   useEffect(() => {
     if (!composedContract || keptContract) return;
@@ -393,7 +473,7 @@ export function PreviewScreen({
   );
 
   useEffect(() => {
-    if (!composedContract || !standingReadyForUnkeptDraft || !currentVisit || !visitSettled || revision === null || !expectedDigest || !expectedKeptSha || (!keptContract && templateBlocked) || contractChecked) return;
+    if (!composedContract || !standingReadyForUnkeptDraft || !currentVisit || !visitSettled || revision === null || !expectedDigest || !expectedKeptSha || (!keptContract && (templateBlocked || templateLoading)) || contractChecked) return;
     let live = true;
     const requestedProjectName = requestedPreviewKey;
     const input = keptContract
@@ -595,11 +675,11 @@ export function PreviewScreen({
   const contractPaperError = useComposedContract
     ? (standingUnavailableForUnkeptDraft
         ? 'Preview needs the local API.'
-        : !keptContract && templateBlocked
-          ? templateResolution.message
+        : !keptContract && visibleSelectionIssue
+          ? visibleSelectionIssue.message
           : contractChecked ? contractPaperState?.error ?? null : null)
     : null;
-  const contractPreviewUpdating = useComposedContract && !keptContract && !templateBlocked && (
+  const contractPreviewUpdating = useComposedContract && !keptContract && !templateBlocked && !templateLoading && (
     currentProjectName !== activePreviewProjectName || (!contractChecked && !!displayedContractPaper)
   );
   const activeKeepError = keepError?.key === acceptanceKey ? keepError : null;
@@ -607,6 +687,7 @@ export function PreviewScreen({
     useComposedContract
     && !keptContract
     && !templateBlocked
+    && !templateLoading
     && !requestedTemplateId
     && standingReadyForUnkeptDraft
     && visitSettled
@@ -666,6 +747,10 @@ export function PreviewScreen({
     }
     keepRequestRef.current = null;
     setKeepError(null);
+    draftStorage.remove(jobId);
+    jobDraftRef.current = null;
+    setJobDraft(null);
+    setCommittedInputsState(null);
     setFocus((count) => count + 1);
   }
 
@@ -684,54 +769,175 @@ export function PreviewScreen({
       setKeepError(null);
       keepRequestRef.current = null;
       setRenderedPdf(null);
-      setProjectNameEdit({ key: acceptanceKey, value });
+      if (requestedTemplateId) {
+        mutateJobDraft((previous) => {
+          const existing = previous.templates[requestedTemplateId] ?? createContractTemplateDraftEntry({
+            templateId: requestedTemplateId,
+            acceptanceKey: lockedAcceptanceKey,
+            estimateRevision: revision,
+            packetDigest: expectedDigest ?? null,
+            pinDigest: activeTemplateRecord?.pinDigest ?? null,
+          });
+          return {
+            ...previous,
+            templates: {
+              ...previous.templates,
+              [requestedTemplateId]: {
+                ...existing,
+                projectName: value,
+                hadAttachedPdf: false,
+                lastAttachedPdfName: null,
+              },
+            },
+          };
+        });
+      } else {
+        setProjectNameEdit({ key: acceptanceKey, value });
+      }
     },
     onProjectNameCommit: commitProjectName,
     onKeep() { void handleKeepContract(); },
     template: (verifiedTemplates.length > 0 || Boolean(requestedTemplateId) || templatesState?.ok === false) ? {
       templates: verifiedTemplates,
       selectedTemplateId: requestedTemplateId,
-      selectionIssue: templateBlocked ? { kind: templateResolution.kind, message: templateResolution.message } : null,
+      selectionIssue: visibleSelectionIssue,
       templatesReadError: templatesState?.ok === false ? templatesState.message : null,
+      draftReview,
+      onAcknowledgeDraftReview() {
+        if (!requestedTemplateId) return;
+        mutateJobDraft((previous) => {
+          const existing = previous.templates[requestedTemplateId];
+          if (!existing) return previous;
+          return {
+            ...previous,
+            templates: {
+              ...previous.templates,
+              [requestedTemplateId]: {
+                ...existing,
+                acceptanceKey: lockedAcceptanceKey ?? existing.acceptanceKey,
+                estimateRevision: revision ?? existing.estimateRevision,
+                packetDigest: expectedDigest ?? existing.packetDigest,
+                pinDigest: activeTemplateRecord?.pinDigest ?? existing.pinDigest,
+                hadAttachedPdf: false,
+                lastAttachedPdfName: null,
+              },
+            },
+          };
+        });
+      },
       onTemplateChange(templateId: string) {
         setKeepError(null);
         keepRequestRef.current = null;
         setRenderedPdf(null);
-        setSelectedTemplate({ key: acceptanceKey, templateId });
+        const chosenRecord = verifiedTemplates.find((item) => item.templateId === templateId) ?? null;
+        mutateJobDraft((previous) => {
+          if (!templateId) {
+            return { ...previous, selectedTemplateId: '' };
+          }
+          const existing = previous.templates[templateId];
+          const nextEntry = existing
+            ? {
+                ...existing,
+                ...(existing.acceptanceKey === null && lockedAcceptanceKey !== null
+                  ? {
+                      acceptanceKey: lockedAcceptanceKey,
+                      estimateRevision: revision,
+                      packetDigest: expectedDigest ?? null,
+                    }
+                  : {}),
+                ...(existing.pinDigest === null && chosenRecord
+                  ? { pinDigest: chosenRecord.pinDigest }
+                  : {}),
+              }
+            : createContractTemplateDraftEntry({
+                templateId,
+                acceptanceKey: lockedAcceptanceKey,
+                estimateRevision: revision,
+                packetDigest: expectedDigest ?? null,
+                pinDigest: chosenRecord?.pinDigest ?? null,
+              });
+          return {
+            ...previous,
+            selectedTemplateId: templateId,
+            templates: { ...previous.templates, [templateId]: nextEntry },
+          };
+        });
+        if (templateId) {
+          const nextInputs = jobDraftRef.current?.templates[templateId]?.templateInputs ?? {};
+          setCommittedInputsState({ jobId, templateId, inputs: { ...nextInputs } });
+        } else {
+          setCommittedInputsState(null);
+        }
       },
       templateInputs: currentTemplateInputs,
       onTemplateInputChange(key: string, value: string) {
-        if (!templateDraftKey) return;
+        if (!requestedTemplateId) return;
         setKeepError(null);
         keepRequestRef.current = null;
         setRenderedPdf(null);
-        setTemplateInputsByDraft((previous) => ({
-          ...previous,
-          [templateDraftKey]: { ...(previous[templateDraftKey] ?? {}), [key]: value },
-        }));
+        mutateJobDraft((previous) => {
+          const existing = previous.templates[requestedTemplateId] ?? createContractTemplateDraftEntry({
+            templateId: requestedTemplateId,
+            acceptanceKey: lockedAcceptanceKey,
+            estimateRevision: revision,
+            packetDigest: expectedDigest ?? null,
+            pinDigest: activeTemplateRecord?.pinDigest ?? null,
+          });
+          return {
+            ...previous,
+            templates: {
+              ...previous.templates,
+              [requestedTemplateId]: {
+                ...existing,
+                templateInputs: { ...existing.templateInputs, [key]: value },
+                hadAttachedPdf: false,
+                lastAttachedPdfName: null,
+              },
+            },
+          };
+        });
       },
       onTemplateInputsCommit() {
-        if (!templateDraftKey) return;
-        setCommittedTemplateInputsByDraft((previous) => ({
-          ...previous,
-          [templateDraftKey]: currentTemplateInputs,
-        }));
+        if (!requestedTemplateId) return;
+        const latestInputs = jobDraftRef.current?.templates[requestedTemplateId]?.templateInputs ?? currentTemplateInputs;
+        setCommittedInputsState({ jobId, templateId: requestedTemplateId, inputs: { ...latestInputs } });
       },
       cancellationNoticeApplies: activeCancellationApplies,
       onCancellationNoticeChange(value: boolean | null) {
-        if (!templateDraftKey) return;
+        if (!requestedTemplateId) return;
         setKeepError(null);
         keepRequestRef.current = null;
         setRenderedPdf(null);
-        setCancellationChoiceByDraft((previous) => ({ ...previous, [templateDraftKey]: value }));
+        mutateJobDraft((previous) => {
+          const existing = previous.templates[requestedTemplateId] ?? createContractTemplateDraftEntry({
+            templateId: requestedTemplateId,
+            acceptanceKey: lockedAcceptanceKey,
+            estimateRevision: revision,
+            packetDigest: expectedDigest ?? null,
+            pinDigest: activeTemplateRecord?.pinDigest ?? null,
+          });
+          return {
+            ...previous,
+            templates: {
+              ...previous.templates,
+              [requestedTemplateId]: {
+                ...existing,
+                cancellationNoticeApplies: value,
+                hadAttachedPdf: false,
+                lastAttachedPdfName: null,
+              },
+            },
+          };
+        });
       },
       renderedPdfName: activeRenderedPdf?.name ?? null,
       renderedPdfPageCount: displayedContractPaper?.originalTemplate?.renderedPageCount ?? 0,
       onAttachRenderedPdf(file: File) {
         const bindingDigest = verifiedContractPaper?.originalTemplate?.bindingDigest;
-        if (!bindingDigest || !currentTemplateIdentityKey || templateBlocked) return;
+        if (!bindingDigest || !currentTemplateIdentityKey || templateBlocked || templateLoading || draftNeedsReviewConfirmation || !requestedTemplateId) return;
         const expectedIdentityKey = currentTemplateIdentityKey;
         const expectedAcceptanceKey = acceptanceKey;
+        const attachTemplateId = requestedTemplateId;
         setKeepError(null);
         keepRequestRef.current = null;
         void file.arrayBuffer().then((buffer) => {
@@ -745,12 +951,44 @@ export function PreviewScreen({
             name: file.name,
             base64: bytesToBase64(bytes),
           });
+          mutateJobDraft((previous) => {
+            const existing = previous.templates[attachTemplateId];
+            if (!existing) return previous;
+            return {
+              ...previous,
+              templates: {
+                ...previous.templates,
+                [attachTemplateId]: {
+                  ...existing,
+                  hadAttachedPdf: true,
+                  lastAttachedPdfName: file.name,
+                },
+              },
+            };
+          });
         });
       },
       onClearRenderedPdf() {
         setKeepError(null);
         keepRequestRef.current = null;
         setRenderedPdf(null);
+        if (requestedTemplateId) {
+          mutateJobDraft((previous) => {
+            const existing = previous.templates[requestedTemplateId];
+            if (!existing || (!existing.hadAttachedPdf && existing.lastAttachedPdfName === null)) return previous;
+            return {
+              ...previous,
+              templates: {
+                ...previous.templates,
+                [requestedTemplateId]: {
+                  ...existing,
+                  hadAttachedPdf: false,
+                  lastAttachedPdfName: null,
+                },
+              },
+            };
+          });
+        }
       },
       onDownloadFilledDocx() {
         const docx = displayedContractPaper?.originalTemplate?.filledDocx;

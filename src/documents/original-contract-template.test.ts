@@ -842,7 +842,8 @@ test('allowance markup reconciliation rejects blended inference, tax-inclusive m
   assert.match(outXml, /\$802\.00/);
   assert.match(outXml, /\$932\.34/);
 
-  // Single-rate rounding mismatch ($0.03 + $0.03 at 15% => per-line $0.06, combined $0.06 * 1.15 = $0.07) fails closed.
+  // Single-rate per-line rounding edge ($0.03 + $0.03 at 15% => per-line $0.03 + $0.03 = $0.06, aggregate $0.06 * 1.15 = $0.07):
+  // preserves true frozen 15% via Estimate line pricing/rounding and rejects substitute 0% or $0.00 fee.
   const roundBase = buildSyntheticEstimate({ categoriesCount: 2, allowancesCount: 0 });
   const roundDraft = readEstimateDraft(roundBase.snapshot.draft!);
   roundDraft.items.push({ itemId: 'alw-round', categoryId: 'cat-1', code: '905', name: 'Rounding Edge Allowance', allowance: true });
@@ -875,9 +876,198 @@ test('allowance markup reconciliation rejects blended inference, tax-inclusive m
     requireAcceptedReady: true,
   });
   const roundRec = reconcileOriginalTemplateMoney(roundAccepted, roundSnap, roundProposal);
-  assert.equal(roundRec.allowances[0]!.inferredMarkupMicroPercent, null);
-  assert.equal(roundRec.allowances[0]!.markupReconciliationStatus, 'rounding_mismatch');
-  assert.equal(parseAndVerifyAllowanceMarkupBasis('15%', roundRec.allowances[0]!).ok, false);
+  assert.equal(roundRec.allowances[0]!.inferredMarkupMicroPercent, 15_000_000);
+  assert.equal(roundRec.allowances[0]!.markupReconciliationStatus, 'unambiguous');
+  assert.equal(roundRec.allowances[0]!.pricingBasis, 'per_line');
+  assert.equal(parseAndVerifyAllowanceMarkupBasis('15%', roundRec.allowances[0]!).ok, true);
+  const subZero = parseAndVerifyAllowanceMarkupBasis('0%', roundRec.allowances[0]!);
+  assert.equal(subZero.ok, false);
+  if (!subZero.ok) assert.equal(subZero.reason, 'unapproved_markup');
+  const subFee = parseAndVerifyAllowanceMarkupBasis('$0.00', roundRec.allowances[0]!);
+  assert.equal(subFee.ok, false);
+  if (!subFee.ok) assert.equal(subFee.reason, 'unapproved_markup');
+});
+
+test('single-rate allowance reconciliation reuses Estimate line and grouped rounding, rejects substitute rates/fees, and fails closed on missing provenance or 1-cent tamper', () => {
+  const { docxBytes, pin } = syntheticOriginalContractTemplate();
+  const base = buildSyntheticEstimate({ categoriesCount: 2, allowancesCount: 0 });
+  const draft = readEstimateDraft(base.snapshot.draft!);
+
+  // 1. Ungrouped single-rate allowance: two $100.10 lines at 15% => per-line $115.12 + $115.12 = $230.24 vs aggregate $230.23.
+  // 2. Grouped single-rate allowance: two 1.5 x $100.01 lines at 15% => direct $300.04, grouped pretax $345.03 vs aggregate $345.05.
+  draft.items.push(
+    { itemId: 'alw-per-line', categoryId: 'cat-1', code: '910', name: 'Per-Line Rounded Allowance', allowance: true },
+    { itemId: 'alw-grouped', categoryId: 'cat-2', code: '911', name: 'Grouped Fractional Allowance', allowance: true, grouped: true },
+  );
+  draft.lines.push(
+    { lineId: 'l-pl-1', categoryId: 'cat-1', itemId: 'alw-per-line', name: 'Lot A', unit: 'lot', quantityThousandths: 1000, unitCostCents: 10_010, markupBps: 1500, taxable: true, note: '', manualCostCents: null, link: 'calculated', allowance: true },
+    { lineId: 'l-pl-2', categoryId: 'cat-1', itemId: 'alw-per-line', name: 'Lot B', unit: 'lot', quantityThousandths: 1000, unitCostCents: 10_010, markupBps: 1500, taxable: true, note: '', manualCostCents: null, link: 'calculated', allowance: true },
+    { lineId: 'l-gr-1', categoryId: 'cat-2', itemId: 'alw-grouped', name: 'Panel A', unit: 'ea', quantityThousandths: 1500, unitCostCents: 10_001, markupBps: 1500, taxable: true, note: '', manualCostCents: null, link: 'calculated', allowance: true },
+    { lineId: 'l-gr-2', categoryId: 'cat-2', itemId: 'alw-grouped', name: 'Panel B', unit: 'ea', quantityThousandths: 1500, unitCostCents: 10_001, markupBps: 1500, taxable: true, note: '', manualCostCents: null, link: 'calculated', allowance: true },
+  );
+
+  const snapshot: JobSnapshot = { ...base.snapshot, draft };
+  const template: EstimateTemplate = {
+    id: 'sample-remodel-est',
+    name: 'Sample Remodel Estimate Template',
+    defaultMarkupBps: 2000,
+    categories: draft.categories.map((c) => ({ id: c.categoryId, code: c.code, name: c.name, items: [] })),
+  };
+  const basePacket = buildPacket(snapshot, 4, template, {
+    business: syntheticContractBusiness,
+    contract: { text: '', signerName: syntheticContractBusiness.signerName, signerTitle: syntheticContractBusiness.signerTitle },
+  });
+  const noDigest = {
+    ...basePacket,
+    contract: {
+      wording: '',
+      signerName: syntheticContractBusiness.signerName,
+      signerTitle: syntheticContractBusiness.signerTitle,
+      terms: { pricing: 'fixed_price' as const, costPlusLines: [], contingencyCents: null },
+    },
+  };
+  const packet = { ...noDigest, digest: estimatePacketDigest(noDigest) };
+  const accepted: AcceptedContractSource = { estimateRevision: 4, acceptedAt: '2026-12-05T16:00:00.000Z', packet };
+  const proposal = proposalPaper({
+    packet: { ...packet, contract: null },
+    business: syntheticContractBusiness,
+    projectName: packet.siteLabel,
+    date: '2026-12-05',
+    mode: 'accepted',
+    requireAcceptedReady: true,
+  });
+
+  const rec = reconcileOriginalTemplateMoney(accepted, snapshot, proposal);
+  assert.equal(rec.allowances.length, 2);
+  const [perLineRow, groupedRow] = rec.allowances;
+
+  // Verify exact preserved amounts and frozen single rate for both per-line and grouped rounding.
+  assert.equal(perLineRow!.directCostCents, 20_020);
+  assert.equal(perLineRow!.pretaxCents, 23_024);
+  assert.equal(perLineRow!.inferredMarkupMicroPercent, 15_000_000);
+  assert.equal(perLineRow!.markupReconciliationStatus, 'unambiguous');
+  assert.equal(perLineRow!.pricingBasis, 'per_line');
+  assert.deepEqual(perLineRow!.lines.map((l) => l.pretaxCents), [11_512, 11_512]);
+
+  assert.equal(groupedRow!.directCostCents, 30_004);
+  assert.equal(groupedRow!.pretaxCents, 34_503);
+  assert.equal(groupedRow!.inferredMarkupMicroPercent, 15_000_000);
+  assert.equal(groupedRow!.markupReconciliationStatus, 'unambiguous');
+  assert.equal(groupedRow!.pricingBasis, 'grouped');
+
+  // True frozen 15% passes; substitute rates (even ones yielding identical cents) and dollar fees fail closed.
+  assert.equal(parseAndVerifyAllowanceMarkupBasis('15%', perLineRow!).ok, true);
+  assert.equal(parseAndVerifyAllowanceMarkupBasis('15.0%', perLineRow!).ok, true);
+  for (const bad of ['15.005%', '15.004%', '$30.04', '$30.04 fixed markup', '0%']) {
+    const res = parseAndVerifyAllowanceMarkupBasis(bad, perLineRow!);
+    assert.equal(res.ok, false, `Expected refusal for ${bad}`);
+    if (!res.ok) assert.equal(res.reason, 'unapproved_markup');
+  }
+  assert.equal(parseAndVerifyAllowanceMarkupBasis('15%', groupedRow!).ok, true);
+  for (const bad of ['14.994667%', '$44.99', '0%']) {
+    const res = parseAndVerifyAllowanceMarkupBasis(bad, groupedRow!);
+    assert.equal(res.ok, false, `Expected refusal for grouped ${bad}`);
+    if (!res.ok) assert.equal(res.reason, 'unapproved_markup');
+  }
+
+  // Missing line provenance fails closed with missing_provenance for true rate and unapproved_markup for substitutes/fees.
+  const noLinesRow = { ...perLineRow!, lines: [] };
+  const missingProv = parseAndVerifyAllowanceMarkupBasis('15%', noLinesRow);
+  assert.equal(missingProv.ok, false);
+  if (!missingProv.ok) assert.equal(missingProv.reason, 'missing_provenance');
+  const missingSub = parseAndVerifyAllowanceMarkupBasis('15.005%', noLinesRow);
+  assert.equal(missingSub.ok, false);
+  if (!missingSub.ok) assert.equal(missingSub.reason, 'unapproved_markup');
+  const missingFee = parseAndVerifyAllowanceMarkupBasis('$30.04', noLinesRow);
+  assert.equal(missingFee.ok, false);
+  if (!missingFee.ok) assert.equal(missingFee.reason, 'unapproved_markup');
+
+  // Tampering a single saved line or row total by 1 cent fails closed with reconciliation_mismatch (no cent loosening).
+  const tamperedRow = { ...perLineRow!, pretaxCents: 23_025 };
+  const tamperCheck = parseAndVerifyAllowanceMarkupBasis('15%', tamperedRow);
+  assert.equal(tamperCheck.ok, false);
+  if (!tamperCheck.ok) assert.equal(tamperCheck.reason, 'reconciliation_mismatch');
+  const tamperedLine = {
+    ...perLineRow!,
+    lines: [
+      { ...perLineRow!.lines[0]!, pretaxCents: 11_513 },
+      perLineRow!.lines[1]!,
+    ],
+  };
+  const tamperLineCheck = parseAndVerifyAllowanceMarkupBasis('15%', tamperedLine);
+  assert.equal(tamperLineCheck.ok, false);
+  if (!tamperLineCheck.ok) assert.equal(tamperLineCheck.reason, 'reconciliation_mismatch');
+
+  // Reconciler fails closed when frozen packet.lines is missing a saved allowance row or acceptedSnapshot is missing.
+  const missingPacketRowNoDigest = {
+    ...noDigest,
+    lines: noDigest.lines.filter((line) => line.id !== 'l-pl-2'),
+  };
+  const missingPacketRow = { ...missingPacketRowNoDigest, digest: estimatePacketDigest(missingPacketRowNoDigest) };
+  assert.throws(
+    () => reconcileOriginalTemplateMoney({ ...accepted, packet: missingPacketRow }, snapshot, proposal),
+    (error: unknown) => error instanceof OriginalTemplateError && error.code === 'allowance_reconciliation_mismatch',
+  );
+  assert.throws(
+    () => reconcileOriginalTemplateMoney(accepted, null, proposal),
+    (error: unknown) => error instanceof OriginalTemplateError && error.code === 'accepted_revision_unavailable',
+  );
+
+  // Full DOCX fill with both allowances using explicit inputs and with calculated markup binding both succeed cleanly.
+  const probe = resolveOriginalTemplatePlaces({
+    pin, accepted, acceptedSnapshot: snapshot, proposal, business: syntheticContractBusiness,
+    acceptedDate: '2026-12-05', generationDate: '2026-12-05',
+  });
+  assert.equal(probe.prefills.find((p) => p.key === 'allowances.row1.markup')?.suggestion, '15%');
+  assert.match(probe.prefills.find((p) => p.key === 'allowances.row1.markup')?.note ?? '', /per-line estimate rounding/i);
+  assert.equal(probe.prefills.find((p) => p.key === 'allowances.row2.markup')?.suggestion, '15%');
+  assert.match(probe.prefills.find((p) => p.key === 'allowances.row2.markup')?.note ?? '', /grouped estimate rounding/i);
+
+  const ready = resolveOriginalTemplatePlaces({
+    pin, accepted, acceptedSnapshot: snapshot, proposal, business: syntheticContractBusiness,
+    acceptedDate: '2026-12-05', generationDate: '2026-12-05',
+    explicitInputs: syntheticExplicitInputs({
+      'allowances.row1.item': '910 Per-Line Rounded Allowance',
+      'allowances.row1.scope': 'Lots A and B',
+      'allowances.row1.markup': '15%',
+      'allowances.row2.item': '911 Grouped Fractional Allowance',
+      'allowances.row2.scope': 'Panels A and B',
+      'allowances.row2.markup': '15%',
+    }),
+    cancellationNoticeApplies: false,
+  });
+  assert.equal(ready.customerReady, true, ready.issues.join('; '));
+  const filled = fillOriginalContractDocx(docxBytes, pin, ready, docxCodecs);
+  const xml = readDocumentXml(filled.docxBytes);
+  assert.deepEqual([...xml.matchAll(/\[\[K\d+\]\]/g)].map((m) => m[0]), ['[[K35]]', '[[K36]]']);
+  assert.match(xml, /\$200\.20/);
+  assert.match(xml, /\$230\.24/);
+  assert.match(xml, /\$300\.04/);
+  assert.match(xml, /\$345\.03/);
+
+  // Calculated markup pin (no explicit markup input) also resolves true frozen 15% cleanly without blocking.
+  const calculatedMarkupPin: OriginalContractTemplatePin = {
+    ...pin,
+    fields: pin.fields.map((field) => (
+      field.source === 'allowance.row.markup'
+        ? { ...field, cls: 'calculated' }
+        : field
+    )),
+  };
+  const calcReady = resolveOriginalTemplatePlaces({
+    pin: calculatedMarkupPin, accepted, acceptedSnapshot: snapshot, proposal, business: syntheticContractBusiness,
+    acceptedDate: '2026-12-05', generationDate: '2026-12-05',
+    explicitInputs: syntheticExplicitInputs({
+      'allowances.row1.item': '910 Per-Line Rounded Allowance',
+      'allowances.row1.scope': 'Lots A and B',
+      'allowances.row2.item': '911 Grouped Fractional Allowance',
+      'allowances.row2.scope': 'Panels A and B',
+    }),
+    cancellationNoticeApplies: false,
+  });
+  assert.equal(calcReady.customerReady, true, calcReady.issues.join('; '));
+  assert.equal(calcReady.resolvedValues['allowances.row1.markup'], '15%');
+  assert.equal(calcReady.resolvedValues['allowances.row2.markup'], '15%');
 });
 
 test('repeating allowance rows support multiple typed inputs in the same cell and paragraph with exact per-field placement', () => {

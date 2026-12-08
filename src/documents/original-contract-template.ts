@@ -17,9 +17,10 @@ import {
   projectLine,
   readEstimateDraft,
   type EstimateItem,
+  type StoredQuantity,
   type StructuredEstimate,
 } from '../estimate/model.ts';
-import { estimatePacketDigest } from '../jobs/packet.ts';
+import { estimatePacketDigest, groupedEstimateRowId, type PacketLine } from '../jobs/packet.ts';
 import { canonicalJson, type JobSnapshot } from '../jobs/revision.ts';
 import type { AcceptedContractSource } from './contract-packet.ts';
 import { formatIsoDate } from './contract-paper.ts';
@@ -220,6 +221,26 @@ export type AllowanceMarkupStatus =
   | 'rounding_mismatch'
   | 'missing_markup';
 
+export type AllowancePricingBasis = 'per_line' | 'grouped';
+
+/** Exact saved line pricing/rounding provenance from the accepted Estimate revision and frozen packet row. */
+export type AllowanceLineModel = {
+  lineId: string;
+  directCostCents: number;
+  /** Exact frozen line markup rate in millionths of a percent from the accepted Estimate revision. */
+  markupMicroPercent: number;
+  /** Exact saved row pretax charge before tax (ungrouped); null when rounded only at the group boundary. */
+  pretaxCents: number | null;
+  /** Exact saved row tax (ungrouped); null when rounded only at the group boundary. */
+  taxCents: number | null;
+  /** Exact saved row total (ungrouped); null when rounded only at the group boundary. */
+  totalCents: number | null;
+  link: 'calculated' | 'overridden';
+  quantityThousandths: StoredQuantity;
+  unitCostCents: number | null;
+  taxable: boolean;
+};
+
 /**
  * Structured allowance row model derived from the exact accepted revision so allowance entries can
  * reference components, direct cost, markup basis, and pretax amount without stacking general markup.
@@ -229,6 +250,9 @@ export type AllowanceRowModel = {
   code: string;
   name: string;
   specification: string | null;
+  grouped: boolean;
+  /** How the accepted Estimate priced and rounded this allowance item ('per_line' vs 'grouped'). */
+  pricingBasis: AllowancePricingBasis;
   directCostCents: number;
   /** Distinct whole-basis-point markup rates on this allowance's lines (when expressible in whole bps). */
   markupRatesBps: readonly number[];
@@ -237,10 +261,13 @@ export type AllowanceRowModel = {
   mixedMarkup: boolean;
   /**
    * Unambiguous single markup rate in millionths of a percent ONLY when all lines share one exact rate
-   * AND `chargeBeforeTaxCentsAtMicroPercent(directCostCents, rate) === pretaxCents`. Never blended or tax-inclusive.
+   * AND existing Estimate line pricing/rounding (`projectLine` per line summed, or `groupedEstimateAmounts`)
+   * reconciles to the exact saved row totals and `pretaxCents`. Never blended, altered, or tax-inclusive.
    */
   inferredMarkupMicroPercent: number | null;
   markupReconciliationStatus: AllowanceMarkupStatus;
+  /** Exact saved line pricing/rounding provenance from the accepted Estimate revision and frozen packet rows. */
+  lines: readonly AllowanceLineModel[];
   pretaxCents: number;
   taxCents: number;
   /** Tax-inclusive included allowance budget (`pretaxCents + taxCents === packet.allowances[].budgetCents`). */
@@ -638,15 +665,181 @@ export type AllowanceMarkupVerification =
         | 'out_of_range'
         | 'unapproved_markup'
         | 'reconciliation_mismatch'
+        | 'missing_provenance'
         | 'unverifiable_markup';
       message: string;
     };
 
+function safeAggregatePretaxCents(directCostCents: number, microPercent: number): number | null {
+  try {
+    return chargeBeforeTaxCentsAtMicroPercent(directCostCents, microPercent);
+  } catch {
+    return null;
+  }
+}
+
+type SingleRateAllowanceCheck =
+  | { ok: true }
+  | { ok: false; reason: 'missing_provenance' | 'reconciliation_mismatch'; message: string };
+
+/**
+ * Reconcile a known single-rate allowance using the existing Estimate line pricing/rounding
+ * (`projectLine` per line summed for ungrouped items, `groupedEstimateAmounts` for grouped items)
+ * and the exact saved row totals without altering accepted amounts or loosening cent checks.
+ */
+function reconcileSingleRateAllowanceLines(
+  row: Pick<AllowanceRowModel, 'itemId' | 'name' | 'grouped' | 'directCostCents' | 'pretaxCents' | 'lines'>,
+  microPercent: number,
+): SingleRateAllowanceCheck {
+  if (!Array.isArray(row.lines) || row.lines.length === 0) {
+    return {
+      ok: false,
+      reason: 'missing_provenance',
+      message: `Allowance "${row.name}" is missing saved estimate line provenance required to verify ${formatMarkupMicroPercent(microPercent)}; re-open from the accepted estimate revision.`,
+    };
+  }
+  const draftLines: StructuredEstimate['lines'] = [];
+  for (const saved of row.lines) {
+    if (
+      !saved
+      || typeof saved.lineId !== 'string'
+      || !saved.lineId.trim()
+      || !isWholeNonNegative(saved.directCostCents)
+      || !isWholeNonNegative(saved.markupMicroPercent)
+      || (saved.link !== 'calculated' && saved.link !== 'overridden')
+      || typeof saved.taxable !== 'boolean'
+    ) {
+      return {
+        ok: false,
+        reason: 'missing_provenance',
+        message: `Allowance "${row.name}" has incomplete saved estimate line provenance; re-open from the accepted estimate revision.`,
+      };
+    }
+    if (
+      saved.link === 'calculated'
+      && (
+        saved.quantityThousandths === null
+        || (
+          !isWholeNonNegative(saved.quantityThousandths)
+          && !(typeof saved.quantityThousandths === 'string' && /^\d+$/.test(saved.quantityThousandths))
+        )
+        || !isWholeNonNegative(saved.unitCostCents)
+      )
+    ) {
+      return {
+        ok: false,
+        reason: 'missing_provenance',
+        message: `Allowance "${row.name}" line "${saved.lineId}" is missing valid saved quantity or unit cost provenance; re-open from the accepted estimate revision.`,
+      };
+    }
+    if (saved.markupMicroPercent !== microPercent) {
+      return {
+        ok: false,
+        reason: 'reconciliation_mismatch',
+        message: `Allowance "${row.name}" line "${saved.lineId}" frozen markup (${formatMarkupMicroPercent(saved.markupMicroPercent)}) does not match ${formatMarkupMicroPercent(microPercent)}.`,
+      };
+    }
+    draftLines.push({
+      lineId: saved.lineId,
+      categoryId: 'allowance',
+      itemId: row.itemId,
+      name: saved.lineId,
+      unit: '',
+      note: '',
+      quantityThousandths: saved.quantityThousandths,
+      unitCostCents: saved.unitCostCents,
+      markupBps: null,
+      markupMicroPercent: microPercent,
+      manualCostCents: saved.link === 'overridden' ? saved.directCostCents : null,
+      link: saved.link,
+      taxable: saved.taxable,
+    });
+  }
+
+  if (row.grouped) {
+    for (let i = 0; i < draftLines.length; i += 1) {
+      const saved = row.lines[i]!;
+      const projected = projectLine(draftLines[i]!, 0, null);
+      if (projected.chargeStatus !== 'ready' || projected.usedCostCents !== saved.directCostCents) {
+        return {
+          ok: false,
+          reason: 'reconciliation_mismatch',
+          message: `Allowance "${row.name}" grouped line "${saved.lineId}" direct cost does not reconcile to its saved estimate row.`,
+        };
+      }
+    }
+    const syntheticDraft: StructuredEstimate = {
+      jobId: '',
+      templateId: '',
+      templateName: '',
+      taxApplied: false,
+      defaultMarkupBps: 0,
+      taxRateBps: null,
+      categories: [],
+      items: [],
+      lines: draftLines,
+    };
+    const grouped = groupedEstimateAmounts(syntheticDraft, draftLines);
+    if (grouped.costCents !== row.directCostCents || grouped.afterMarkupCents !== row.pretaxCents) {
+      return {
+        ok: false,
+        reason: 'reconciliation_mismatch',
+        message: `Allowance "${row.name}" grouped estimate pricing with markup ${formatMarkupMicroPercent(microPercent)} reconciles to ${grouped.afterMarkupCents === null ? 'unknown' : formatMoney(grouped.afterMarkupCents)}, not included pretax allowance (${formatMoney(row.pretaxCents)}).`,
+      };
+    }
+    return { ok: true };
+  }
+
+  let sumCost = 0n;
+  let sumPretax = 0n;
+  for (let i = 0; i < draftLines.length; i += 1) {
+    const saved = row.lines[i]!;
+    if (saved.pretaxCents === null || !isWholeNonNegative(saved.pretaxCents)) {
+      return {
+        ok: false,
+        reason: 'missing_provenance',
+        message: `Allowance "${row.name}" line "${saved.lineId}" is missing its saved pretax row total; re-open from the accepted estimate revision.`,
+      };
+    }
+    const projected = projectLine(draftLines[i]!, 0, null);
+    if (
+      projected.chargeStatus !== 'ready'
+      || projected.usedCostCents === null
+      || projected.usedCostCents !== saved.directCostCents
+      || projected.chargeBeforeTaxCents === null
+    ) {
+      return {
+        ok: false,
+        reason: 'reconciliation_mismatch',
+        message: `Allowance "${row.name}" line "${saved.lineId}" direct cost does not reconcile to its saved estimate row.`,
+      };
+    }
+    if (projected.chargeBeforeTaxCents !== saved.pretaxCents) {
+      return {
+        ok: false,
+        reason: 'reconciliation_mismatch',
+        message: `Allowance "${row.name}" line "${saved.lineId}" direct cost (${formatMoney(saved.directCostCents)}) with markup ${formatMarkupMicroPercent(microPercent)} reconciles to ${formatMoney(projected.chargeBeforeTaxCents)}, not saved line pretax (${formatMoney(saved.pretaxCents)}).`,
+      };
+    }
+    sumCost += BigInt(projected.usedCostCents);
+    sumPretax += BigInt(projected.chargeBeforeTaxCents);
+  }
+  if (sumCost !== BigInt(row.directCostCents) || sumPretax !== BigInt(row.pretaxCents)) {
+    return {
+      ok: false,
+      reason: 'reconciliation_mismatch',
+      message: `Allowance "${row.name}" saved line totals with markup ${formatMarkupMicroPercent(microPercent)} reconcile to ${formatMoney(Number(sumPretax))}, not included pretax allowance (${formatMoney(row.pretaxCents)}).`,
+    };
+  }
+  return { ok: true };
+}
+
 /**
  * Parse an operator-entered agreed markup basis for an allowance row and verify that direct-cost budget
- * plus markup and half-up cent rounding reconcile exactly to the source-verified included pretax allowance.
- * Refuses missing/empty input (never assumes zero), tax-inclusive rates, unapproved overrides of an
- * unambiguous accepted rate, and any 1-cent rounding mismatch.
+ * plus markup and Estimate line pricing/rounding reconcile exactly to the source-verified saved row totals
+ * and included pretax allowance. Refuses missing/empty input (never assumes zero), tax-inclusive rates,
+ * substitute rates or dollar fees when a single frozen percentage rate is known, missing provenance,
+ * and any 1-cent rounding mismatch.
  */
 export function parseAndVerifyAllowanceMarkupBasis(raw: string, row: AllowanceRowModel): AllowanceMarkupVerification {
   const trimmed = raw.trim();
@@ -673,6 +866,8 @@ export function parseAndVerifyAllowanceMarkupBasis(raw: string, row: AllowanceRo
       message: `Allowance "${row.name}" markup basis ("${trimmed}") must specify a single unambiguous markup percentage or fixed dollar markup.`,
     };
   }
+  const knownSingleRate = row.inferredMarkupMicroPercent
+    ?? (row.markupMicroPercents.length === 1 ? row.markupMicroPercents[0]! : null);
   if (pctMatches.length === 1) {
     const numText = pctMatches[0]![1]!;
     const [wholePart, fracPart = ''] = numText.split('.');
@@ -692,12 +887,26 @@ export function parseAndVerifyAllowanceMarkupBasis(raw: string, row: AllowanceRo
       };
     }
     const microPercent = Number(microBig);
-    if (row.inferredMarkupMicroPercent !== null && microPercent !== row.inferredMarkupMicroPercent) {
-      return {
-        ok: false,
-        reason: 'unapproved_markup',
-        message: `Allowance "${row.name}" markup (${formatMarkupMicroPercent(microPercent)}) does not match the unambiguous accepted markup (${formatMarkupMicroPercent(row.inferredMarkupMicroPercent)}).`,
-      };
+    if (knownSingleRate !== null) {
+      if (microPercent !== knownSingleRate) {
+        return {
+          ok: false,
+          reason: 'unapproved_markup',
+          message: `Allowance "${row.name}" markup (${formatMarkupMicroPercent(microPercent)}) does not match the unambiguous accepted markup (${formatMarkupMicroPercent(knownSingleRate)}).`,
+        };
+      }
+      const lineCheck = reconcileSingleRateAllowanceLines(row, microPercent);
+      if (!lineCheck.ok) {
+        return lineCheck;
+      }
+      if (row.inferredMarkupMicroPercent === null) {
+        return {
+          ok: false,
+          reason: 'reconciliation_mismatch',
+          message: `Allowance "${row.name}" accepted markup (${formatMarkupMicroPercent(knownSingleRate)}) did not pass reconciliation against saved estimate provenance.`,
+        };
+      }
+      return { ok: true, kind: 'percent', microPercent };
     }
     const computedPretax = chargeBeforeTaxCentsAtMicroPercent(row.directCostCents, microPercent);
     if (computedPretax !== row.pretaxCents) {
@@ -713,11 +922,11 @@ export function parseAndVerifyAllowanceMarkupBasis(raw: string, row: AllowanceRo
     return { ok: true, kind: 'percent', microPercent };
   }
   if (dollarMatches.length === 1) {
-    if (row.inferredMarkupMicroPercent !== null) {
+    if (knownSingleRate !== null) {
       return {
         ok: false,
         reason: 'unapproved_markup',
-        message: `Allowance "${row.name}" has an unambiguous accepted percentage markup (${formatMarkupMicroPercent(row.inferredMarkupMicroPercent)}); confirm that percentage rather than substituting a dollar markup.`,
+        message: `Allowance "${row.name}" has an unambiguous accepted percentage markup (${formatMarkupMicroPercent(knownSingleRate)}); confirm that percentage rather than substituting a dollar markup.`,
       };
     }
     const wholeDigits = dollarMatches[0]![1]!.replace(/,/g, '');
@@ -1211,7 +1420,7 @@ export function reconcileOriginalTemplateMoney(
   if (!acceptedSnapshot || acceptedSnapshot.jobId !== packet.jobId || !acceptedSnapshot.draft) {
     throw new OriginalTemplateError(
       'accepted_revision_unavailable',
-      `Saved estimate revision ${accepted.estimateRevision} is required to derive pretax Schedule of Values and allowance amounts.`,
+      `Saved estimate revision ${accepted.estimateRevision} is required to derive pretax Schedule of Values and allowance amounts. Restore the saved estimate revision or re-accept the estimate.`,
       { jobId: packet.jobId, estimateRevision: accepted.estimateRevision },
     );
   }
@@ -1305,6 +1514,7 @@ export function reconcileOriginalTemplateMoney(
         pretaxCents: 0,
         taxCents: 0,
         totalCents: 0,
+        taxableGrossCents: null as number | null,
         markupRatesBps: [] as number[],
         markupMicroPercents: [] as number[],
         mixedMarkup: false,
@@ -1320,12 +1530,30 @@ export function reconcileOriginalTemplateMoney(
       .map((rate) => rate / 10_000);
     const mixedMarkup = markupMicroPercents.length !== 1;
     if (item.grouped) {
+      for (const child of children) {
+        const projected = projectLine(child, draft.defaultMarkupBps, draft.taxRateBps);
+        if (projected.chargeStatus !== 'ready' || projected.usedCostCents === null) {
+          return {
+            hasLines: true,
+            incomplete: true,
+            directCostCents: 0,
+            pretaxCents: 0,
+            taxCents: 0,
+            totalCents: 0,
+            taxableGrossCents: null as number | null,
+            markupRatesBps,
+            markupMicroPercents,
+            mixedMarkup,
+          };
+        }
+      }
       const grouped = groupedEstimateAmounts(draft, children);
       if (
         grouped.costCents === null
         || grouped.afterMarkupCents === null
         || grouped.taxCents === null
         || grouped.totalCents === null
+        || grouped.taxableGrossCents === null
       ) {
         return {
           hasLines: true,
@@ -1334,6 +1562,7 @@ export function reconcileOriginalTemplateMoney(
           pretaxCents: 0,
           taxCents: 0,
           totalCents: 0,
+          taxableGrossCents: null as number | null,
           markupRatesBps,
           markupMicroPercents,
           mixedMarkup,
@@ -1346,6 +1575,7 @@ export function reconcileOriginalTemplateMoney(
         pretaxCents: grouped.afterMarkupCents,
         taxCents: grouped.taxCents,
         totalCents: grouped.totalCents,
+        taxableGrossCents: grouped.taxableGrossCents,
         markupRatesBps,
         markupMicroPercents,
         mixedMarkup,
@@ -1371,6 +1601,7 @@ export function reconcileOriginalTemplateMoney(
           pretaxCents: 0,
           taxCents: 0,
           totalCents: 0,
+          taxableGrossCents: null as number | null,
           markupRatesBps,
           markupMicroPercents,
           mixedMarkup,
@@ -1388,6 +1619,7 @@ export function reconcileOriginalTemplateMoney(
       pretaxCents: Number(pretax),
       taxCents: Number(tax),
       totalCents: Number(total),
+      taxableGrossCents: null as number | null,
       markupRatesBps,
       markupMicroPercents,
       mixedMarkup,
@@ -1448,7 +1680,19 @@ export function reconcileOriginalTemplateMoney(
     );
   }
 
-  // Allowances derived from the exact accepted revision: pretax + tax === packet.allowances[].budgetCents.
+  // Allowances derived from the exact accepted revision and verified against exact saved packet row totals:
+  // pretax + tax === packet.allowances[].budgetCents and every line/group row matches packet.lines.
+  const packetLinesById = new Map<string, PacketLine>();
+  for (const packetLine of packet.lines) {
+    if (packetLinesById.has(packetLine.id)) {
+      throw new OriginalTemplateError(
+        'reconciliation_mismatch',
+        `Accepted estimate packet contains duplicate frozen row "${packetLine.id}".`,
+        { lineId: packetLine.id },
+      );
+    }
+    packetLinesById.set(packetLine.id, packetLine);
+  }
   const packetAllowances = packet.allowances ?? [];
   const packetAllowanceById = new Map(packetAllowances.map((entry) => [entry.itemId, entry] as const));
   const allowances: AllowanceRowModel[] = [];
@@ -1464,6 +1708,7 @@ export function reconcileOriginalTemplateMoney(
         { itemId: item.itemId },
       );
     }
+    const children = linesByItem.get(item.itemId) ?? [];
     const priced = itemPricing(item);
     if (priced.incomplete || !priced.hasLines) {
       throw new OriginalTemplateError(
@@ -1484,6 +1729,125 @@ export function reconcileOriginalTemplateMoney(
         },
       );
     }
+
+    const savedLines: AllowanceLineModel[] = [];
+    if (item.grouped) {
+      const groupRowId = groupedEstimateRowId(item.itemId);
+      const packetLine = packetLinesById.get(groupRowId);
+      if (!packetLine || !packetLine.group || packetLine.group.itemId !== item.itemId) {
+        throw new OriginalTemplateError(
+          'allowance_reconciliation_mismatch',
+          `Allowance "${item.name}" is missing its frozen grouped row in the accepted estimate packet. Re-accept the estimate revision to restore complete allowance provenance.`,
+          { itemId: item.itemId, expectedRowId: groupRowId },
+        );
+      }
+      const packetChildren = packetLine.group.children;
+      if (
+        packetChildren.length !== children.length
+        || packetChildren.some((pc, idx) => pc.lineId !== children[idx]!.lineId || pc.taxable !== children[idx]!.taxable)
+      ) {
+        throw new OriginalTemplateError(
+          'allowance_reconciliation_mismatch',
+          `Allowance "${item.name}" grouped child lines do not match the frozen accepted estimate packet. Re-accept the estimate revision or verify the saved packet.`,
+          { itemId: item.itemId, expectedRowId: groupRowId },
+        );
+      }
+      if (
+        packetLine.costCents !== priced.directCostCents
+        || packetLine.chargeCents !== priced.pretaxCents
+        || packetLine.taxCents !== priced.taxCents
+        || packetLine.totalCents !== priced.totalCents
+        || packetLine.group.taxableGrossCents !== priced.taxableGrossCents
+      ) {
+        throw new OriginalTemplateError(
+          'allowance_reconciliation_mismatch',
+          `Allowance "${item.name}" saved grouped estimate amounts do not match its frozen accepted packet row. Re-accept the estimate revision or verify the saved packet.`,
+          {
+            itemId: item.itemId,
+            expectedRowId: groupRowId,
+            packetChargeCents: packetLine.chargeCents,
+            revisionPretaxCents: priced.pretaxCents,
+          },
+        );
+      }
+      for (const child of children) {
+        const projected = projectLine(child, draft.defaultMarkupBps, draft.taxRateBps);
+        savedLines.push({
+          lineId: child.lineId,
+          directCostCents: projected.usedCostCents!,
+          markupMicroPercent: lineMarkupMicroPercent(child, draft.defaultMarkupBps),
+          pretaxCents: null,
+          taxCents: null,
+          totalCents: null,
+          link: child.link,
+          quantityThousandths: child.quantityThousandths,
+          unitCostCents: child.unitCostCents,
+          taxable: child.taxable,
+        });
+      }
+    } else {
+      let packetCostSum = 0n;
+      let packetPretaxSum = 0n;
+      let packetTaxSum = 0n;
+      let packetTotalSum = 0n;
+      for (const child of children) {
+        const projected = projectLine(child, draft.defaultMarkupBps, draft.taxRateBps);
+        const packetLine = packetLinesById.get(child.lineId);
+        if (!packetLine || packetLine.group) {
+          throw new OriginalTemplateError(
+            'allowance_reconciliation_mismatch',
+            `Allowance "${item.name}" line "${child.lineId}" is missing its frozen row in the accepted estimate packet. Re-accept the estimate revision to restore complete allowance provenance.`,
+            { itemId: item.itemId, lineId: child.lineId },
+          );
+        }
+        if (
+          packetLine.costCents !== projected.usedCostCents
+          || packetLine.chargeCents !== projected.chargeBeforeTaxCents
+          || packetLine.taxCents !== projected.taxCents
+          || packetLine.totalCents !== projected.totalCents
+        ) {
+          throw new OriginalTemplateError(
+            'allowance_reconciliation_mismatch',
+            `Allowance "${item.name}" line "${child.lineId}" saved revision pricing does not match its frozen accepted packet row. Re-accept the estimate revision or verify the saved packet.`,
+            {
+              itemId: item.itemId,
+              lineId: child.lineId,
+              packetChargeCents: packetLine.chargeCents,
+              revisionPretaxCents: projected.chargeBeforeTaxCents,
+            },
+          );
+        }
+        packetCostSum += BigInt(packetLine.costCents);
+        packetPretaxSum += BigInt(packetLine.chargeCents);
+        packetTaxSum += BigInt(packetLine.taxCents);
+        packetTotalSum += BigInt(packetLine.totalCents);
+        savedLines.push({
+          lineId: child.lineId,
+          directCostCents: packetLine.costCents,
+          markupMicroPercent: lineMarkupMicroPercent(child, draft.defaultMarkupBps),
+          pretaxCents: packetLine.chargeCents,
+          taxCents: packetLine.taxCents,
+          totalCents: packetLine.totalCents,
+          link: child.link,
+          quantityThousandths: child.quantityThousandths,
+          unitCostCents: child.unitCostCents,
+          taxable: child.taxable,
+        });
+      }
+      if (
+        packetCostSum !== BigInt(priced.directCostCents)
+        || packetPretaxSum !== BigInt(priced.pretaxCents)
+        || packetTaxSum !== BigInt(priced.taxCents)
+        || packetTotalSum !== BigInt(priced.totalCents)
+      ) {
+        throw new OriginalTemplateError(
+          'allowance_reconciliation_mismatch',
+          `Allowance "${item.name}" saved packet line totals do not reconcile to the accepted estimate revision totals.`,
+          { itemId: item.itemId },
+        );
+      }
+    }
+
     const budgetLineRecord = item.allowanceBudget
       ? draft.lines.find((line) => line.lineId === item.allowanceBudget!.lineId)
       : undefined;
@@ -1491,8 +1855,18 @@ export function reconcileOriginalTemplateMoney(
     let markupReconciliationStatus: AllowanceMarkupStatus = 'missing_markup';
     if (priced.markupMicroPercents.length === 1) {
       const singleRate = priced.markupMicroPercents[0]!;
-      const expectedPretax = chargeBeforeTaxCentsAtMicroPercent(priced.directCostCents, singleRate);
-      if (expectedPretax === priced.pretaxCents) {
+      const lineCheck = reconcileSingleRateAllowanceLines(
+        {
+          itemId: item.itemId,
+          name: item.name,
+          grouped: Boolean(item.grouped),
+          directCostCents: priced.directCostCents,
+          pretaxCents: priced.pretaxCents,
+          lines: savedLines,
+        },
+        singleRate,
+      );
+      if (lineCheck.ok) {
         inferredMarkupMicroPercent = singleRate;
         markupReconciliationStatus = 'unambiguous';
       } else {
@@ -1506,12 +1880,15 @@ export function reconcileOriginalTemplateMoney(
       code: item.code,
       name: item.name,
       specification: item.specification ?? null,
+      grouped: Boolean(item.grouped),
+      pricingBasis: item.grouped ? 'grouped' : 'per_line',
       directCostCents: priced.directCostCents,
       markupRatesBps: priced.markupRatesBps,
       markupMicroPercents: priced.markupMicroPercents,
       mixedMarkup: priced.mixedMarkup,
       inferredMarkupMicroPercent,
       markupReconciliationStatus,
+      lines: savedLines,
       pretaxCents: priced.pretaxCents,
       taxCents: priced.taxCents,
       budgetCents: packetEntry.budgetCents,
@@ -1581,7 +1958,11 @@ function allowanceBasisSuggestion(row: AllowanceRowModel): string {
   if (row.specification?.trim()) parts.push(row.specification.trim());
   parts.push(`Direct cost: ${formatMoney(row.directCostCents)}`);
   if (row.inferredMarkupMicroPercent !== null) {
-    parts.push(`Markup: ${formatMarkupMicroPercent(row.inferredMarkupMicroPercent)}`);
+    const aggregatePretax = safeAggregatePretaxCents(row.directCostCents, row.inferredMarkupMicroPercent);
+    const roundingNote = aggregatePretax !== null && aggregatePretax !== row.pretaxCents
+      ? ` (${row.grouped ? 'grouped estimate rounding' : 'per-line estimate rounding'})`
+      : '';
+    parts.push(`Markup: ${formatMarkupMicroPercent(row.inferredMarkupMicroPercent)}${roundingNote}`);
   } else if (row.markupReconciliationStatus === 'mixed_line_markups') {
     parts.push('Markup: mixed line rates (agreed basis required)');
   } else if (row.markupReconciliationStatus === 'rounding_mismatch') {
@@ -1993,7 +2374,12 @@ export function resolveOriginalTemplatePlaces(input: ResolveOriginalTemplateInpu
         let note = field.note ?? 'Confirm allowance entry.';
         if (field.source === 'allowance.row.markup') {
           if (row.inferredMarkupMicroPercent !== null) {
-            note = field.note ?? `Confirm agreed markup basis (${formatMarkupMicroPercent(row.inferredMarkupMicroPercent)} reconciles ${formatMoney(row.directCostCents)} direct cost to ${formatMoney(row.pretaxCents)} pretax).`;
+            const aggregatePretax = safeAggregatePretaxCents(row.directCostCents, row.inferredMarkupMicroPercent);
+            if (aggregatePretax !== null && aggregatePretax !== row.pretaxCents) {
+              note = `Confirm agreed markup (${formatMarkupMicroPercent(row.inferredMarkupMicroPercent)}): ${row.grouped ? 'grouped' : 'per-line'} estimate rounding reconciles ${formatMoney(row.directCostCents)} direct cost to ${formatMoney(row.pretaxCents)} included pretax (aggregate rounding would be ${formatMoney(aggregatePretax)}).`;
+            } else {
+              note = field.note ?? `Confirm agreed markup basis (${formatMarkupMicroPercent(row.inferredMarkupMicroPercent)} reconciles ${formatMoney(row.directCostCents)} direct cost to ${formatMoney(row.pretaxCents)} pretax).`;
+            }
           } else if (row.markupReconciliationStatus === 'mixed_line_markups') {
             note = `Mixed line markups on "${row.name}": enter an agreed markup basis reconciling ${formatMoney(row.directCostCents)} direct cost to ${formatMoney(row.pretaxCents)} pretax (never blended or assumed 0%).`;
           } else {
