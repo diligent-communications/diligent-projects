@@ -174,6 +174,10 @@ export const drawsRefusals: Record<string, number> = {
   draw_invoice_not_saved: 503,
   paper_not_saved: 503,
   paper_file_damaged: 500,
+  paper_render_failed: 500,
+  logo_digest_mismatch: 500,
+  logo_unavailable: 503,
+  acceptance_setup_required: 409,
   draw_transferred_original: 409,
 };
 
@@ -1151,6 +1155,12 @@ function mergeAcceptedBook(
   };
 }
 
+export type AcceptSetupCheck = (context: {
+  settings: BillingSettings;
+  wording: WordingDatabaseView;
+  hasAllowances: boolean;
+}) => void;
+
 export type AcceptEstimatePorts = {
   drawsFor: (store: JobStore) => DrawsStorePort;
   settings: DrawsSettingsReadPort;
@@ -1158,6 +1168,7 @@ export type AcceptEstimatePorts = {
   readDatedSchedule: DatedScheduleReadPort;
   keptProposals: KeptProposalPaperPort;
   businessDate?: BusinessDatePort;
+  requireAcceptSetup?: AcceptSetupCheck;
 };
 
 export type AcceptEstimatePlan = {
@@ -1188,7 +1199,7 @@ export function buildAcceptEstimatePlan(
   existing: DrawsRecord | null,
   current: DrawBook | undefined,
   acceptedAt: string,
-  ports: Pick<AcceptEstimatePorts, 'settings' | 'paperProfile' | 'readDatedSchedule' | 'businessDate'>,
+  ports: Pick<AcceptEstimatePorts, 'settings' | 'paperProfile' | 'readDatedSchedule' | 'businessDate' | 'requireAcceptSetup'>,
 ): AcceptEstimatePlan {
   const jobId = input.jobId as string;
   const businessDate: BusinessDatePort = ports.businessDate ?? ((at) => localBusinessDate(at));
@@ -1259,7 +1270,9 @@ export function buildAcceptEstimatePlan(
   const acceptedJob = existing ? ownerAcceptanceJob(operationContext.store, job, existing, ownerAdjustmentCount) : job;
   const frozenPacket = freezeAcceptedEstimatePacket(acceptedJob, book, settings, acceptedAt, datedSchedule, businessDate);
   const proposalSource: Packet = { ...frozenPacket, contract: null };
-  const allowanceDisclosure = checkAcceptAllowanceDisclosure(wording, Boolean(frozenPacket.allowances?.length));
+  const hasAllowances = Boolean(frozenPacket.allowances?.length);
+  const allowanceDisclosure = checkAcceptAllowanceDisclosure(wording, hasAllowances);
+  ports.requireAcceptSetup?.({ settings, wording, hasAllowances });
   const readiness = proposalPaperReadiness({
     packet: proposalSource,
     ...(allowanceDisclosure ? { allowanceDisclosure } : {}),

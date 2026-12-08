@@ -20,25 +20,22 @@ import {
   BillingError,
   billingIdPattern,
   billingMessage,
-  invoiceNumberText,
   limits,
-  prefixPattern,
-  type Business,
-  type BillingSettings,
   type Customer,
   type Invoice,
   type InvoiceDraft,
   type InvoiceLine,
 } from '../src/billing/model.ts';
 import { OperationFailure, invalid, isCalendarDate, requestHash, requestIdField, type FieldSchema, type OperationContext, type OperationDefinition, type Workflow } from './catalog.ts';
-import { allocateInvoiceNumber, billingStoreFor, settingsWithWording, storedSettings, type BillingChange, type BillingDatabase, type BillingStore, type StoredInvoice } from './billing-store.ts';
+import { allocateInvoiceNumber, billingStoreFor, type BillingChange, type BillingDatabase, type BillingStore, type StoredInvoice } from './billing-store.ts';
+import { billingSettingsRefusals, createBillingSettingsOperations } from './billing-settings-workflow.ts';
 import { readBusinessLogo, storeBusinessLogo } from './billing-logo.ts';
 import type { JobStore } from './job-store.ts';
 import { drawsStoreFor, ownValue } from './draws-store.ts';
 import { checkDrawInvoiceVoidable, finishPendingDrawInvoices } from './draw-invoices.ts';
 import { finishInvoicePaper, keepDrawPaper, stageInvoicePaper } from './paper-operations.ts';
-import { createBillingGetSettingsOperation } from './hosted-reads.ts';
 import { paperStore } from './paper-store.ts';
+import type { BillingSettingsStorePort } from './runtime-ports.ts';
 
 // ---------------------------------------------------------------------------------------------------------------
 // Store
@@ -76,13 +73,8 @@ const billingRefusals: Record<string, number> = {
   paper_file_damaged: 503,
   paper_not_saved: 503,
   invoice_text_unsupported: 422,
-  logo_not_set: 404,
-  logo_digest_mismatch: 503,
-  billing_save_busy: 423,
-  logo_save_busy: 423,
+  ...billingSettingsRefusals,
 };
-
-const logoSaveBusyMessage = 'The logo could not be saved because its file is in use by another program. Nothing was saved. Try again.';
 
 const billingSaveBusyMessage = 'The change could not be saved because the Billing file is in use by another program. Nothing was saved. Try again.';
 
@@ -198,10 +190,6 @@ function totalsOfFace(invoice: Invoice) {
   return { subtotalCents: face.subtotalCents, taxRateBps: face.taxRateBps, taxCents: face.taxCents, totalCents: face.totalCents };
 }
 
-function settingsView(settings: BillingSettings) {
-  return { ...settings, nextNumberText: invoiceNumberText(settings.prefix, settings.nextNumber) };
-}
-
 // ---------------------------------------------------------------------------------------------------------------
 // Writes
 
@@ -267,9 +255,7 @@ function write(context: OperationContext, name: string, input: Record<string, un
     subject: applied.subject,
     revision: applied.revision,
     history: entry ? { revision: entry.revision, requestId: entry.requestId, actor: entry.actor, operation: entry.operation, at: entry.at } : null,
-    data: name === 'billing.update_settings'
-      ? settingsView(settingsWithWording(storedSettings(applied.data as Parameters<typeof storedSettings>[0]), store.wording.read(request.meta.at)))
-      : applied.data,
+    data: applied.data,
   };
 }
 
@@ -331,10 +317,6 @@ function draftEdit(edit: (draft: InvoiceDraft, input: Record<string, unknown>, d
   };
 }
 
-const businessFields = [
-  'name', 'address', 'phone', 'email', 'website', 'signerName', 'signerTitle',
-  'contractorRegistrationNumber', 'contractorRegistrationExpirationDate', 'contractorBondOrDepositCents',
-] as const;
 const customerFields = ['name', 'billingAddress', 'phone', 'email'] as const;
 const invoiceChangeFields = ['customerId', 'jobId', 'taxRateBps', 'memo'] as const;
 const lineFields = ['lineId', 'description', 'amountCents', 'quantityThousandths', 'unitPriceCents'] as const;
@@ -371,164 +353,27 @@ function checkedInvoiceLine(value: unknown, field: string): InvoiceLine {
   return { ...identity, quantityThousandths, unitPriceCents, amountCents: derivedCents };
 }
 
-function readBusiness(value: unknown, current: Business): Business {
-  const record = strictObject(value, 'business', businessFields);
-  const business: Business = {
-    ...current,
-    name: optionalText(record, 'business', 'name', limits.businessName) ?? current.name,
-    address: optionalText(record, 'business', 'address', limits.businessAddress) ?? current.address,
-    phone: optionalText(record, 'business', 'phone', limits.phone) ?? current.phone,
-    email: optionalText(record, 'business', 'email', limits.email) ?? current.email,
-    website: optionalText(record, 'business', 'website', limits.businessWebsite) ?? current.website,
-    signerName: optionalText(record, 'business', 'signerName', limits.businessSigner) ?? current.signerName,
-    signerTitle: optionalText(record, 'business', 'signerTitle', limits.businessSigner) ?? current.signerTitle,
-  };
-  if (record.contractorRegistrationNumber === null) {
-    business.contractorRegistrationNumber = null;
-  } else {
-    const number = optionalText(record, 'business', 'contractorRegistrationNumber', limits.contractorRegistrationNumber);
-    if (number !== undefined) {
-      if (!number.trim() || /[\u0000-\u001f\u007f]/.test(number)) {
-        invalid('business.contractorRegistrationNumber', 'enter a registration number on one line, or use null to clear it');
-      }
-      business.contractorRegistrationNumber = number.trim();
-    }
-  }
-  const expirationDate = record.contractorRegistrationExpirationDate;
-  if (expirationDate !== undefined) {
-    if (expirationDate !== null && (typeof expirationDate !== 'string' || !isCalendarDate(expirationDate))) {
-      invalid('business.contractorRegistrationExpirationDate', 'enter a real date as YYYY-MM-DD, or use null to clear it');
-    }
-    business.contractorRegistrationExpirationDate = expirationDate;
-  }
-  const bondOrDepositCents = record.contractorBondOrDepositCents;
-  if (bondOrDepositCents !== undefined) {
-    if (bondOrDepositCents !== null && (typeof bondOrDepositCents !== 'number' || !Number.isSafeInteger(bondOrDepositCents) || bondOrDepositCents < 0)) {
-      invalid('business.contractorBondOrDepositCents', 'enter a nonnegative whole amount in cents, or use null to clear it');
-    }
-    business.contractorBondOrDepositCents = bondOrDepositCents;
-  }
-  const signer = business.signerName.trim().toLowerCase();
-  if ((Object.hasOwn(record, 'name') || Object.hasOwn(record, 'signerName')) && signer && signer === business.name.trim().toLowerCase()) {
-    throw new BillingError('signer_must_be_person', { field: 'business.signerName' });
-  }
-  return business;
-}
-
-function rejectMovedFields(value: unknown, group: 'waivers' | 'contract', wording: string[]) {
-  if (value === undefined) return;
-  const record = strictObject(value, group, [...wording, 'signerName', 'signerTitle']);
-  for (const key of wording) {
-    if (Object.hasOwn(record, key)) {
-      const field = `${group}.${key}`;
-      throw new BillingRefusal('wording_moved', `Use documents.load_wording to load ${field}.`, { field });
-    }
-  }
-  for (const key of ['signerName', 'signerTitle']) {
-    if (Object.hasOwn(record, key)) {
-      throw new BillingRefusal('signer_moved', 'Use business.signerName and business.signerTitle for the business signer.', { field: `${group}.${key}` });
-    }
-  }
-}
-
-const updateSettings = writeOperation(
-  {
-    name: 'billing.update_settings',
-    title: 'Change Billing settings',
-    description:
-      'Change the invoice number prefix and next number, the business profile and signer, or the Washington Notice to Customer details. Use documents.load_wording for document text. Issued invoices keep what they printed.',
-    app: 'Settings: Save settings',
-    subject: 'Billing settings',
-    revisioned: true,
-    properties: {
-      baseRevision: recordRevision('Billing settings (from billing.get_settings)'),
-      requestId: requestIdField,
-      prefix: { type: 'string', maxLength: 12, description: 'Invoice number prefix, such as INV-. Letters, digits and "-", up to 12 characters; may be empty.' },
-      nextNumber: { type: 'integer', minimum: 1, description: 'The sequence the next issued invoice takes. It can only be raised, never lowered.' },
-      business: {
-        type: 'object',
-        description: 'Business profile fields: name, address, phone, email, website, signerName, signerTitle. Washington notice fields: contractorRegistrationNumber (text), contractorRegistrationExpirationDate (YYYY-MM-DD), contractorBondOrDepositCents (nonnegative whole cents). Omitted fields keep their value. Send null to clear a notice field.',
+const [getSettings, updateSettings, setLogo, removeLogo, readLogo] = createBillingSettingsOperations({
+  settingsFor(store): BillingSettingsStorePort {
+    const billing = billingStoreFor(store);
+    return {
+      readSettings: () => billing.read().settings,
+      readStoredSettings: () => {
+        const { revision, prefix, nextNumber, business, logo } = billing.read().settings;
+        return { revision, prefix, nextNumber, business, logo };
       },
-      waivers: { type: 'object', description: 'Legacy settings. Use business.signerName and business.signerTitle, or documents.load_wording for text.' },
-      contract: { type: 'object', description: 'Legacy settings. Use business.signerName and business.signerTitle, or documents.load_wording for text.' },
-    },
-    required: ['baseRevision', 'requestId'],
-  },
-  (database, input) => {
-    const { settings } = database;
-    checkBase('Billing settings', settings.revision, input.baseRevision);
-    if (input.prefix !== undefined && !prefixPattern.test(input.prefix as string)) throw new BillingError('prefix_invalid', { prefix: input.prefix });
-    if (input.nextNumber !== undefined && (input.nextNumber as number) < settings.nextNumber) {
-      throw new BillingError('next_number_too_low', { nextNumber: input.nextNumber, currentNextNumber: settings.nextNumber });
-    }
-    rejectMovedFields(input.waivers, 'waivers', ['progressText', 'finalText']);
-    rejectMovedFields(input.contract, 'contract', ['text']);
-    database.settings = {
-      ...settings,
-      revision: settings.revision + 1,
-      prefix: (input.prefix as string | undefined) ?? settings.prefix,
-      nextNumber: (input.nextNumber as number | undefined) ?? settings.nextNumber,
-      business: input.business === undefined ? settings.business : readBusiness(input.business, settings.business),
+      readWording: (at) => billing.wording.read(at),
+      writeSettings: (request, change) =>
+        billing.write(request, (database) => {
+          const next = change(database.settings);
+          database.settings = next.settings;
+          return { subject: 'settings', revision: next.revision, data: next.data };
+        }),
+      storeLogo: (encoded, metadata) => storeBusinessLogo(billing.directory, encoded, metadata),
+      readLogo: (document) => readBusinessLogo(billing.directory, document),
     };
-    return { subject: 'settings', revision: database.settings.revision, data: database.settings };
   },
-);
-
-const logoWriteFields = { baseRevision: recordRevision('Billing settings (from billing.get_settings)'), requestId: requestIdField };
-
-const setLogo = writeOperation(
-  {
-    name: 'billing.set_logo', title: 'Set the business logo', description: 'Upload or replace the business logo (PNG or JPEG, 1 byte to 1 MB).',
-    app: 'Settings → Business: Add… or Replace…', subject: 'Billing settings', revisioned: true,
-    properties: {
-      ...logoWriteFields,
-      documentBase64: { type: 'string', description: 'The PNG or JPEG bytes, encoded as base64.' },
-      document: { type: 'object', description: 'Logo metadata: { fileName, mediaType }.' },
-    },
-    required: ['baseRevision', 'requestId', 'documentBase64', 'document'],
-  },
-  (database, input, context) => {
-    const settings = database.settings;
-    checkBase('Billing settings', settings.revision, input.baseRevision);
-    try {
-      settings.logo = storeBusinessLogo(context.store.directory, input.documentBase64 as string, input.document as Record<string, unknown>);
-    } catch (error) {
-      // Windows still held the staged logo after the bounded retry. Nothing was published or saved, so the same request
-      // can be sent again. The rename error stays as the cause.
-      if ((error as { logoSaveHeld?: unknown } | null)?.logoSaveHeld === true) {
-        throw Object.assign(new BillingRefusal('logo_save_busy', logoSaveBusyMessage), { cause: error });
-      }
-      throw error;
-    }
-    settings.revision += 1;
-    return { subject: 'settings', revision: settings.revision, data: { logo: settings.logo } };
-  },
-);
-
-const removeLogo = writeOperation(
-  {
-    name: 'billing.remove_logo', title: 'Remove the business logo', description: 'Clear the current business logo and retain its stored bytes.',
-    app: 'Settings → Business: Remove…', subject: 'Billing settings', revisioned: true, destructive: true,
-    properties: logoWriteFields, required: ['baseRevision', 'requestId'],
-  },
-  ({ settings }, input) => {
-    checkBase('Billing settings', settings.revision, input.baseRevision);
-    settings.logo = null;
-    settings.revision += 1;
-    return { subject: 'settings', revision: settings.revision, data: { logo: null } };
-  },
-);
-
-const readLogo = readOperation(
-  {
-    name: 'billing.read_logo', title: 'Read the current business logo', description: 'Read the logo facts and fingerprint-verified bytes as base64.',
-    app: 'Settings → Business: Logo thumbnail', subject: 'Billing settings', properties: {}, required: [],
-  },
-  ({ settings }, _input, context) => {
-    if (!settings.logo) throw new BillingRefusal('logo_not_set', 'No business logo is set.');
-    return readBusinessLogo(context.store.directory, settings.logo);
-  },
-);
+});
 
 const customerProperties = {
   name: text('Customer name, 1 to 200 characters.', limits.customerName, 1),
@@ -932,10 +777,6 @@ const voidInvoice = writeOperation(
 
 // ---------------------------------------------------------------------------------------------------------------
 // Reads
-
-const getSettings = createBillingGetSettingsOperation({
-  readSettings: (store) => billingStoreFor(store).read().settings,
-});
 
 const listCustomers = readOperation(
   {
