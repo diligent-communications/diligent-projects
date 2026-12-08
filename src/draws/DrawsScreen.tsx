@@ -56,6 +56,7 @@ import { drawsStatus, removeStatusItem, setStatusItem, type StatusItem } from '.
 import { drawNoteProps, LineFields, PanelNote, sheetRowsFor } from './DrawsSheet.tsx';
 import { PoolPane, ChargePane, AddChargePane, TaxChoice } from './DrawsPanes.tsx';
 import { DrawsRefusal, DrawSummary } from './DrawSummary.tsx';
+import { DrawsSheetPrint } from './DrawsSheetPrint.tsx';
 import { VendorBillPanel } from './VendorBills.tsx';
 import { InvoiceTab, PacketView } from './PacketView.tsx';
 import { type ApplyOptions, type Apply, localId, type PaneKey, DraftContext, type DraftStore } from './draws-screen-shared.ts';
@@ -1047,6 +1048,24 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
                   )}
                 </>
               )}
+            />
+            <DrawsSheetPrint
+              book={book}
+              draw={draw}
+              drawLabel={drawLabel}
+              locked={locked}
+              costPlusJob={costPlusJob}
+              orderedDraws={orderedDraws}
+              numbers={numbers}
+              invoices={invoices}
+              sheet={sheet}
+              amounts={amounts}
+              shown={shown}
+              total={total}
+              filter={sheetFilter}
+              show={sheetShow}
+              ownerAmounts={ownerAmounts}
+              pendingCount={Object.keys(draftPending).length}
             />
           </>
         )}

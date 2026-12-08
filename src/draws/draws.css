@@ -569,8 +569,12 @@
   .draws-screen .contingency-rows li { grid-template-columns: minmax(0, 1fr) auto; }
 }
 
+/* Print-only Draws sheet projection: hidden on screen so screen geometry stays untouched. */
+.draws-screen .draws-sheet-print { display: none; }
+
 @media print {
   @page { size: letter; margin: 0.75in; }
+  @page draws-sheet { size: letter landscape; margin: 0.5in; }
   /* A reprint shows only the frozen packet: no live sheet, totals box, vendor bills, tools or messages. */
   .draws-screen .sheet-grid, .draws-screen .draw-summary, .draws-screen .draws-error.is-banner, .draws-screen .draws-pending.is-banner, .draws-screen .draws-invoice-tools, .draws-screen .vendor-panel { display: none !important; }
   .draws-screen { display: block; padding: 0; }
@@ -588,6 +592,179 @@
   .draws-screen .draws-table th::before,
   .draws-screen .draws-table td::before { content: none; }
   .draws-screen .draws-table tr { break-inside: avoid; }
+  .draws-screen:has(.draw-packet) .draws-sheet-print,
+  .draws-screen:has(.draws-paper) .draws-sheet-print,
+  .draws-screen:has(.draws-invoice) .draws-sheet-print { display: none !important; }
+  .draws-screen .draws-sheet-print {
+    display: block;
+    page: draws-sheet;
+    color: var(--d-ink);
+    background: var(--d-paper);
+  }
+  .draws-screen .draws-sheet-print > * + * { margin-top: 10px; }
+  .draws-screen .draws-sheet-print-head h2 {
+    margin: 0 0 2px;
+    font-size: 13pt;
+    font-weight: 700;
+    line-height: 1.25;
+  }
+  .draws-screen .draws-sheet-print-notice {
+    margin: 0;
+    padding: 5px 8px;
+    border: 1px solid var(--theme-attention-edge);
+    background: var(--theme-attention-tint);
+    color: var(--theme-attention-text);
+    font-size: 8.5pt;
+    font-weight: 650;
+    break-inside: avoid;
+    page-break-inside: avoid;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+  .draws-screen .draws-sheet-print-notice.is-draft { border-style: dashed; }
+  .draws-screen .draws-sheet-print-job-summary {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 18px;
+    padding: 5px 0;
+    border-top: 1px solid var(--d-line);
+    border-bottom: 1px solid var(--d-line);
+    color: var(--d-muted);
+    font-size: 8.5pt;
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+  .draws-screen .draws-sheet-print-job-summary strong { color: var(--d-ink); }
+  .draws-screen .draws-sheet-print-held {
+    padding: 6px 8px;
+    border: 1px solid var(--d-line);
+    background: var(--theme-sheet-header);
+    font-size: 8pt;
+    break-inside: avoid;
+    page-break-inside: avoid;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+  .draws-screen .draws-sheet-print-held dl {
+    display: grid;
+    gap: 3px;
+    margin: 0 0 6px;
+  }
+  .draws-screen .draws-sheet-print-held dl > div {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px 12px;
+    align-items: baseline;
+  }
+  .draws-screen .draws-sheet-print-held dt {
+    color: var(--d-muted);
+    font-weight: 650;
+  }
+  .draws-screen .draws-sheet-print-held dd {
+    margin: 0;
+    font-variant-numeric: tabular-nums;
+  }
+  .draws-screen .draws-sheet-print-table {
+    table-layout: auto;
+    font-size: 8.5pt;
+    line-height: 1.25;
+  }
+  .draws-screen .draws-sheet-print-table[data-many-draws="true"] { font-size: 7.5pt; }
+  .draws-screen .draws-sheet-print-table th,
+  .draws-screen .draws-sheet-print-table td {
+    padding: 3.5px 5px;
+    vertical-align: top;
+  }
+  .draws-screen .draws-sheet-print-table[data-many-draws="true"] th,
+  .draws-screen .draws-sheet-print-table[data-many-draws="true"] td { padding: 3px 4px; }
+  .draws-screen .draws-sheet-print-table thead th {
+    border-bottom: 1.5px solid var(--d-ink);
+    font-size: 7.5pt;
+    vertical-align: bottom;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+  .draws-screen .draws-sheet-print-table thead th.is-selected-draw {
+    background: var(--theme-accent-tint);
+    color: var(--theme-accent-text);
+  }
+  .draws-screen .draws-sheet-print-table td.is-selected-draw {
+    background: var(--theme-accent-tint);
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+  .draws-screen .draws-sheet-print-sub {
+    display: block;
+    font-size: 6.8pt;
+    font-weight: 400;
+    color: var(--d-muted);
+    white-space: nowrap;
+  }
+  .draws-screen .draws-sheet-print-table thead th.is-selected-draw .draws-sheet-print-sub { color: var(--theme-accent-text); }
+  .draws-screen .draws-sheet-print-table td.draws-num { text-align: right; white-space: nowrap; overflow-wrap: normal; }
+  .draws-screen .draws-sheet-print-item { font-weight: 400; overflow-wrap: anywhere; }
+  .draws-screen .draws-sheet-print-item.is-indented { padding-left: 16px; }
+  .draws-screen .draws-sheet-print-tag {
+    display: inline-block;
+    margin-left: 6px;
+    color: var(--d-muted);
+    font-size: 7.5pt;
+    font-weight: 600;
+  }
+  .draws-screen .draws-sheet-print-note {
+    margin-top: 1px;
+    font-size: 7.5pt;
+    font-weight: 400;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .draws-screen .draws-sheet-print-table tr.row-band-category th {
+    background: var(--theme-band-category);
+    color: var(--theme-band-category-text);
+    font-size: 8pt;
+    font-weight: 700;
+    padding: 4px 6px;
+    break-after: avoid;
+    page-break-after: avoid;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+  .draws-screen .draws-sheet-print-table tr.row-band-sub th {
+    background: var(--theme-band-sub);
+    color: var(--theme-band-sub-text);
+    font-size: 7.8pt;
+    font-weight: 650;
+    padding: 3px 6px;
+    break-after: avoid;
+    page-break-after: avoid;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+  .draws-screen .draws-sheet-print-table tr.is-total th,
+  .draws-screen .draws-sheet-print-table tr.is-total td {
+    background: var(--theme-total);
+    font-weight: 700;
+    border-top: 1.5px solid var(--d-ink);
+    border-bottom: 1.5px solid var(--d-ink);
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+  .draws-screen .draws-sheet-print-table tr.is-closed th { color: var(--d-muted); }
+  .draws-screen .draws-sheet-print-summary {
+    margin-top: 12px;
+    max-width: 24rem;
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+  .draws-screen .draws-sheet-print-summary .draw-totals div {
+    min-height: 0;
+    padding: 3px 0;
+    font-size: 8.5pt;
+  }
+  .draws-screen .draws-sheet-print-summary .draws-meta {
+    margin-top: 6px;
+    font-size: 8pt;
+  }
 }
 .draws-screen .draws-sync.is-refused {
   border-color: var(--theme-danger-edge);
