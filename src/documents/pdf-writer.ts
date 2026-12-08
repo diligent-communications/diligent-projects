@@ -1,6 +1,13 @@
 import type { jsPDF } from 'jspdf';
 import type { PaperIdentity } from './paper.ts';
-import { serializePdfValue, serializeStreamDict, type ImportedPdfPage } from './pdf-page-import.ts';
+import {
+  serializePdfValue,
+  serializeStreamDict,
+  type CopiedObject,
+  type ImportedPdfDocument,
+  type ImportedPdfDocumentPage,
+  type ImportedPdfPage,
+} from './pdf-page-import.ts';
 import { paperFallbackFonts, type PaperFallbackFont } from './paper-text.ts';
 
 type Face = 'plain' | 'bold' | 'italic' | 'serif' | 'script';
@@ -62,58 +69,83 @@ export function pdfWriter(
     for (let offset = 0; offset < bytes.length; offset += 16384) chunks.push(String.fromCharCode(...bytes.subarray(offset, offset + 16384)));
     return chunks.join('');
   };
-  // Imported original pages, written once each as a Form XObject whose objects are copied verbatim and renumbered.
-  const imported: { name: string; page: ImportedPdfPage; objectNumber: number }[] = [];
-  function placeImported(source: ImportedPdfPage) {
-    let entry = imported.find((candidate) => candidate.page === source);
-    if (!entry) {
-      entry = { name: `OF${imported.length}`, page: source, objectNumber: 0 };
-      imported.push(entry);
-      if (imported.length === 1) {
-        const internal = pdf.internal as unknown as {
-          events: { subscribe(event: string, handler: () => void): void };
-          newObjectDeferred(): number;
-          newObjectDeferredBegin(oid: number, doOutput: boolean): number;
-          out(value: string): void;
-        };
-        internal.events.subscribe('putResources', () => {
-          for (const item of imported) {
-            const numbers = new Map<number, number>();
-            for (const object of item.page.objects) numbers.set(object.num, internal.newObjectDeferred());
-            const map = (num: number) => {
-              const mapped = numbers.get(num);
-              if (mapped === undefined) throw new Error(`Imported page object ${num} was not copied.`);
-              return mapped;
-            };
-            for (const object of item.page.objects) {
-              internal.newObjectDeferredBegin(map(object.num), true);
-              if (object.stream) {
-                internal.out(serializeStreamDict(object.value, object.stream.length, map));
-                internal.out('stream');
-                internal.out(binary(object.stream));
-                internal.out('endstream');
-              } else {
-                internal.out(serializePdfValue(object.value, map));
-              }
-              internal.out('endobj');
+  // Imported original pages, written once each as a Form XObject whose shared indirect objects are written once per source document.
+  const imported: {
+    name: string;
+    source: ImportedPdfPage | ImportedPdfDocument;
+    page: Pick<ImportedPdfDocumentPage, 'box' | 'resources' | 'content' | 'group'>;
+    objects: readonly CopiedObject[];
+    objectNumber: number;
+  }[] = [];
+  let subscribed = false;
+  function ensureImportHooks() {
+    if (subscribed) return;
+    subscribed = true;
+    const internal = pdf.internal as unknown as {
+      events: { subscribe(event: string, handler: () => void): void };
+      newObjectDeferred(): number;
+      newObjectDeferredBegin(oid: number, doOutput: boolean): number;
+      out(value: string): void;
+    };
+    internal.events.subscribe('putResources', () => {
+      const emitted = new Map<ImportedPdfPage | ImportedPdfDocument, Map<number, number>>();
+      for (const item of imported) {
+        let numbers = emitted.get(item.source);
+        if (!numbers) {
+          numbers = new Map<number, number>();
+          for (const object of item.objects) numbers.set(object.num, internal.newObjectDeferred());
+          emitted.set(item.source, numbers);
+          const map = (num: number) => {
+            const mapped = numbers!.get(num);
+            if (mapped === undefined) throw new Error(`Imported page object ${num} was not copied.`);
+            return mapped;
+          };
+          for (const object of item.objects) {
+            internal.newObjectDeferredBegin(map(object.num), true);
+            if (object.stream) {
+              internal.out(serializeStreamDict(object.value, object.stream.length, map));
+              internal.out('stream');
+              internal.out(binary(object.stream));
+              internal.out('endstream');
+            } else {
+              internal.out(serializePdfValue(object.value, map));
             }
-            const { box, content } = item.page;
-            item.objectNumber = internal.newObjectDeferred();
-            internal.newObjectDeferredBegin(item.objectNumber, true);
-            const filter = content.filter ? `/Filter ${serializePdfValue(content.filter, map)}` : '';
-            const parms = content.decodeParms ? `/DecodeParms ${serializePdfValue(content.decodeParms, map)}` : '';
-            internal.out(`<</Type /XObject /Subtype /Form /FormType 1 /BBox [${box.join(' ')}] /Matrix [1 0 0 1 0 0] `
-              + `/Resources ${serializePdfValue(item.page.resources, map)} ${filter}${parms}/Length ${content.bytes.length}>>`);
-            internal.out('stream');
-            internal.out(binary(content.bytes));
-            internal.out('endstream');
             internal.out('endobj');
           }
-        });
-        internal.events.subscribe('putXobjectDict', () => {
-          for (const item of imported) internal.out(`/${item.name} ${item.objectNumber} 0 R`);
-        });
+        }
+        const map = (num: number) => {
+          const mapped = numbers!.get(num);
+          if (mapped === undefined) throw new Error(`Imported page object ${num} was not copied.`);
+          return mapped;
+        };
+        const { box, content, group } = item.page;
+        item.objectNumber = internal.newObjectDeferred();
+        internal.newObjectDeferredBegin(item.objectNumber, true);
+        const groupEntry = group ? `/Group ${serializePdfValue(group, map)} ` : '';
+        const filter = content.filter ? `/Filter ${serializePdfValue(content.filter, map)}` : '';
+        const parms = content.decodeParms ? `/DecodeParms ${serializePdfValue(content.decodeParms, map)}` : '';
+        internal.out(`<</Type /XObject /Subtype /Form /FormType 1 /BBox [${box.join(' ')}] /Matrix [1 0 0 1 0 0] `
+          + `${groupEntry}/Resources ${serializePdfValue(item.page.resources, map)} ${filter}${parms}/Length ${content.bytes.length}>>`);
+        internal.out('stream');
+        internal.out(binary(content.bytes));
+        internal.out('endstream');
+        internal.out('endobj');
       }
+    });
+    internal.events.subscribe('putXobjectDict', () => {
+      for (const item of imported) internal.out(`/${item.name} ${item.objectNumber} 0 R`);
+    });
+  }
+  function placeImported(
+    source: ImportedPdfPage | ImportedPdfDocument,
+    page: Pick<ImportedPdfDocumentPage, 'box' | 'resources' | 'content' | 'group'>,
+    objects: readonly CopiedObject[],
+  ) {
+    let entry = imported.find((candidate) => candidate.source === source && candidate.page === page);
+    if (!entry) {
+      entry = { name: `OF${imported.length}`, source, page, objects, objectNumber: 0 };
+      imported.push(entry);
+      ensureImportHooks();
     }
     // The imported page draws in its own PDF user space, which matches this page's: no scaling or offset.
     (pdf.internal as unknown as { write(...values: string[]): void }).write('q 1 0 0 1 0 0 cm', `/${entry.name} Do`, 'Q');
@@ -150,12 +182,18 @@ export function pdfWriter(
     },
     /** Draw an imported original page full size, then each designated field value in the form's Times-Roman. */
     importedPage(source: ImportedPdfPage, fields: readonly { value: string; x: number; y: number; size: number }[]) {
-      placeImported(source);
+      placeImported(source, source, source.objects);
       for (const field of fields) {
         if (!field.value) continue;
         pdf.setFont('times', 'normal').setFontSize(field.size).setTextColor(0);
         pdf.text(field.value, field.x, field.y, { align: 'left', ...{ doKerning: false } });
       }
+    },
+    /** Draw one page of an imported multi-page original PDF verbatim, sharing embedded resources across its pages. */
+    importedDocumentPage(document: ImportedPdfDocument, pageIndex: number) {
+      const target = document.pages[pageIndex];
+      if (!target) throw new Error(`Imported PDF has no page ${pageIndex + 1}.`);
+      placeImported(document, target, document.objects);
     },
     bytes() {
       return new Uint8Array(pdf.output('arraybuffer'));
