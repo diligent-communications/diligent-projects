@@ -13,6 +13,7 @@ import {
   type DrawSheetRow,
   type DrawShow,
 } from './draws-sheet.ts';
+import { planDrawsSheetPrint, type PrintSheetSection } from './draws-sheet-print.ts';
 import { ReadOnlyDrawAmount } from './DrawsSheet.tsx';
 import { contingencyLedger, drawTotals, isHeldCarriedDraft } from './engine.ts';
 import {
@@ -109,11 +110,191 @@ export function DrawsSheetPrint({
   const closeout = !locked && draw.final && !held ? buildDraftPacketPreview(book, draw.drawId).totals.final?.overall : undefined;
   const trimmedFilter = filter.trim();
   const filtered = shown !== total || Boolean(trimmedFilter) || show !== 'All';
+  const filterSummary = filtered
+    ? ` · ${shown} of ${total} lines${show !== 'All' ? ` · ${show}` : ''}${trimmedFilter ? ` · Filter: ${trimmedFilter}` : ''}`
+    : '';
   const printableRows = sheet.filter((row) => row.kind !== 'add' && row.kind !== 'change-order-add');
-  const colCount = 2 + orderedDraws.length + (costPlusJob ? 0 : 1) + 3;
+  const plan = planDrawsSheetPrint({
+    orderedDraws,
+    numbers,
+    invoices,
+    costPlusJob,
+    rows: printableRows,
+    amounts,
+    nextDrawNumber,
+  });
+
+  function renderTable(section: PrintSheetSection) {
+    const colCount = 1
+      + (section.includeApproved ? 1 : 0)
+      + section.draws.length
+      + (section.includeTrailing ? (costPlusJob ? 3 : 4) : 0);
+    return (
+      <table
+        className="draws-table draws-sheet-print-table"
+        data-many-draws={plan.compact ? 'true' : undefined}
+        data-sheet-print-table-section={plan.split ? section.index + 1 : undefined}
+        aria-label={plan.split ? `Lines on ${drawLabel} (${section.label})` : `Lines on ${drawLabel}`}
+      >
+        <thead>
+          <tr>
+            <th scope="col" className="draws-sheet-print-item">Estimate line</th>
+            {section.includeApproved ? <th scope="col" className="draws-num">Approved</th> : null}
+            {section.draws.map((col) => {
+              const selected = col.draw.drawId === draw.drawId;
+              return (
+                <th key={col.draw.drawId} scope="col" className={`draws-num${selected ? ' is-selected-draw' : ''}`}>
+                  <span>{col.title}</span>
+                  <span className="draws-sheet-print-sub">{col.subtitle}</span>
+                </th>
+              );
+            })}
+            {section.includeTrailing ? (
+              <>
+                {costPlusJob ? null : <th scope="col" className="draws-num">%</th>}
+                <th scope="col" className="draws-num">Left</th>
+                <th scope="col" className="draws-num">Final</th>
+                <th scope="col" className="draws-num">Difference</th>
+              </>
+            ) : null}
+          </tr>
+        </thead>
+        <tbody>
+          {printableRows.length === 0 ? (
+            <tr>
+              <td colSpan={colCount} className="draws-empty">This Draw has no lines.</td>
+            </tr>
+          ) : printableRows.map((row) => {
+            if (row.kind === 'band') {
+              return (
+                <tr key={row.key} className={row.className} data-sheet-print-row="band">
+                  <th scope="colgroup" colSpan={colCount}>{row.name}</th>
+                </tr>
+              );
+            }
+            if (row.kind === 'total') {
+              const limit = costPlusJob && row.key !== 'whole-job' ? row.totals.billableCents ?? null : row.totals.leftCents;
+              return (
+                <tr key={row.key} className="is-total" data-sheet-print-row="total" data-total-key={row.key}>
+                  <th scope="row" className="draws-sheet-print-item">{row.label}</th>
+                  {section.includeApproved ? <td className="draws-num"><Money cents={row.totals.approvedCents} /></td> : null}
+                  {section.draws.map((col) => (
+                    <td key={col.draw.drawId} className={`draws-num${col.draw.drawId === draw.drawId ? ' is-selected-draw' : ''}`}>
+                      <ReadOnlyDrawAmount cents={row.totals.amounts[col.draw.drawId] ?? 0} />
+                    </td>
+                  ))}
+                  {section.includeTrailing ? (
+                    <>
+                      {costPlusJob ? null : <td className="draws-num" />}
+                      <td className="draws-num"><Money cents={limit} /></td>
+                      <td className="draws-num"><Money cents={row.totals.finalCents} /></td>
+                      <td className="draws-num"><Money cents={row.totals.differenceCents} /></td>
+                    </>
+                  ) : null}
+                </tr>
+              );
+            }
+            if (row.kind === 'contingency') {
+              const charge = row.row;
+              const meta = [row.lineLabel ? `For ${row.lineLabel}` : null, charge.costCode ? `Cost code ${charge.costCode}` : null].filter(Boolean).join(' · ');
+              return (
+                <tr key={row.key} data-sheet-print-row="contingency" data-row-id={charge.rowId}>
+                  <th scope="row" className={`draws-sheet-print-item${row.indented ? ' is-indented' : ''}`}>
+                    <span>Contingency · {charge.description}</span>
+                    {meta ? <div className="draws-meta draws-sheet-print-note">{meta}</div> : null}
+                  </th>
+                  {section.includeApproved ? <td className="draws-num"><Money cents={null} /></td> : null}
+                  {section.draws.map((col) => (
+                    <td key={col.draw.drawId} className={`draws-num${col.draw.drawId === draw.drawId ? ' is-selected-draw' : ''}`}>
+                      <Money cents={col.draw.drawId === row.drawId ? charge.amountCents : null} />
+                    </td>
+                  ))}
+                  {section.includeTrailing ? (
+                    <>
+                      {costPlusJob ? null : <td className="draws-num"><Money cents={null} /></td>}
+                      <td className="draws-num"><Money cents={null} /></td>
+                      <td className="draws-num"><Money cents={charge.amountCents} /></td>
+                      <td className="draws-num"><Money cents={charge.amountCents} /></td>
+                    </>
+                  ) : null}
+                </tr>
+              );
+            }
+            if (row.kind === 'change-order-draft') {
+              const savedNote = draw.entries.find((entry) => entry.lineId === row.order.changeOrderId)?.note ?? '';
+              return (
+                <tr key={row.key} data-sheet-print-row="change-order-draft" data-line-id={row.order.changeOrderId}>
+                  <th scope="row" className={`draws-sheet-print-item${row.indented ? ' is-indented' : ''}`}>
+                    <span>CO draft · {row.order.description}</span>
+                    <span className="draws-sheet-print-tag">Draft</span>
+                    {savedNote ? <div className="draws-meta draws-sheet-print-note">{savedNote}</div> : null}
+                  </th>
+                  {section.includeApproved ? <td className="draws-num"><Money cents={row.order.amountCents} /></td> : null}
+                  {section.draws.map((col) => (
+                    <td key={col.draw.drawId} className={`draws-num${col.draw.drawId === draw.drawId ? ' is-selected-draw' : ''}`}>
+                      <ReadOnlyDrawAmount cents={0} />
+                    </td>
+                  ))}
+                  {section.includeTrailing ? (
+                    <>
+                      {costPlusJob ? null : <td className="draws-num"><Money cents={null} /></td>}
+                      <td className="draws-num"><Money cents={null} /></td>
+                      <td className="draws-num"><Money cents={null} /></td>
+                      <td className="draws-num"><Money cents={null} /></td>
+                    </>
+                  ) : null}
+                </tr>
+              );
+            }
+            if (row.kind !== 'line') return null;
+            const line = row.line;
+            const { finalCents, differenceCents } = lineFinish(line);
+            const allocation = line.releasedCents == null
+              ? null
+              : `Bid ${formatMoney(line.acceptedCents)} · Released ${formatMoney(line.releasedCents)}`;
+            return (
+              <tr key={row.key} className={line.done ? 'is-closed' : undefined} data-sheet-print-row="line" data-line-id={line.lineId}>
+                <th scope="row" className={`draws-sheet-print-item${row.indented ? ' is-indented' : ''}`}>
+                  <span>{line.group && line.costCode ? `${line.costCode} — ` : ''}{line.label}</span>
+                  {line.done ? <span className="draws-sheet-print-tag">Closed</span> : null}
+                  {allocation ? <div className="draws-meta draws-sheet-print-note">{allocation}</div> : null}
+                  {line.note ? <div className="draws-meta draws-sheet-print-note">{line.note}</div> : null}
+                </th>
+                {section.includeApproved ? <td className="draws-num"><Money cents={line.approvedCents} /></td> : null}
+                {section.draws.map((col) => {
+                  const cents = amounts.get(col.draw.drawId)?.lines.get(line.lineId) ?? 0;
+                  return (
+                    <td key={col.draw.drawId} className={`draws-num${col.draw.drawId === draw.drawId ? ' is-selected-draw' : ''}`}>
+                      {cents === 0 && col.draw.issue ? null : <ReadOnlyDrawAmount cents={cents} />}
+                    </td>
+                  );
+                })}
+                {section.includeTrailing ? (
+                  <>
+                    {costPlusJob ? null : (
+                      <td className="draws-num">
+                        {line.pricing === 'cost_plus' ? 'Cost+' : line.percentCompleteBps == null ? <span className="money-missing">—</span> : formatRate(line.percentCompleteBps)}
+                      </td>
+                    )}
+                    <td className="draws-num"><Money cents={lineLimitCell(line, costPlusJob)} /></td>
+                    <td className="draws-num"><Money cents={finalCents} /></td>
+                    <td className="draws-num"><Money cents={differenceCents} /></td>
+                  </>
+                ) : null}
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    );
+  }
 
   return (
-    <article className="draws-sheet-print" aria-label={`Printable Draws sheet for ${pickerLabel}`}>
+    <article
+      className="draws-sheet-print"
+      data-wide-split={plan.split ? 'true' : undefined}
+      aria-label={`Printable Draws sheet for ${pickerLabel}`}
+    >
       <header className="draws-sheet-print-head">
         <div>
           <h2>
@@ -122,7 +303,7 @@ export function DrawsSheetPrint({
           </h2>
           <p className="draws-meta">
             {book.customerLabel} · {book.jobLabel}
-            {filtered ? ` · ${shown} of ${total} lines${show !== 'All' ? ` · ${show}` : ''}${trimmedFilter ? ` · Filter: ${trimmedFilter}` : ''}` : null}
+            {filterSummary || null}
           </p>
         </div>
       </header>
@@ -180,150 +361,42 @@ export function DrawsSheetPrint({
         </section>
       ) : null}
 
-      <table
-        className="draws-table draws-sheet-print-table"
-        data-many-draws={orderedDraws.length > 5 ? 'true' : undefined}
-        aria-label={`Lines on ${drawLabel}`}
-      >
-        <thead>
-          <tr>
-            <th scope="col" className="draws-sheet-print-item">Estimate line</th>
-            <th scope="col" className="draws-num">Approved</th>
-            {orderedDraws.map((item) => {
-              const itemNumber = numbers.get(item.drawId);
-              const itemInvoice = ownValue(invoices, item.drawId);
-              const invoiceNumber = itemInvoice?.number ?? item.issue?.invoiceNumber;
-              const state = item.status === 'draft' ? 'Draft' : itemInvoice?.status === 'void' ? 'Void' : 'Issued';
-              const subtitle = [
-                ...(drawKindLabel(item) === 'Final Draw' ? ['Final'] : []),
-                itemNumber === undefined ? `after Draw ${nextDrawNumber}` : state,
-                ...(invoiceNumber && item.issue ? [invoiceNumber] : []),
-              ].join(' · ');
-              const selected = item.drawId === draw.drawId;
-              return (
-                <th key={item.drawId} scope="col" className={`draws-num${selected ? ' is-selected-draw' : ''}`}>
-                  <span>{itemNumber === undefined ? 'Draft' : `Draw ${itemNumber}`}</span>
-                  <span className="draws-sheet-print-sub">{subtitle}</span>
-                </th>
-              );
-            })}
-            {costPlusJob ? null : <th scope="col" className="draws-num">%</th>}
-            <th scope="col" className="draws-num">Left</th>
-            <th scope="col" className="draws-num">Final</th>
-            <th scope="col" className="draws-num">Difference</th>
-          </tr>
-        </thead>
-        <tbody>
-          {printableRows.length === 0 ? (
-            <tr>
-              <td colSpan={colCount} className="draws-empty">This Draw has no lines.</td>
-            </tr>
-          ) : printableRows.map((row) => {
-            if (row.kind === 'band') {
-              return (
-                <tr key={row.key} className={row.className} data-sheet-print-row="band">
-                  <th scope="colgroup" colSpan={colCount}>{row.name}</th>
-                </tr>
-              );
-            }
-            if (row.kind === 'total') {
-              const limit = costPlusJob && row.key !== 'whole-job' ? row.totals.billableCents ?? null : row.totals.leftCents;
-              return (
-                <tr key={row.key} className="is-total" data-sheet-print-row="total" data-total-key={row.key}>
-                  <th scope="row" className="draws-sheet-print-item">{row.label}</th>
-                  <td className="draws-num"><Money cents={row.totals.approvedCents} /></td>
-                  {orderedDraws.map((item) => (
-                    <td key={item.drawId} className={`draws-num${item.drawId === draw.drawId ? ' is-selected-draw' : ''}`}>
-                      <ReadOnlyDrawAmount cents={row.totals.amounts[item.drawId] ?? 0} />
-                    </td>
-                  ))}
-                  {costPlusJob ? null : <td className="draws-num" />}
-                  <td className="draws-num"><Money cents={limit} /></td>
-                  <td className="draws-num"><Money cents={row.totals.finalCents} /></td>
-                  <td className="draws-num"><Money cents={row.totals.differenceCents} /></td>
-                </tr>
-              );
-            }
-            if (row.kind === 'contingency') {
-              const charge = row.row;
-              const meta = [row.lineLabel ? `For ${row.lineLabel}` : null, charge.costCode ? `Cost code ${charge.costCode}` : null].filter(Boolean).join(' · ');
-              return (
-                <tr key={row.key} data-sheet-print-row="contingency" data-row-id={charge.rowId}>
-                  <th scope="row" className={`draws-sheet-print-item${row.indented ? ' is-indented' : ''}`}>
-                    <span>Contingency · {charge.description}</span>
-                    {meta ? <div className="draws-meta draws-sheet-print-note">{meta}</div> : null}
-                  </th>
-                  <td className="draws-num"><Money cents={null} /></td>
-                  {orderedDraws.map((item) => (
-                    <td key={item.drawId} className={`draws-num${item.drawId === draw.drawId ? ' is-selected-draw' : ''}`}>
-                      <Money cents={item.drawId === row.drawId ? charge.amountCents : null} />
-                    </td>
-                  ))}
-                  {costPlusJob ? null : <td className="draws-num"><Money cents={null} /></td>}
-                  <td className="draws-num"><Money cents={null} /></td>
-                  <td className="draws-num"><Money cents={charge.amountCents} /></td>
-                  <td className="draws-num"><Money cents={charge.amountCents} /></td>
-                </tr>
-              );
-            }
-            if (row.kind === 'change-order-draft') {
-              const savedNote = draw.entries.find((entry) => entry.lineId === row.order.changeOrderId)?.note ?? '';
-              return (
-                <tr key={row.key} data-sheet-print-row="change-order-draft" data-line-id={row.order.changeOrderId}>
-                  <th scope="row" className={`draws-sheet-print-item${row.indented ? ' is-indented' : ''}`}>
-                    <span>CO draft · {row.order.description}</span>
-                    <span className="draws-sheet-print-tag">Draft</span>
-                    {savedNote ? <div className="draws-meta draws-sheet-print-note">{savedNote}</div> : null}
-                  </th>
-                  <td className="draws-num"><Money cents={row.order.amountCents} /></td>
-                  {orderedDraws.map((item) => (
-                    <td key={item.drawId} className={`draws-num${item.drawId === draw.drawId ? ' is-selected-draw' : ''}`}>
-                      <ReadOnlyDrawAmount cents={0} />
-                    </td>
-                  ))}
-                  {costPlusJob ? null : <td className="draws-num"><Money cents={null} /></td>}
-                  <td className="draws-num"><Money cents={null} /></td>
-                  <td className="draws-num"><Money cents={null} /></td>
-                  <td className="draws-num"><Money cents={null} /></td>
-                </tr>
-              );
-            }
-            if (row.kind !== 'line') return null;
-            const line = row.line;
-            const { finalCents, differenceCents } = lineFinish(line);
-            const allocation = line.releasedCents == null
-              ? null
-              : `Bid ${formatMoney(line.acceptedCents)} · Released ${formatMoney(line.releasedCents)}`;
-            return (
-              <tr key={row.key} className={line.done ? 'is-closed' : undefined} data-sheet-print-row="line" data-line-id={line.lineId}>
-                <th scope="row" className={`draws-sheet-print-item${row.indented ? ' is-indented' : ''}`}>
-                  <span>{line.group && line.costCode ? `${line.costCode} — ` : ''}{line.label}</span>
-                  {line.done ? <span className="draws-sheet-print-tag">Closed</span> : null}
-                  {allocation ? <div className="draws-meta draws-sheet-print-note">{allocation}</div> : null}
-                  {line.note ? <div className="draws-meta draws-sheet-print-note">{line.note}</div> : null}
-                </th>
-                <td className="draws-num"><Money cents={line.approvedCents} /></td>
-                {orderedDraws.map((item) => {
-                  const cents = amounts.get(item.drawId)?.lines.get(line.lineId) ?? 0;
-                  return (
-                    <td key={item.drawId} className={`draws-num${item.drawId === draw.drawId ? ' is-selected-draw' : ''}`}>
-                      {cents === 0 && item.issue ? null : <ReadOnlyDrawAmount cents={cents} />}
-                    </td>
-                  );
-                })}
-                {costPlusJob ? null : (
-                  <td className="draws-num">
-                    {line.pricing === 'cost_plus' ? 'Cost+' : line.percentCompleteBps == null ? <span className="money-missing">—</span> : formatRate(line.percentCompleteBps)}
-                  </td>
-                )}
-                <td className="draws-num"><Money cents={lineLimitCell(line, costPlusJob)} /></td>
-                <td className="draws-num"><Money cents={finalCents} /></td>
-                <td className="draws-num"><Money cents={differenceCents} /></td>
-              </tr>
-            );
-          })}
-        </tbody>
-      </table>
+      {plan.split ? plan.sections.map((section) => (
+        <section
+          key={section.index}
+          className="draws-sheet-print-section"
+          data-sheet-print-section={section.index + 1}
+          data-sheet-print-sections={section.total}
+          aria-label={`Columns ${section.index + 1} of ${section.total}: ${section.label}`}
+        >
+          {section.index === 0 ? (
+            <div className="draws-sheet-print-section-head" data-sheet-print-section-head="first">
+              <span className="draws-sheet-print-section-range">{section.label}</span>
+              <span className="draws-sheet-print-section-count">Columns {section.index + 1} of {section.total}</span>
+            </div>
+          ) : (
+            <header className="draws-sheet-print-section-head is-continuation" data-sheet-print-section-head="continuation">
+              <div className="draws-sheet-print-continuation-title">
+                <strong>
+                  Draws · {pickerLabel}
+                  {costPlusJob ? ' · Cost-Plus' : null}
+                </strong>
+                <span className="draws-meta">
+                  {book.customerLabel} · {book.jobLabel}
+                  {filterSummary}
+                  {!locked ? ' · Draft preview' : null}
+                  {held ? ' · Billing held' : null}
+                </span>
+              </div>
+              <div className="draws-sheet-print-section-meta">
+                <span className="draws-sheet-print-section-range">{section.label}</span>
+                <span className="draws-sheet-print-section-count">Columns {section.index + 1} of {section.total}</span>
+              </div>
+            </header>
+          )}
+          {renderTable(section)}
+        </section>
+      )) : renderTable(plan.sections[0]!)}
 
       <section className="draws-sheet-print-summary" aria-label="Draw totals">
         <dl className="draw-totals">

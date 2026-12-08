@@ -27,8 +27,17 @@ import { sampleBusiness } from '../../checks/paper-fixture.ts';
 import { drawsStoreFor } from '../../server/draws-store.ts';
 import { createJobStore } from '../../server/job-store.ts';
 import { runOperation, type OperationAnswer } from '../../server/operations.ts';
-import { createDraft } from './engine.ts';
-import type { DrawBook } from './model.ts';
+import { createDraft, drawHelperRows } from './engine.ts';
+import { drawNumbers, drawSheetRows, pendingDrawNumber } from './draws-sheet.ts';
+import {
+  PRINT_MAX_NUMERIC_WIDTH_PX,
+  PRINT_MIN_ITEM_WIDTH_PX,
+  formatPrintDrawRange,
+  planDrawsSheetPrint,
+} from './draws-sheet-print.ts';
+import type { Draw, DrawBook } from './model.ts';
+import { groupLinesForPacket } from './packet.ts';
+import { drawColumnAmounts, sheetDraws } from './sheet-figures.ts';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const window = new Window({ settings: { enableJavaScriptEvaluation: false } });
@@ -282,6 +291,12 @@ test('CSS keeps the print-only sheet hidden on screen, shows it cleanly in print
   assert.match(printCss, /\.draws-screen \.draws-sheet-print\s*\{[^}]*display:\s*block;[^}]*page:\s*draws-sheet;/);
   assert.match(printCss, /\.draws-screen:has\(\.draw-packet\)\s*\.draws-sheet-print,\s*\.draws-screen:has\(\.draws-paper\)\s*\.draws-sheet-print,\s*\.draws-screen:has\(\.draws-invoice\)\s*\.draws-sheet-print\s*\{\s*display:\s*none\s*!important;\s*\}/);
   assert.match(printCss, /\.draws-sheet-print-table\s+td\.draws-num[^{]*\{[^}]*text-align:\s*right;[^}]*white-space:\s*nowrap;/);
+
+  // Wide-sheet page-break and readable-width invariants in print CSS.
+  assert.match(printCss, /\.draws-screen \.draws-sheet-print-section \+ \.draws-sheet-print-section\s*\{[^}]*break-before:\s*page;[^}]*page-break-before:\s*always;/);
+  assert.match(printCss, /\.draws-screen \.draws-sheet-print-section-head\s*\{[^}]*break-after:\s*avoid;[^}]*page-break-after:\s*avoid;/);
+  assert.match(printCss, /\.draws-screen \.draws-sheet-print-table thead th\.draws-sheet-print-item\s*\{\s*min-width:\s*2\.3in;\s*\}/);
+  assert.doesNotMatch(printCss, /\.draws-screen \.draws-sheet-print-notice\s*\{[^}]*\bmargin:\s*0;/);
 });
 
 test('held carried draft (Pine) renders complete nonblank printable sheet on desktop and narrow screens with exact amounts, row counts, held/draft wording, and suppressed unapproved totals', async (t) => {
@@ -554,4 +569,444 @@ test('held Packet refusal and ordinary Packet preview remain completely unchange
   await waitFor(() => cedarHost.querySelectorAll('.paper-preview svg').length > 0, () => 'ordinary Cedar Packet preview');
   assert.equal(cedarHost.querySelector('.draws-sheet-print'), null, 'ordinary Packet view removes .draws-sheet-print');
   assert.equal([...cedarHost.querySelectorAll('button')].some((b) => b.textContent === 'Download PDF'), true);
+});
+
+function buildWideSyntheticBook(
+  base: DrawBook,
+  options: {
+    drawCount: number;
+    extraUnnumberedDrafts?: number;
+    lineCount?: number;
+    largeAmounts?: boolean;
+    longLabels?: boolean;
+    held?: boolean;
+    costPlus?: boolean;
+    perLineBaseCents?: number;
+  },
+): DrawBook {
+  const {
+    drawCount,
+    extraUnnumberedDrafts = 0,
+    lineCount = 12,
+    largeAmounts = false,
+    longLabels = false,
+    held = true,
+    costPlus = false,
+    perLineBaseCents,
+  } = options;
+  const book = structuredClone(base);
+  book.pricing = costPlus ? 'cost_plus' : 'fixed_price';
+  book.categories = [
+    { categoryId: 'wide-cat-1', code: '01', name: 'Synthetic Structural and Envelope Work' },
+    { categoryId: 'wide-cat-2', code: '02', name: 'Synthetic Mechanical, Electrical, and Finishes' },
+  ];
+  const baseLineCents = perLineBaseCents ?? (largeAmounts ? 123_456_789 : 18_500_00);
+  book.lines = Array.from({ length: lineCount }, (_, index) => {
+    const n = index + 1;
+    const categoryId = index < Math.ceil(lineCount / 2) ? 'wide-cat-1' : 'wide-cat-2';
+    const label = longLabels
+      ? `Synthetic Estimate Line ${n} — Engineered structural framing, weather barrier, flashing, and finish trim assembly`
+      : `Synthetic work line ${n}`;
+    return {
+      lineId: `wide-line-${n}`,
+      categoryId,
+      pricing: costPlus ? 'cost_plus' : 'fixed_price',
+      label,
+      approvedCents: baseLineCents + n * (largeAmounts ? 10_000_00 : 25_000),
+      markupBps: 2000,
+      manualCostCents: null,
+      overrideCostCents: null,
+      costCode: null,
+      done: n === 1,
+    };
+  });
+  book.changeOrders = [];
+  const issuedCount = Math.max(0, drawCount - 1);
+  const draws: Draw[] = [];
+  const totalApproved = book.lines.reduce((sum, line) => sum + line.approvedCents, 0);
+  const billedSoFar = new Map<string, number>();
+
+  for (let d = 1; d <= drawCount; d += 1) {
+    const isDraft = d > issuedCount;
+    const entries = book.lines.map((line, idx) => {
+      const prior = billedSoFar.get(line.lineId) ?? 0;
+      const step = largeAmounts
+        ? (idx === 0 && d === 1 ? 123_456_789 : Math.floor((line.approvedCents - prior) / Math.max(1, drawCount - d + 2)))
+        : (d * 10_000 + (idx + 1) * 325);
+      const currentCents = Math.max(0, Math.min(step, Math.max(0, line.approvedCents - prior)));
+      billedSoFar.set(line.lineId, prior + currentCents);
+      return {
+        lineId: line.lineId,
+        currentCents,
+        percentCompleteBps: null,
+        note: isDraft && idx === 0 && longLabels
+          ? 'Synthetic long working note confirming site inspection, phased delivery, and verified schedule progress'
+          : undefined,
+      };
+    });
+    const drawCharge = entries.reduce((sum, entry) => sum + entry.currentCents, 0);
+    const drawId = `wide-draw-${d}`;
+    if (isDraft) {
+      draws.push({
+        drawId,
+        status: 'draft',
+        entries,
+        contingencyRows: [
+          {
+            rowId: `wide-cont-${d}`,
+            description: longLabels
+              ? 'Synthetic field contingency adjustment for additional temporary weather protection'
+              : 'Synthetic extra cleanup',
+            amountCents: largeAmounts ? 1_234_567 : 12_500,
+            attributedLineId: null,
+            costCode: '99.1',
+            taxable: true,
+          },
+        ],
+        issue: null,
+      });
+    } else {
+      draws.push({
+        drawId,
+        status: 'issued',
+        entries,
+        contingencyRows: [],
+        issue: {
+          drawNumber: d,
+          chargeId: `wide-charge-${d}`,
+          requestId: `wide-req-${d}`,
+          issuedAt: `2026-11-${String(Math.min(28, d)).padStart(2, '0')}T12:00:00.000Z`,
+          actor: { kind: 'agent', label: 'Synthetic wide test' },
+          original: held ? { unavailable: true, sourceRevision: `synthetic-wide-${d}`, evidence: 'Synthetic wide archive' } : undefined,
+          snapshot: {
+            schema: 'draw-packet/v2',
+            jobId: book.jobId,
+            jobLabel: book.jobLabel,
+            customerLabel: book.customerLabel,
+            drawId,
+            drawNumber: d,
+            chargeId: `wide-charge-${d}`,
+            issuedAt: `2026-11-${String(Math.min(28, d)).padStart(2, '0')}T12:00:00.000Z`,
+            issueDate: `2026-11-${String(Math.min(28, d)).padStart(2, '0')}`,
+            digest: String(d).padStart(64, '0'),
+            taxRateBps: null,
+            amountsIncludeTax: true,
+            groups: book.categories.map((cat) => ({
+              categoryId: cat.categoryId,
+              code: cat.code,
+              heading: cat.name,
+              lines: book.lines
+                .filter((line) => line.categoryId === cat.categoryId)
+                .map((line) => {
+                  const currentCents = entries.find((entry) => entry.lineId === line.lineId)!.currentCents;
+                  return {
+                    lineId: line.lineId,
+                    label: line.label,
+                    approvedCents: line.approvedCents,
+                    priorCents: 0,
+                    currentCents,
+                    remainingCents: Math.max(0, line.approvedCents - currentCents),
+                    done: line.done,
+                  };
+                }),
+            })),
+            changeOrders: [],
+            contingency: { label: book.contingency.label, fundedCents: 0, priorIssuedCents: 0, currentCents: 0, remainingAfterCents: 0, rows: [] },
+            charges: [{ kind: costPlus ? 'cost-plus' : 'fixed-price', amountCents: drawCharge }],
+            totals: {
+              contractCents: totalApproved,
+              fixedPrice: { approvedCents: totalApproved, priorCents: 0, currentCents: drawCharge, remainingCents: Math.max(0, totalApproved - drawCharge) },
+              fixedPriceCurrentCents: costPlus ? 0 : drawCharge,
+              contingencyCurrentCents: 0,
+              priorBilledCents: 0,
+              subtotalCents: null,
+              taxableCents: 0,
+              taxCents: null,
+              customerChargeCents: drawCharge,
+              balanceCents: Math.max(0, totalApproved - drawCharge),
+            },
+          },
+        },
+      });
+    }
+  }
+
+  for (let extra = 1; extra <= extraUnnumberedDrafts; extra += 1) {
+    draws.push({
+      drawId: `wide-extra-draft-${extra}`,
+      status: 'draft',
+      entries: book.lines.map((line) => ({ lineId: line.lineId, currentCents: 0, percentCompleteBps: null })),
+      contingencyRows: [],
+      issue: null,
+    });
+  }
+
+  book.draws = draws;
+  if (held) {
+    book.transfer = {
+      ...book.transfer!,
+      billingHold: { reason: 'contract_and_funding_basis_pending', at: '2026-12-07T12:00:00.000Z' },
+      carriedDraftId: `wide-draw-${drawCount}`,
+    };
+  } else {
+    delete book.transfer;
+  }
+  return book;
+}
+
+function planForBook(book: DrawBook, drawId: string) {
+  const orderedDraws = sheetDraws(book);
+  const numbers = drawNumbers(orderedDraws);
+  const amounts = drawColumnAmounts(book, orderedDraws);
+  const draw = book.draws.find((item) => item.drawId === drawId)!;
+  const rows = groupLinesForPacket(book, drawHelperRows(book, draw.drawId)).flatMap((group) => group.lines);
+  const sheet = drawSheetRows(book, rows, orderedDraws, amounts, draw.status !== 'issued');
+  const printableRows = sheet.filter((row) => row.kind !== 'add' && row.kind !== 'change-order-add');
+  return planDrawsSheetPrint({
+    orderedDraws,
+    numbers,
+    costPlusJob: book.pricing === 'cost_plus',
+    rows: printableRows,
+    amounts,
+    nextDrawNumber: pendingDrawNumber(orderedDraws),
+  });
+}
+
+test('normal-width control (Pine and Cedar) keeps unsplit single-table print output with readable Estimate line width', async (t) => {
+  const { pineBook, cedarBook } = seedBooks(t);
+  for (const [label, book, drawId] of [
+    ['Pine', pineBook, 'pine-draw-4'],
+    ['Cedar', cedarBook, 'draw-4'],
+  ] as const) {
+    const plan = planForBook(book, drawId);
+    assert.equal(plan.split, false, `${label} stays single-table (unsplit)`);
+    assert.equal(plan.compact, false, `${label} stays normal density`);
+    assert.equal(plan.sections.length, 1, `${label} has 1 section`);
+    assert.ok(plan.sections[0]!.estimatedItemWidthPx >= PRINT_MIN_ITEM_WIDTH_PX, `${label} Estimate line >= ${PRINT_MIN_ITEM_WIDTH_PX}px`);
+
+    const host = await mount(t, createElement(DrawsScreen, { initialBook: book, initialDrawId: drawId }));
+    const printRoot = host.querySelector('.draws-sheet-print')!;
+    assert.equal(printRoot.getAttribute('data-wide-split'), null, `${label} has no data-wide-split`);
+    assert.equal(printRoot.querySelectorAll('.draws-sheet-print-section').length, 0, `${label} renders no split section wrappers`);
+    assert.equal(printRoot.querySelectorAll('.draws-sheet-print-section-head').length, 0, `${label} renders no split section headings`);
+    assert.equal(printRoot.querySelectorAll('table.draws-sheet-print-table').length, 1, `${label} renders one table`);
+  }
+});
+
+test('wide held sheet with 12 Draw columns, long labels, and $1.23M+ amounts splits into balanced labeled sections with page-break invariants, repeated headers, and exact held figures', async (t) => {
+  const { pineBook } = seedBooks(t);
+  const wideBook = buildWideSyntheticBook(pineBook, {
+    drawCount: 12,
+    lineCount: 12,
+    largeAmounts: true,
+    longLabels: true,
+    held: true,
+  });
+  const plan = planForBook(wideBook, 'wide-draw-12');
+
+  assert.equal(plan.split, true, '12-Draw $1.23M+ sheet splits');
+  assert.ok(plan.sections.length >= 2, 'splits into multiple sections');
+  for (const section of plan.sections) {
+    assert.ok(
+      section.estimatedNumericWidthPx <= PRINT_MAX_NUMERIC_WIDTH_PX,
+      `section ${section.index + 1} numeric width (${section.estimatedNumericWidthPx}px) fits within budget (${PRINT_MAX_NUMERIC_WIDTH_PX}px)`,
+    );
+    assert.ok(
+      section.estimatedItemWidthPx >= PRINT_MIN_ITEM_WIDTH_PX,
+      `section ${section.index + 1} Estimate line width (${section.estimatedItemWidthPx}px) >= ${PRINT_MIN_ITEM_WIDTH_PX}px`,
+    );
+  }
+
+  for (const narrow of [false, true]) {
+    narrowViewport = narrow;
+    t.after(() => { narrowViewport = false; });
+    const host = await mount(t, createElement(DrawsScreen, { initialBook: wideBook, initialDrawId: 'wide-draw-12' }));
+    const printRoot = host.querySelector('.draws-sheet-print')!;
+    assert.equal(printRoot.getAttribute('data-wide-split'), 'true', `wide sheet marks data-wide-split (narrow=${narrow})`);
+
+    const sections = [...printRoot.querySelectorAll('section.draws-sheet-print-section')];
+    assert.equal(sections.length, plan.sections.length, `rendered section count matches plan (narrow=${narrow})`);
+
+    // Page-break invariant: sections are contiguous siblings so CSS `.draws-sheet-print-section + .draws-sheet-print-section`
+    // breaks before every continuation section (2..N) without inserting a blank page before section 1.
+    for (let i = 0; i < sections.length; i += 1) {
+      const sec = sections[i]!;
+      assert.equal(sec.getAttribute('data-sheet-print-section'), String(i + 1));
+      assert.equal(sec.getAttribute('data-sheet-print-sections'), String(sections.length));
+      if (i > 0) {
+        assert.equal(sec.previousElementSibling, sections[i - 1], `section ${i + 1} directly follows section ${i} for CSS sibling page break`);
+      }
+      const head = sec.querySelector('.draws-sheet-print-section-head')!;
+      assert.ok(head, `section ${i + 1} has section head`);
+      assert.match(head.textContent ?? '', new RegExp(`Columns ${i + 1} of ${sections.length}`));
+      if (i === 0) {
+        assert.equal(head.getAttribute('data-sheet-print-section-head'), 'first');
+      } else {
+        assert.equal(head.getAttribute('data-sheet-print-section-head'), 'continuation');
+        const headText = head.textContent ?? '';
+        assert.match(headText, /Draws · Draw 12, draft/);
+        assert.match(headText, /Synthetic Pine Customer · 200 Synthetic Pine Ln/);
+        assert.match(headText, /Draft preview/);
+        assert.match(headText, /Billing held/);
+      }
+    }
+
+    // Column completeness & non-duplication invariant across all sections.
+    let approvedCount = 0;
+    let trailingCount = 0;
+    const seenDraws: string[] = [];
+    for (let i = 0; i < sections.length; i += 1) {
+      const sec = sections[i]!;
+      const table = sec.querySelector('table.draws-sheet-print-table')!;
+      assert.equal(table.getAttribute('data-many-draws'), 'true');
+      const headers = [...table.querySelectorAll('thead th')].map((th) => (th.textContent ?? '').trim().replace(/\s+/g, ' '));
+      assert.equal(headers[0], 'Estimate line', `section ${i + 1} repeats Estimate line column`);
+      if (headers.includes('Approved')) {
+        assert.equal(i, 0, 'Approved appears only in section 1');
+        approvedCount += 1;
+      }
+      if (headers.includes('Difference')) {
+        assert.equal(i, sections.length - 1, 'trailing summary columns appear only in final section');
+        assert.ok(headers.includes('%') && headers.includes('Left') && headers.includes('Final'));
+        trailingCount += 1;
+      }
+      for (const h of headers) {
+        const match = /^Draw \d+/.exec(h);
+        if (match) seenDraws.push(match[0]);
+      }
+
+      // Every section repeats all 12 lines + 1 contingency + 4 bands + 3 totals = 20 rows in exact order.
+      assert.equal(table.querySelectorAll('tbody tr[data-sheet-print-row="line"]').length, 12);
+      assert.equal(table.querySelectorAll('tbody tr[data-sheet-print-row="contingency"]').length, 1);
+      assert.equal(table.querySelectorAll('tbody tr[data-sheet-print-row="total"]').length, 3);
+      const line1 = cellTexts(table.querySelector('tbody tr[data-line-id="wide-line-1"]')!);
+      assert.match(line1[0]!, /Synthetic Estimate Line 1 — Engineered structural framing/);
+      assert.match(line1[0]!, /Synthetic long working note confirming site inspection/);
+      assert.match(line1[0]!, /Closed/);
+    }
+    assert.equal(approvedCount, 1, 'Approved rendered exactly once');
+    assert.equal(trailingCount, 1, 'trailing summary columns rendered exactly once');
+    assert.deepEqual(
+      seenDraws,
+      Array.from({ length: 12 }, (_, idx) => `Draw ${idx + 1}`),
+      'all 12 Draw columns appear in exact order with no missing or duplicated columns',
+    );
+    assert.equal(printRoot.querySelectorAll('thead th.is-selected-draw').length, 1, 'selected Draw header highlighted once');
+    assert.equal(printRoot.querySelector('thead th.is-selected-draw > span')?.textContent, 'Draw 12');
+
+    // Source-value & held-suppression invariant across sections.
+    const firstSectionLine1 = cellTexts(sections[0]!.querySelector('tbody tr[data-line-id="wide-line-1"]')!);
+    assert.equal(firstSectionLine1[1], '$1,244,567.89', 'Line 1 Approved $1.24M value survives exact to the cent');
+    assert.equal(firstSectionLine1[2], '$1,234,567.89', 'Line 1 Draw 1 $1.23M value survives exact to the cent');
+    for (const key of ['total', 'change-orders-total', 'whole-job'] as const) {
+      const firstTotal = cellTexts(sections[0]!.querySelector(`tbody tr[data-total-key="${key}"]`)!);
+      assert.equal(firstTotal[1], '—', `held ${key} Approved stays suppressed in section 1`);
+      const lastTotal = cellTexts(sections.at(-1)!.querySelector(`tbody tr[data-total-key="${key}"]`)!);
+      assert.equal(lastTotal.at(-3), '—', `held ${key} Left stays suppressed in final section`);
+      assert.equal(lastTotal.at(-2), '—', `held ${key} Final stays suppressed in final section`);
+      assert.equal(lastTotal.at(-1), '—', `held ${key} Difference stays suppressed in final section`);
+    }
+    const draw12TotalCell = sections.at(-1)!.querySelector('tbody tr[data-total-key="whole-job"] td.is-selected-draw')?.textContent?.trim();
+    const summaryText = printRoot.querySelector('.draws-sheet-print-summary')?.textContent ?? '';
+    assert.ok(draw12TotalCell && draw12TotalCell.startsWith('$'), 'Draw 12 whole-job total prints numeric amount');
+    assert.ok(summaryText.includes(draw12TotalCell), 'footer Customer charge matches Draw 12 whole-job total');
+  }
+});
+
+test('layout planner prevents early collapse on 9 Draws with $1.23M and scales cleanly to 16+ Draws, unnumbered drafts, Cost-Plus, and extreme currencies', async (t) => {
+  const { pineBook, cedarBook } = seedBooks(t);
+
+  // 1. Verified early-collapse case from Neo report: 9 Draw columns with $1.23M row.
+  const nineLarge = buildWideSyntheticBook(pineBook, { drawCount: 9, lineCount: 12, largeAmounts: true, held: true });
+  const ninePlan = planForBook(nineLarge, 'wide-draw-9');
+  assert.equal(ninePlan.split, true, '9 Draws with $1.23M splits to prevent collapse');
+  assert.equal(ninePlan.sections.length, 2, '9 Draws with $1.23M balances cleanly across 2 sections');
+  for (const section of ninePlan.sections) {
+    assert.ok(section.estimatedItemWidthPx >= PRINT_MIN_ITEM_WIDTH_PX, `9-Draw section ${section.index + 1} keeps readable Estimate line width`);
+  }
+
+  // 2. Arbitrary high Draw counts (16 issued/draft + 1 unnumbered draft = 17 Draw columns, and 24 Draw columns).
+  for (const [drawCount, extra] of [[16, 1], [24, 0]] as const) {
+    const manyDrawsBook = buildWideSyntheticBook(cedarBook, {
+      drawCount,
+      extraUnnumberedDrafts: extra,
+      lineCount: 10,
+      largeAmounts: true,
+      longLabels: true,
+      held: false,
+    });
+    const plan = planForBook(manyDrawsBook, `wide-draw-${drawCount}`);
+    assert.equal(plan.split, true, `${drawCount + extra} Draw columns split`);
+    assert.equal(plan.sections[0]!.includeApproved, true);
+    assert.equal(plan.sections.at(-1)!.includeTrailing, true);
+    const allDrawIds = plan.sections.flatMap((section) => section.draws.map((col) => col.draw.drawId));
+    assert.equal(allDrawIds.length, drawCount + extra, 'every Draw column assigned exactly once');
+    assert.equal(new Set(allDrawIds).size, drawCount + extra, 'no duplicate Draw columns');
+    for (const section of plan.sections) {
+      assert.ok(section.estimatedNumericWidthPx <= PRINT_MAX_NUMERIC_WIDTH_PX);
+      assert.ok(section.estimatedItemWidthPx >= PRINT_MIN_ITEM_WIDTH_PX);
+    }
+    if (extra === 1) {
+      assert.match(plan.sections.at(-1)!.label, /Draft/, 'unnumbered trailing draft is named in section label');
+    }
+  }
+
+  // 3. Cost-Plus wide sheet (14 Draw columns) omits % column and uses Cost-Plus section label.
+  const costPlusWide = buildWideSyntheticBook(cedarBook, {
+    drawCount: 14,
+    lineCount: 8,
+    largeAmounts: true,
+    longLabels: true,
+    held: false,
+    costPlus: true,
+  });
+  const cpPlan = planForBook(costPlusWide, 'wide-draw-14');
+  assert.equal(cpPlan.split, true);
+  assert.match(cpPlan.sections.at(-1)!.label, /Left, Final, Difference$/);
+  assert.equal(cpPlan.sections.at(-1)!.label.includes('%'), false);
+  const cpHost = await mount(t, createElement(DrawsScreen, { initialBook: costPlusWide, initialDrawId: 'wide-draw-14' }));
+  const cpPrint = cpHost.querySelector('.draws-sheet-print')!;
+  assert.equal([...cpPrint.querySelectorAll('thead th')].some((th) => th.textContent?.trim() === '%'), false, 'Cost-Plus wide print omits % column');
+  assert.match(cpPrint.querySelector('[data-sheet-print-section-head="continuation"]')?.textContent ?? '', /Cost-Plus/);
+
+  // 4. Extreme wide currency ($123M+) even on a 4-Draw sheet splits cleanly instead of collapsing Estimate line.
+  const hugeFourDraw = buildWideSyntheticBook(cedarBook, {
+    drawCount: 4,
+    lineCount: 6,
+    largeAmounts: true,
+    held: false,
+    perLineBaseCents: 12_345_678_900, // $123,456,789.00
+  });
+  const hugePlan = planForBook(hugeFourDraw, 'wide-draw-4');
+  assert.equal(hugePlan.split, true, '4 Draws with $123M+ values splits to keep Estimate line readable');
+  for (const section of hugePlan.sections) {
+    assert.ok(section.estimatedItemWidthPx >= PRINT_MIN_ITEM_WIDTH_PX);
+  }
+
+  // 5. Filtered wide sheet repeats filter summary on continuation section headers.
+  const filteredWide = buildWideSyntheticBook(pineBook, { drawCount: 12, lineCount: 12, largeAmounts: true, longLabels: true, held: true });
+  const filterHost = await mount(t, createElement(DrawsScreen, { initialBook: filteredWide, initialDrawId: 'wide-draw-12' }));
+  const showSelect = filterHost.querySelector('.sheet-choice select') as unknown as { value: string; dispatchEvent(event: unknown): void } | null;
+  assert.ok(showSelect);
+  await act(async () => {
+    const descriptor = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value');
+    descriptor?.set?.call(showSelect, 'Closed');
+    showSelect.dispatchEvent(new window.Event('change', { bubbles: true }));
+  });
+  const continuationHead = filterHost.querySelector('[data-sheet-print-section-head="continuation"]');
+  assert.ok(continuationHead, 'filtered wide sheet still splits across sections');
+  assert.match(continuationHead.textContent ?? '', /1 of 13 lines · Closed/, 'continuation header repeats active filter/Show context');
+
+  // 6. Draw range formatter covers contiguous runs, single Draws, gaps, and trailing Drafts.
+  const stub = (drawNumber: number | undefined, title: string) => ({
+    draw: pineBook.draws[0]!,
+    drawNumber,
+    title,
+    subtitle: 'Issued',
+    widthPx: 60,
+  });
+  assert.equal(formatPrintDrawRange([stub(1, 'Draw 1')]), 'Draw 1');
+  assert.equal(formatPrintDrawRange([stub(1, 'Draw 1'), stub(2, 'Draw 2'), stub(3, 'Draw 3')]), 'Draw 1–3');
+  assert.equal(formatPrintDrawRange([stub(8, 'Draw 8'), stub(9, 'Draw 9'), stub(undefined, 'Draft')]), 'Draw 8–9, Draft');
+  assert.equal(formatPrintDrawRange([stub(1, 'Draw 1'), stub(3, 'Draw 3')]), 'Draw 1, Draw 3');
 });
