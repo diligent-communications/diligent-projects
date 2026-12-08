@@ -160,6 +160,7 @@ function buildTemplateVariant(opts: {
   fontFamily?: string;
   vAlign?: 'bottom';
   whiteRow1Amount?: boolean;
+  withSharedSigningBlankToken?: boolean;
 }): { docxBytes: Uint8Array; pin: OriginalContractTemplatePin } {
   const base = syntheticOriginalContractTemplate();
   const parts = readDocxZip(base.docxBytes);
@@ -197,6 +198,18 @@ function buildTemplateVariant(opts: {
   if (opts.whiteRow1Amount) {
     docXml = docXml.replace('$[[K24]]', '</w:t></w:r><w:r><w:rPr><w:color w:val="FFFFFF"/></w:rPr><w:t>$[[K24]]');
   }
+  let pinFields = base.pin.fields;
+  if (opts.withSharedSigningBlankToken) {
+    docXml = docXml
+      .replace('[[K02]]', '[SharedRef]')
+      .replace('[[K32]]', '[SharedRef]')
+      .replace('[[K35]]', '[SharedRef]');
+    pinFields = base.pin.fields.map((f) =>
+      f.loc === 'T0.r1.c1#0' || f.loc === 'T4.r1.c1#0' || f.loc === 'T4.r3.c1#0'
+        ? { ...f, token: '[SharedRef]' }
+        : f,
+    );
+  }
 
   const entries: { name: string; content: string | Uint8Array }[] = [];
   if (opts.withHeaderDecoy) {
@@ -231,19 +244,19 @@ function buildTemplateVariant(opts: {
   const docxBytes = createDocxZip(entries, codecs);
   return {
     docxBytes,
-    pin: { ...base.pin, templateSha256: sha256(docxBytes), templateByteLength: docxBytes.byteLength },
+    pin: { ...base.pin, fields: pinFields, templateSha256: sha256(docxBytes), templateByteLength: docxBytes.byteLength },
   };
 }
 
-/** Generate mutated real LibreOffice PDFs from `clean.pdf` via PyMuPDF to test real-PDF adversarial cases. */
-function generateRealPdfMutations(workDir: string, cleanPdfPath: string) {
+/** Generate mutated real LibreOffice PDFs from `clean.pdf` (and `sharedPdfPath`) via PyMuPDF to test real-PDF adversarial cases. */
+function generateRealPdfMutations(workDir: string, cleanPdfPath: string, sharedPdfPath: string) {
   const py = String.raw`
 import os, re, sys, pymupdf
 
-work_dir, clean_path = sys.argv[1], sys.argv[2]
+work_dir, clean_path, shared_path = sys.argv[1], sys.argv[2], sys.argv[3]
 
-def save_mut(name, fn):
-    doc = pymupdf.open(clean_path)
+def save_mut(name, fn, src_path=clean_path):
+    doc = pymupdf.open(src_path)
     fn(doc)
     doc.save(os.path.join(work_dir, name))
     doc.close()
@@ -391,8 +404,20 @@ def mut_h1_partly_off_page(doc):
     p = doc[0]
     p.insert_text((510, 650), "Owner shall instead pay $5,000.00.", fontsize=10.5, fontname="helv", color=(0, 0, 0))
 save_mut("mut-h1-partly-off-page.pdf", mut_h1_partly_off_page)
+
+# 16. Shared token: duplicate [SharedRef] injected on page 1 outside the allowed leave_untouched place
+def mut_shared_extra_dup(doc):
+    p = doc[0]
+    p.insert_text((420, 650), "[SharedRef]", fontsize=10.5, fontname="helv", color=(0, 0, 0))
+save_mut("mut-shared-extra-dup.pdf", mut_shared_extra_dup, src_path=shared_path)
+
+# 17. Shared token: all-replaced marker [[K03]] leaked onto page 1 still fails with unreplaced_template_token
+def mut_shared_nonshared_leaked(doc):
+    p = doc[0]
+    p.insert_text((420, 650), "[[K03]]", fontsize=10.5, fontname="helv", color=(0, 0, 0))
+save_mut("mut-shared-nonshared-leaked.pdf", mut_shared_nonshared_leaked, src_path=shared_path)
 `;
-  const res = spawnSync('python', ['-c', py, workDir, cleanPdfPath], { encoding: 'utf8' });
+  const res = spawnSync('python', ['-c', py, workDir, cleanPdfPath, sharedPdfPath], { encoding: 'utf8' });
   if (res.status !== 0) {
     throw new Error(`Failed to generate real PDF mutations: ${res.stdout}\n${res.stderr}`);
   }
@@ -461,6 +486,7 @@ async function main() {
     const darkSerifTpl = buildTemplateVariant({ darkHeader: true, withStandardPageFooter: true, fontFamily: 'Caladea' });
     const whiteAmtTpl = buildTemplateVariant({ withHeaderDecoy: true, withStandardPageFooter: true, whiteRow1Amount: true });
     const bottomAlignTpl = buildTemplateVariant({ vAlign: 'bottom', withStandardPageFooter: true });
+    const sharedTokTpl = buildTemplateVariant({ withHeaderDecoy: true, withStandardPageFooter: true, cantSplit: true, withSharedSigningBlankToken: true });
 
     const tallLines = Array.from({ length: 65 }, (_, i) => `Spec line ${String(i + 1).padStart(2, '0')} — finish flooring detail`).join('\n');
     const cClean = prepareDocx('lo-clean', cleanTpl);
@@ -469,8 +495,9 @@ async function main() {
     const cDarkSerif = prepareDocx('lo-dark-header-serif', darkSerifTpl);
     const cWhiteAmt = prepareDocx('lo-white-on-white-amount', whiteAmtTpl);
     const cBottomTall = prepareDocx('lo-valign-bottom-overtall', bottomAlignTpl, { 'allowances.row1.scope': tallLines });
+    const cShared = prepareDocx('lo-shared-token', sharedTokTpl);
 
-    // Convert all 6 real DOCX cases in one-shot --network none pinned LibreOffice container.
+    // Convert all 7 real DOCX cases in one-shot --network none pinned LibreOffice container.
     convertDocxBatchInPinnedContainer(workDir, [
       'lo-clean.docx',
       'lo-overtall-cantsplit.docx',
@@ -478,6 +505,7 @@ async function main() {
       'lo-dark-header-serif.docx',
       'lo-white-on-white-amount.docx',
       'lo-valign-bottom-overtall.docx',
+      'lo-shared-token.docx',
     ]);
 
     // Second independent conversion of the exact same filled DOCX into a subdirectory (produces non-identical PDF bytes).
@@ -487,8 +515,8 @@ async function main() {
     // Sleep-free distinct second run (LibreOffice emits fresh CreationDate / trailer ID across runs).
     convertDocxBatchInPinnedContainer(rerenderDir, ['lo-clean.docx']);
 
-    // Mutate the real LibreOffice lo-clean.pdf for adversarial real-PDF regression checks.
-    generateRealPdfMutations(workDir, join(workDir, 'lo-clean.pdf'));
+    // Mutate the real LibreOffice lo-clean.pdf and lo-shared-token.pdf for adversarial real-PDF regression checks.
+    generateRealPdfMutations(workDir, join(workDir, 'lo-clean.pdf'), join(workDir, 'lo-shared-token.pdf'));
 
     const qualOverrideAdapter = createTrustedPdfEvidenceAdapter<{
       version: string;
@@ -707,6 +735,36 @@ async function main() {
           spans: p.spans.map((sp) => ({ text: sp.text, bbox: sp.bbox, fontSizePt: sp.fontSizePt }) as unknown as PdfEvidenceSpan),
         })),
       }),
+    });
+
+    // Shared signing-blank marker real-PDF qualification controls
+    runCase('lo_pass_shared_token_leave_untouched', 'PASS', cShared, join(workDir, 'lo-shared-token.pdf'));
+    runCase('mut_fail_shared_token_extra_duplicate', 'FAIL', cShared, join(workDir, 'mut-shared-extra-dup.pdf'), {
+      expectedCode: 'rendered_agreement_pdf_incomplete',
+      expectedReasons: ['unexpected_visible_content'],
+    });
+    runCase('mut_fail_shared_nonshared_token_leaked', 'FAIL', cShared, join(workDir, 'mut-shared-nonshared-leaked.pdf'), {
+      expectedCode: 'rendered_agreement_pdf_incomplete',
+      expectedReasons: ['unreplaced_template_token'],
+    });
+    const sharedUnfilledDocxCtx = (() => {
+      const baseParts = readDocxZip(cShared.filled.docxBytes);
+      const utf8 = new TextDecoder('utf-8');
+      const docXml = utf8.decode(extractZipPart(baseParts.find((p) => p.name === 'word/document.xml')!, codecs));
+      const mutatedXml = docXml.replace('Jordan &amp; Casey Sample', '[SharedRef]');
+      assert.notEqual(mutatedXml, docXml);
+      const badBytes = createDocxZip(baseParts.map((p) => ({ name: p.name, content: p.name === 'word/document.xml' ? mutatedXml : extractZipPart(p, codecs) })), codecs);
+      const badBinding: OriginalTemplateBindingIdentity = { ...cShared.binding, filledDocxSha256: sha256(badBytes) };
+      return {
+        ...cShared,
+        filled: { ...cShared.filled, docxBytes: badBytes, sha256: sha256(badBytes) },
+        binding: badBinding,
+        bindingDigest: originalTemplateBindingDigest(badBinding),
+      };
+    })();
+    runCase('mut_fail_shared_token_unfilled_required_docx', 'FAIL', sharedUnfilledDocxCtx, join(workDir, 'lo-shared-token.pdf'), {
+      expectedCode: 'rendered_agreement_pdf_incomplete',
+      expectedReasons: ['unreplaced_template_token'],
     });
 
     // Direct server Keep refusal check with the real, 100%-complete LibreOffice PDF!

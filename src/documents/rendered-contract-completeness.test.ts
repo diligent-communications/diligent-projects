@@ -2018,3 +2018,882 @@ test('direct server contract.keep_paper continues to refuse externally supplied 
   }
   assert.deepEqual(snapshotDirHashes(dir), diskBefore);
 });
+
+/** Build a wholly invented synthetic contract context allowing custom XML/pin/proof/allowance overrides. */
+function buildCustomSyntheticContractContext(opts: {
+  transformDocXml?: (docXml: string) => string;
+  transformHeaderXml?: (headerXml: string) => string;
+  transformPin?: (pin: OriginalContractTemplatePin) => OriginalContractTemplatePin;
+  allowanceCount?: 0 | 1 | 3;
+  proofOptions?: {
+    unusedRowMode?: 'remove' | 'keep_blank';
+    zeroAllowanceMode?: 'none_row' | 'remove';
+    signingBlankMode?: 'ruled_blank' | 'keep_token';
+  };
+  explicitOverrides?: Record<string, string>;
+}) {
+  const base = syntheticOriginalContractTemplate();
+  const parts = readDocxZip(base.docxBytes);
+  const utf8 = new TextDecoder('utf-8');
+  let docXml = utf8.decode(extractZipPart(parts.find((p) => p.name === 'word/document.xml')!, codecs));
+  let ctXml = utf8.decode(extractZipPart(parts.find((p) => p.name === '[Content_Types].xml')!, codecs));
+  let relsXml = utf8.decode(extractZipPart(parts.find((p) => p.name === 'word/_rels/document.xml.rels')!, codecs));
+
+  docXml = docXml.replace(
+    '<w:sectPr><w:footerReference w:type="default" r:id="rIdFooter1"/><w:pgSz w:w="12240" w:h="15840"/></w:sectPr>',
+    '<w:sectPr><w:headerReference w:type="default" r:id="rIdHeader1"/><w:footerReference w:type="default" r:id="rIdFooter1"/><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1080" w:bottom="1440" w:left="1080" w:header="720" w:footer="720"/></w:sectPr>',
+  );
+  if (opts.transformDocXml) docXml = opts.transformDocXml(docXml);
+  ctXml = ctXml.replace(
+    '</Types>',
+    '  <Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/>\n</Types>',
+  );
+  relsXml = relsXml.replace(
+    '</Relationships>',
+    '  <Relationship Id="rIdHeader1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>\n</Relationships>',
+  );
+  let headerXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>SYNTHETIC CONTRACT HEADER — REF $4,600.00</w:t></w:r></w:p></w:hdr>`;
+  if (opts.transformHeaderXml) headerXml = opts.transformHeaderXml(headerXml);
+  const footerXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t xml:space="preserve">Page </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t xml:space="preserve"> of </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> NUMPAGES </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></w:ftr>`;
+
+  const entries = parts.map((p) => {
+    if (p.name === 'word/document.xml') return { name: p.name, content: docXml };
+    if (p.name === '[Content_Types].xml') return { name: p.name, content: ctXml };
+    if (p.name === 'word/_rels/document.xml.rels') return { name: p.name, content: relsXml };
+    if (p.name === 'word/footer1.xml') return { name: p.name, content: footerXml };
+    return { name: p.name, content: extractZipPart(p, codecs) };
+  });
+  entries.push({ name: 'word/header1.xml', content: headerXml });
+  const templateBytes = createDocxZip(entries, codecs);
+  let pin: OriginalContractTemplatePin = {
+    ...base.pin,
+    templateSha256: sha256(templateBytes),
+    templateByteLength: templateBytes.byteLength,
+  };
+  if (opts.transformPin) {
+    pin = {
+      ...opts.transformPin(pin),
+      templateSha256: sha256(templateBytes),
+      templateByteLength: templateBytes.byteLength,
+    };
+  }
+
+  const allowanceCount = opts.allowanceCount ?? 3;
+  const template: EstimateTemplate = {
+    id: 'syn-est-shared-token',
+    name: 'Synthetic Shared Token Estimate',
+    defaultMarkupBps: 1500,
+    categories: [
+      { id: 'cat-1', code: '100', name: 'Shell', items: [] },
+      { id: 'cat-2', code: '200', name: 'Interior', items: [] },
+      { id: 'cat-3', code: '300', name: 'Mechanical', items: [] },
+    ],
+  };
+  const draft = readEstimateDraft(deriveDraft(template, 'SYN-SHARED-TOK'));
+  draft.taxRateBps = 850;
+  draft.defaultMarkupBps = 1500;
+  draft.categories = [
+    { categoryId: 'cat-1', code: '100', name: 'Site & Shell' },
+    { categoryId: 'cat-2', code: '200', name: 'Interior Finishes' },
+    { categoryId: 'cat-3', code: '300', name: 'Mechanical Systems' },
+  ];
+  draft.items = [
+    { itemId: 'i1', categoryId: 'cat-1', code: '100.1', name: 'Shell Structure', grouped: false },
+    ...(allowanceCount >= 1
+      ? [{ itemId: 'i2', categoryId: 'cat-2', code: '200.1', name: 'Flooring Package', allowance: true, specification: 'Oak & tile', allowanceBudget: { lineId: 'l2' } }]
+      : []),
+    ...(allowanceCount >= 3
+      ? [
+          { itemId: 'i3', categoryId: 'cat-2', code: '200.2', name: 'Lighting Fixtures', allowance: true, specification: 'Decorative fixtures', allowanceBudget: { lineId: 'l3' } },
+          { itemId: 'i4', categoryId: 'cat-3', code: '300.1', name: 'Appliance Suite', allowance: true, specification: 'Kitchen appliances', allowanceBudget: { lineId: 'l4' } },
+        ]
+      : []),
+  ];
+  draft.lines = [
+    { lineId: 'l1', categoryId: 'cat-1', itemId: 'i1', name: 'Framing', unit: 'ls', quantityThousandths: 1000, unitCostCents: 10000000, markupBps: null, taxable: true, note: '', manualCostCents: null, link: 'calculated' },
+    ...(allowanceCount >= 1
+      ? [{ lineId: 'l2', categoryId: 'cat-2', itemId: 'i2', name: 'Flooring Allowance', unit: 'ls', quantityThousandths: 1000, unitCostCents: 400000, markupBps: 1500, taxable: true, note: '', manualCostCents: null, link: 'calculated' as const, allowance: true as const }]
+      : []),
+    ...(allowanceCount >= 3
+      ? [
+          { lineId: 'l3', categoryId: 'cat-2', itemId: 'i3', name: 'Lighting Allowance', unit: 'ls', quantityThousandths: 1000, unitCostCents: 400000, markupBps: 1500, taxable: true, note: '', manualCostCents: null, link: 'calculated' as const, allowance: true as const },
+          { lineId: 'l4', categoryId: 'cat-3', itemId: 'i4', name: 'Appliance Allowance', unit: 'ls', quantityThousandths: 1000, unitCostCents: 200000, markupBps: 1500, taxable: true, note: '', manualCostCents: null, link: 'calculated' as const, allowance: true as const },
+        ]
+      : []),
+  ];
+  const snapshot: JobSnapshot = {
+    jobId: 'SYN-SHARED-TOK',
+    customerName: 'Jordan & Casey Sample',
+    customerEmail: 'sample@example.invalid',
+    customerPhone: '555-0199',
+    siteLabel: '100 Example Lane, Sampletown',
+    templateId: template.id,
+    draft,
+    documents: [],
+  };
+  const basePacket = buildPacket(snapshot, 2, template, {
+    business: syntheticContractBusiness,
+    contract: { text: '', signerName: syntheticContractBusiness.signerName, signerTitle: syntheticContractBusiness.signerTitle },
+  });
+  const acceptedNoDigest = {
+    ...basePacket,
+    contract: {
+      wording: '',
+      signerName: syntheticContractBusiness.signerName,
+      signerTitle: syntheticContractBusiness.signerTitle,
+      terms: { pricing: 'fixed_price' as const, costPlusLines: [], contingencyCents: null },
+    },
+  };
+  const packet = { ...acceptedNoDigest, digest: estimatePacketDigest(acceptedNoDigest) };
+  const accepted: AcceptedContractSource = { estimateRevision: 2, acceptedAt: '2026-12-08T01:00:00Z', packet };
+  const proposal = proposalPaper({
+    packet: { ...packet, contract: null },
+    business: syntheticContractBusiness,
+    projectName: packet.siteLabel,
+    date: '2026-12-08',
+    mode: 'accepted',
+    requireAcceptedReady: true,
+  });
+
+  const allowanceInputs: Record<string, string> = allowanceCount === 0
+    ? { 'allowances.row1.item': 'None', 'allowances.row1.scope': 'N/A', 'allowances.row1.markup': 'N/A' }
+    : allowanceCount === 1
+      ? { 'allowances.row1.item': '200.1 Flooring Package', 'allowances.row1.scope': 'Oak finish flooring package.', 'allowances.row1.markup': '15%' }
+      : {
+          'allowances.row1.item': '200.1 Flooring Package',
+          'allowances.row1.scope': 'Oak finish flooring package.',
+          'allowances.row1.markup': '15%',
+          'allowances.row2.item': '200.2 Lighting Fixtures',
+          'allowances.row2.scope': 'Interior decorative fixtures.',
+          'allowances.row2.markup': '15%',
+          'allowances.row3.item': '300.1 Appliance Suite',
+          'allowances.row3.scope': 'Kitchen appliance suite.',
+          'allowances.row3.markup': '15%',
+        };
+
+  const report = resolveOriginalTemplatePlaces({
+    pin,
+    accepted,
+    acceptedSnapshot: snapshot,
+    proposal,
+    business: syntheticContractBusiness,
+    acceptedDate: '2026-12-08',
+    generationDate: '2026-12-08',
+    explicitInputs: {
+      ...syntheticExplicitInputs(),
+      'client.name': 'Jordan & Casey Sample',
+      'contractor.legalName': syntheticContractBusiness.name,
+      'site.location': '100 Example Lane, Sampletown',
+      ...allowanceInputs,
+      ...opts.explicitOverrides,
+    },
+    cancellationNoticeApplies: false,
+    ...(opts.proofOptions ? { proofOptions: opts.proofOptions } : {}),
+  });
+  assert.equal(report.customerReady, true, report.issues.join('; '));
+  const filled = fillOriginalContractDocx(templateBytes, pin, report, codecs);
+  const binding: OriginalTemplateBindingIdentity = {
+    schema: originalContractBindingSchema,
+    jobId: 'SYN-SHARED-TOK',
+    estimateRevision: 2,
+    packetDigest: packet.digest,
+    proposalPaper: { sha256: 'a'.repeat(64), previewSha256: 'b'.repeat(64) },
+    templateId: pin.templateId ?? 'sample-remodel-contract-v1',
+    templateSha256: pin.templateSha256,
+    pinDigest: originalTemplatePinDigest(pin),
+    filledDocxSha256: filled.sha256,
+    projectName: packet.siteLabel,
+    resolvedValues: report.resolvedValues,
+    cancellationNoticeApplies: false,
+    proofOptions: report.proofOptions,
+    noticeForm: { formNumber: 'F625-030-000', revision: '06-2025', state: 'verified', sha256: 'd'.repeat(64) },
+  };
+  return {
+    pin,
+    report,
+    filled,
+    binding,
+    bindingDigest: originalTemplateBindingDigest(binding),
+    plan: extractDocxVerificationPlan(filled.docxBytes, pin, report, codecs),
+  };
+}
+
+function mutateFilledDocxAndRebind(
+  ctx: ReturnType<typeof buildCustomSyntheticContractContext>,
+  transform: (docXml: string) => string,
+  targetPart = 'word/document.xml',
+) {
+  const parts = readDocxZip(ctx.filled.docxBytes);
+  const utf8 = new TextDecoder('utf-8');
+  let mutated = false;
+  const nextBytes = createDocxZip(
+    parts.map((p) => {
+      if (p.name === targetPart) {
+        const orig = utf8.decode(extractZipPart(p, codecs));
+        const next = transform(orig);
+        assert.notEqual(next, orig, `Expected mutation on ${targetPart} to modify XML`);
+        mutated = true;
+        return { name: p.name, content: next };
+      }
+      return { name: p.name, content: extractZipPart(p, codecs) };
+    }),
+    codecs,
+  );
+  assert.equal(mutated, true, `Target part ${targetPart} not found in DOCX`);
+  const binding: OriginalTemplateBindingIdentity = {
+    ...ctx.binding,
+    filledDocxSha256: sha256(nextBytes),
+  };
+  return {
+    filledDocxBytes: nextBytes,
+    binding,
+    bindingDigest: originalTemplateBindingDigest(binding),
+  };
+}
+
+test('shared marker: permits deliberate leave_untouched signing blank after verifying every concrete non-kept place and enforces 1-to-1 PDF reconciliation', () => {
+  // 1. Positive control: single-word marker [SharedRef] shared across explicit_input (T0.r1.c1),
+  //    replaced signing_blank (T4.r1.c1 -> underscores), and deliberate leave_untouched blank (T4.r3.c1);
+  //    plus multi-word marker [Shared Note] shared across explicit_input (P7#0) and leave_untouched (T4.r4.c1).
+  const ctx = buildCustomSyntheticContractContext({
+    transformDocXml: (xml) =>
+      xml
+        .replace('[[K02]]', '[SharedRef]')
+        .replace('[[K32]]', '[SharedRef]')
+        .replace('[[K35]]', '[SharedRef]')
+        .replace('[[K08]]', '[Shared Note]')
+        .replace('$[[K36]]', '[Shared Note]'),
+    transformPin: (pin) => ({
+      ...pin,
+      fields: pin.fields.map((f) => {
+        if (f.loc === 'T0.r1.c1#0' || f.loc === 'T4.r1.c1#0' || f.loc === 'T4.r3.c1#0') return { ...f, token: '[SharedRef]' };
+        if (f.loc === 'P7#0') return { ...f, token: '[Shared Note]' };
+        if (f.loc === 'T4.r4.c1#0') return { ...f, token: '[Shared Note]', dollarPrefixed: false };
+        return f;
+      }),
+    }),
+  });
+
+  assert.deepEqual(ctx.plan.sharedTokens, ['[Shared Note]', '[SharedRef]']);
+  assert.equal(ctx.plan.forbiddenTokens.includes('[SharedRef]'), false);
+  assert.equal(ctx.plan.forbiddenTokens.includes('[Shared Note]'), false);
+  // Non-shared marker (replaced everywhere) remains globally forbidden.
+  assert.equal(ctx.plan.forbiddenTokens.includes('[[K03]]'), true);
+
+  const clean = layoutPlanAsEvidence(ctx.plan, { addRunningHeaderDecoy: true, addFooterPageNumbers: true });
+  const receipt = verifyRenderedContractCompleteness({
+    filledDocxBytes: ctx.filled.docxBytes,
+    pin: ctx.pin,
+    report: ctx.report,
+    renderedPdfBytes: clean.pdfBytes,
+    evidence: clean.evidence,
+    codecs,
+    binding: ctx.binding,
+    bindingDigest: ctx.bindingDigest,
+  });
+  assert.equal(receipt.schema, renderedContractCompletenessSchema);
+  assert.ok(receipt.rowsVerified >= 20);
+
+  // 2. Negative control: duplicate shared token injected outside its allowed signing-blank place in PDF.
+  const dupOutside = layoutPlanAsEvidence(ctx.plan, {
+    addRunningHeaderDecoy: true,
+    addFooterPageNumbers: true,
+    extraSpansByPage: {
+      0: [fullSpan({ text: '[SharedRef]', bbox: { x0: 420, y0: 680, x1: 480, y1: 691 }, fontSizePt: 10 })],
+    },
+  });
+  assert.throws(
+    () =>
+      verifyRenderedContractCompleteness({
+        filledDocxBytes: ctx.filled.docxBytes,
+        pin: ctx.pin,
+        report: ctx.report,
+        renderedPdfBytes: dupOutside.pdfBytes,
+        evidence: dupOutside.evidence,
+        codecs,
+        binding: ctx.binding,
+        bindingDigest: ctx.bindingDigest,
+      }),
+    (err: unknown) =>
+      err instanceof RenderedContractCompletenessError
+      && err.code === 'rendered_agreement_pdf_incomplete'
+      && err.reason === 'unexpected_visible_content',
+  );
+
+  // 3. Negative control: duplicate shared token hidden as microscopic (R1) extra span on page 1.
+  const dupMicroscopic = layoutPlanAsEvidence(ctx.plan, {
+    addRunningHeaderDecoy: true,
+    addFooterPageNumbers: true,
+    extraSpansByPage: {
+      0: [fullSpan({ text: '[SharedRef]', bbox: { x0: 420, y0: 680, x1: 455, y1: 684 }, fontSizePt: 3.5 })],
+    },
+  });
+  assert.throws(
+    () =>
+      verifyRenderedContractCompleteness({
+        filledDocxBytes: ctx.filled.docxBytes,
+        pin: ctx.pin,
+        report: ctx.report,
+        renderedPdfBytes: dupMicroscopic.pdfBytes,
+        evidence: dupMicroscopic.evidence,
+        codecs,
+        binding: ctx.binding,
+        bindingDigest: ctx.bindingDigest,
+      }),
+    (err: unknown) =>
+      err instanceof RenderedContractCompletenessError
+      && err.code === 'rendered_agreement_pdf_incomplete'
+      && err.reason === 'unexpected_visible_content',
+  );
+
+  // 4. Negative control: unfilled required place in PDF only (filled value replaced with shared token in PDF).
+  const unfilledInPdf = layoutPlanAsEvidence(ctx.plan, {
+    addRunningHeaderDecoy: true,
+    addFooterPageNumbers: true,
+    mutateSpan: ({ blockKind, tableIndex, rowIndex, cellIndex, span }) => {
+      if (blockKind === 'table' && tableIndex === 0 && rowIndex === 1 && cellIndex === 1) {
+        return { ...span, text: '[SharedRef]' };
+      }
+      return span;
+    },
+  });
+  assert.throws(
+    () =>
+      verifyRenderedContractCompleteness({
+        filledDocxBytes: ctx.filled.docxBytes,
+        pin: ctx.pin,
+        report: ctx.report,
+        renderedPdfBytes: unfilledInPdf.pdfBytes,
+        evidence: unfilledInPdf.evidence,
+        codecs,
+        binding: ctx.binding,
+        bindingDigest: ctx.bindingDigest,
+      }),
+    (err: unknown) =>
+      err instanceof RenderedContractCompletenessError
+      && err.code === 'rendered_agreement_pdf_incomplete'
+      && err.reason === 'content_omitted',
+  );
+
+  // 5. Negative control: misplaced shared token in PDF (dropped from T4.r3.c1 and moved to page 1).
+  const misplacedInPdf = layoutPlanAsEvidence(ctx.plan, {
+    addRunningHeaderDecoy: true,
+    addFooterPageNumbers: true,
+    mutateSpan: ({ blockKind, tableIndex, rowIndex, cellIndex, span }) => {
+      if (blockKind === 'table' && tableIndex === 4 && rowIndex === 3 && cellIndex === 1) {
+        return null;
+      }
+      return span;
+    },
+    extraSpansByPage: {
+      0: [fullSpan({ text: '[SharedRef]', bbox: { x0: 420, y0: 680, x1: 480, y1: 691 }, fontSizePt: 10 })],
+    },
+  });
+  assert.throws(
+    () =>
+      verifyRenderedContractCompleteness({
+        filledDocxBytes: ctx.filled.docxBytes,
+        pin: ctx.pin,
+        report: ctx.report,
+        renderedPdfBytes: misplacedInPdf.pdfBytes,
+        evidence: misplacedInPdf.evidence,
+        codecs,
+        binding: ctx.binding,
+        bindingDigest: ctx.bindingDigest,
+      }),
+    (err: unknown) =>
+      err instanceof RenderedContractCompletenessError
+      && err.code === 'rendered_agreement_pdf_incomplete'
+      && err.reason === 'content_omitted',
+  );
+
+  // 6. Negative control: unfilled required place in filled DOCX itself (even with recomputed matching binding!).
+  const unfilledReqDocx = mutateFilledDocxAndRebind(ctx, (xml) => xml.replace('Jordan &amp; Casey Sample', '[SharedRef]'));
+  assert.throws(
+    () =>
+      verifyRenderedContractCompleteness({
+        filledDocxBytes: unfilledReqDocx.filledDocxBytes,
+        pin: ctx.pin,
+        report: ctx.report,
+        renderedPdfBytes: clean.pdfBytes,
+        evidence: clean.evidence,
+        codecs,
+        binding: unfilledReqDocx.binding,
+        bindingDigest: unfilledReqDocx.bindingDigest,
+      }),
+    (err: unknown) =>
+      err instanceof RenderedContractCompletenessError
+      && err.code === 'rendered_agreement_pdf_incomplete'
+      && err.reason === 'unreplaced_template_token'
+      && err.details.token === '[SharedRef]',
+  );
+
+  // 7. Negative control: replaced signing_blank (T4.r1.c1) left unreplaced with shared token in filled DOCX.
+  const unfilledSigningBlankDocx = mutateFilledDocxAndRebind(ctx, (xml) =>
+    xml.replace('Date: ________________________', 'Date: [SharedRef]'),
+  );
+  assert.throws(
+    () =>
+      verifyRenderedContractCompleteness({
+        filledDocxBytes: unfilledSigningBlankDocx.filledDocxBytes,
+        pin: ctx.pin,
+        report: ctx.report,
+        renderedPdfBytes: clean.pdfBytes,
+        evidence: clean.evidence,
+        codecs,
+        binding: unfilledSigningBlankDocx.binding,
+        bindingDigest: unfilledSigningBlankDocx.bindingDigest,
+      }),
+    (err: unknown) =>
+      err instanceof RenderedContractCompletenessError
+      && err.code === 'rendered_agreement_pdf_incomplete'
+      && err.reason === 'unreplaced_template_token'
+      && err.details.token === '[SharedRef]',
+  );
+
+  // 8. Negative control: non-kept place overwritten with wrong value (not matching binding.resolvedValues).
+  const wrongBoundValueDocx = mutateFilledDocxAndRebind(ctx, (xml) => xml.replace('Jordan &amp; Casey Sample', 'Altered Client Name'));
+  assert.throws(
+    () =>
+      verifyRenderedContractCompleteness({
+        filledDocxBytes: wrongBoundValueDocx.filledDocxBytes,
+        pin: ctx.pin,
+        report: ctx.report,
+        renderedPdfBytes: clean.pdfBytes,
+        evidence: clean.evidence,
+        codecs,
+        binding: wrongBoundValueDocx.binding,
+        bindingDigest: wrongBoundValueDocx.bindingDigest,
+      }),
+    (err: unknown) =>
+      err instanceof RenderedContractCompletenessError
+      && err.code === 'docx_digest_mismatch'
+      && err.reason === 'template_fill_incomplete',
+  );
+
+  // 9. Negative control: unpinned shared token leaked in header part of filled DOCX.
+  const leakedHeaderDocx = mutateFilledDocxAndRebind(
+    ctx,
+    (hdrXml) => hdrXml.replace('SYNTHETIC CONTRACT HEADER — REF $4,600.00', 'SYNTHETIC CONTRACT HEADER — REF $4,600.00 [SharedRef]'),
+    'word/header1.xml',
+  );
+  assert.throws(
+    () =>
+      verifyRenderedContractCompleteness({
+        filledDocxBytes: leakedHeaderDocx.filledDocxBytes,
+        pin: ctx.pin,
+        report: ctx.report,
+        renderedPdfBytes: clean.pdfBytes,
+        evidence: clean.evidence,
+        codecs,
+        binding: leakedHeaderDocx.binding,
+        bindingDigest: leakedHeaderDocx.bindingDigest,
+      }),
+    (err: unknown) =>
+      err instanceof RenderedContractCompletenessError
+      && err.code === 'rendered_agreement_pdf_incomplete'
+      && err.reason === 'unreplaced_template_token'
+      && err.details.token === '[SharedRef]',
+  );
+
+  // 10. Negative control: all-replaced non-shared marker ([[K03]]) retains existing global Step 5 refusal.
+  const leakedAllReplaced = layoutPlanAsEvidence(ctx.plan, {
+    addRunningHeaderDecoy: true,
+    addFooterPageNumbers: true,
+    extraSpansByPage: {
+      0: [fullSpan({ text: '[[K03]]', bbox: { x0: 420, y0: 680, x1: 465, y1: 691 }, fontSizePt: 10 })],
+    },
+  });
+  assert.throws(
+    () =>
+      verifyRenderedContractCompleteness({
+        filledDocxBytes: ctx.filled.docxBytes,
+        pin: ctx.pin,
+        report: ctx.report,
+        renderedPdfBytes: leakedAllReplaced.pdfBytes,
+        evidence: leakedAllReplaced.evidence,
+        codecs,
+        binding: ctx.binding,
+        bindingDigest: ctx.bindingDigest,
+      }),
+    (err: unknown) =>
+      err instanceof RenderedContractCompletenessError
+      && err.code === 'rendered_agreement_pdf_incomplete'
+      && err.reason === 'unreplaced_template_token'
+      && err.details.token === '[[K03]]',
+  );
+});
+
+test('shared marker: handles repeated table rows (cloned rows, blanked unused rows, shifted rows), same-paragraph mixed places, and substring collisions', () => {
+  // 1. Repeated allowance table rows (3 actual allowances > 2 sample rows -> cloned row 3) sharing [RowNote] with leave_untouched T4.r3.c1.
+  const clonedCtx = buildCustomSyntheticContractContext({
+    allowanceCount: 3,
+    transformDocXml: (xml) =>
+      xml
+        .replace('[[K21]]', '[RowNote]')
+        .replace('[[K26]]', '[RowNote]')
+        .replace('[[K35]]', '[RowNote]'),
+    transformPin: (pin) => ({
+      ...pin,
+      fields: pin.fields.map((f) =>
+        f.loc === 'T3.r1.c1#0' || f.loc === 'T3.r2.c1#0' || f.loc === 'T4.r3.c1#0'
+          ? { ...f, token: '[RowNote]' }
+          : f,
+      ),
+    }),
+  });
+  assert.deepEqual(clonedCtx.plan.sharedTokens, ['[RowNote]']);
+  const clonedClean = layoutPlanAsEvidence(clonedCtx.plan, { addRunningHeaderDecoy: true, addFooterPageNumbers: true });
+  verifyRenderedContractCompleteness({
+    filledDocxBytes: clonedCtx.filled.docxBytes,
+    pin: clonedCtx.pin,
+    report: clonedCtx.report,
+    renderedPdfBytes: clonedClean.pdfBytes,
+    evidence: clonedClean.evidence,
+    codecs,
+    binding: clonedCtx.binding,
+    bindingDigest: clonedCtx.bindingDigest,
+  });
+
+  // Negative: cloned overflow row 3 left unfilled with [RowNote] in filled DOCX -> must fail closed!
+  const clonedRow3Unfilled = mutateFilledDocxAndRebind(clonedCtx, (xml) =>
+    xml.replace('Kitchen appliance suite.', '[RowNote]'),
+  );
+  assert.throws(
+    () =>
+      verifyRenderedContractCompleteness({
+        filledDocxBytes: clonedRow3Unfilled.filledDocxBytes,
+        pin: clonedCtx.pin,
+        report: clonedCtx.report,
+        renderedPdfBytes: clonedClean.pdfBytes,
+        evidence: clonedClean.evidence,
+        codecs,
+        binding: clonedRow3Unfilled.binding,
+        bindingDigest: clonedRow3Unfilled.bindingDigest,
+      }),
+    (err: unknown) =>
+      err instanceof RenderedContractCompletenessError
+      && err.code === 'rendered_agreement_pdf_incomplete'
+      && err.reason === 'unreplaced_template_token'
+      && err.details.token === '[RowNote]',
+  );
+
+  // 2. Unused repeating sample row under unusedRowMode: 'keep_blank' (1 allowance < 2 sample rows).
+  const keepBlankCtx = buildCustomSyntheticContractContext({
+    allowanceCount: 1,
+    proofOptions: { unusedRowMode: 'keep_blank', zeroAllowanceMode: 'none_row', signingBlankMode: 'ruled_blank' },
+    transformDocXml: (xml) =>
+      xml
+        .replace('[[K21]]', '[RowNote]')
+        .replace('[[K26]]', '[RowNote]')
+        .replace('[[K35]]', '[RowNote]'),
+    transformPin: (pin) => ({
+      ...pin,
+      fields: pin.fields.map((f) =>
+        f.loc === 'T3.r1.c1#0' || f.loc === 'T3.r2.c1#0' || f.loc === 'T4.r3.c1#0'
+          ? { ...f, token: '[RowNote]' }
+          : f,
+      ),
+    }),
+  });
+  const keepBlankClean = layoutPlanAsEvidence(keepBlankCtx.plan, { addRunningHeaderDecoy: true, addFooterPageNumbers: true });
+  verifyRenderedContractCompleteness({
+    filledDocxBytes: keepBlankCtx.filled.docxBytes,
+    pin: keepBlankCtx.pin,
+    report: keepBlankCtx.report,
+    renderedPdfBytes: keepBlankClean.pdfBytes,
+    evidence: keepBlankClean.evidence,
+    codecs,
+    binding: keepBlankCtx.binding,
+    bindingDigest: keepBlankCtx.bindingDigest,
+  });
+
+  // Negative: blanked unused sample row 2 still carries unreplaced [RowNote] in filled DOCX -> must fail closed!
+  const unblankedUnusedRow = mutateFilledDocxAndRebind(keepBlankCtx, (xml) => {
+    const marker = 'Oak finish flooring package.';
+    const idx = xml.indexOf(marker);
+    assert.ok(idx > 0);
+    // Inject [RowNote] into the immediately following unused blanked row's second cell.
+    const nextRowStart = xml.indexOf('<w:tr>', idx);
+    assert.ok(nextRowStart > idx);
+    const cell2Empty = xml.indexOf('<w:t xml:space="preserve"></w:t>', nextRowStart);
+    const emptyT = cell2Empty >= 0 ? cell2Empty : xml.indexOf('<w:t></w:t>', nextRowStart);
+    assert.ok(emptyT > nextRowStart);
+    const emptyTag = cell2Empty >= 0 ? '<w:t xml:space="preserve"></w:t>' : '<w:t></w:t>';
+    return `${xml.slice(0, emptyT)}<w:t>[RowNote]</w:t>${xml.slice(emptyT + emptyTag.length)}`;
+  });
+  assert.throws(
+    () =>
+      verifyRenderedContractCompleteness({
+        filledDocxBytes: unblankedUnusedRow.filledDocxBytes,
+        pin: keepBlankCtx.pin,
+        report: keepBlankCtx.report,
+        renderedPdfBytes: keepBlankClean.pdfBytes,
+        evidence: keepBlankClean.evidence,
+        codecs,
+        binding: unblankedUnusedRow.binding,
+        bindingDigest: unblankedUnusedRow.bindingDigest,
+      }),
+    (err: unknown) =>
+      err instanceof RenderedContractCompletenessError
+      && err.code === 'rendered_agreement_pdf_incomplete'
+      && err.reason === 'unreplaced_template_token'
+      && err.details.token === '[RowNote]',
+  );
+
+  // 3. Same paragraph holding BOTH a fill-required place (#0) and a leave_untouched place (#1) with identical token [SamePara].
+  const sameParaCtx = buildCustomSyntheticContractContext({
+    allowanceCount: 1,
+    transformDocXml: (xml) =>
+      xml.replace('[[K08]]', '[SamePara] / Signer Ack: [SamePara]'),
+    transformPin: (pin) => ({
+      ...pin,
+      places: pin.places + 1,
+      fields: [
+        ...pin.fields.map((f) => (f.loc === 'P7#0' ? { ...f, token: '[SamePara]' } : f)),
+        {
+          loc: 'P7#1',
+          paragraphInCell: 0,
+          token: '[SamePara]',
+          dollarPrefixed: false,
+          key: 'scope.signerAckBlank',
+          cls: 'blank_until_signing',
+          blankBehavior: 'leave_untouched',
+        },
+      ],
+    }),
+  });
+  const sameParaClean = layoutPlanAsEvidence(sameParaCtx.plan, { addRunningHeaderDecoy: true, addFooterPageNumbers: true });
+  verifyRenderedContractCompleteness({
+    filledDocxBytes: sameParaCtx.filled.docxBytes,
+    pin: sameParaCtx.pin,
+    report: sameParaCtx.report,
+    renderedPdfBytes: sameParaClean.pdfBytes,
+    evidence: sameParaClean.evidence,
+    codecs,
+    binding: sameParaCtx.binding,
+    bindingDigest: sameParaCtx.bindingDigest,
+  });
+
+  // Negative: swapped order in same paragraph ([SamePara] before filled value) -> fails closed!
+  const scopeVal = sameParaCtx.report.resolvedValues['scope.summary']!;
+  const swappedSamePara = mutateFilledDocxAndRebind(sameParaCtx, (xml) =>
+    xml.replace(`${scopeVal} / Signer Ack: [SamePara]`, `[SamePara] / Signer Ack: ${scopeVal}`),
+  );
+  assert.throws(
+    () =>
+      verifyRenderedContractCompleteness({
+        filledDocxBytes: swappedSamePara.filledDocxBytes,
+        pin: sameParaCtx.pin,
+        report: sameParaCtx.report,
+        renderedPdfBytes: sameParaClean.pdfBytes,
+        evidence: sameParaClean.evidence,
+        codecs,
+        binding: swappedSamePara.binding,
+        bindingDigest: swappedSamePara.bindingDigest,
+      }),
+    (err: unknown) =>
+      err instanceof RenderedContractCompletenessError
+      && err.code === 'docx_digest_mismatch'
+      && err.reason === 'template_fill_incomplete',
+  );
+
+  // 4. Shorter all-replaced forbidden token [Mark] is a strict substring of longer kept token [[Mark]].
+  const subCtx = buildCustomSyntheticContractContext({
+    allowanceCount: 1,
+    transformDocXml: (xml) =>
+      xml
+        .replace('[[K02]]', '[Mark]')
+        .replace('[[K35]]', '[[Mark]]'),
+    transformPin: (pin) => ({
+      ...pin,
+      fields: pin.fields.map((f) => {
+        if (f.loc === 'T0.r1.c1#0') return { ...f, token: '[Mark]' };
+        if (f.loc === 'T4.r3.c1#0') return { ...f, token: '[[Mark]]' };
+        return f;
+      }),
+    }),
+  });
+  assert.equal(subCtx.plan.forbiddenTokens.includes('[Mark]'), true);
+  assert.equal(subCtx.plan.keptTokens.includes('[[Mark]]'), true);
+  const subClean = layoutPlanAsEvidence(subCtx.plan, { addRunningHeaderDecoy: true, addFooterPageNumbers: true });
+  verifyRenderedContractCompleteness({
+    filledDocxBytes: subCtx.filled.docxBytes,
+    pin: subCtx.pin,
+    report: subCtx.report,
+    renderedPdfBytes: subClean.pdfBytes,
+    evidence: subClean.evidence,
+    codecs,
+    binding: subCtx.binding,
+    bindingDigest: subCtx.bindingDigest,
+  });
+
+  // Negative: leaking shorter forbidden token [Mark] on page 1 still fails with unreplaced_template_token!
+  const subLeaked = layoutPlanAsEvidence(subCtx.plan, {
+    addRunningHeaderDecoy: true,
+    addFooterPageNumbers: true,
+    extraSpansByPage: {
+      0: [fullSpan({ text: '[Mark]', bbox: { x0: 420, y0: 680, x1: 465, y1: 691 }, fontSizePt: 10 })],
+    },
+  });
+  assert.throws(
+    () =>
+      verifyRenderedContractCompleteness({
+        filledDocxBytes: subCtx.filled.docxBytes,
+        pin: subCtx.pin,
+        report: subCtx.report,
+        renderedPdfBytes: subLeaked.pdfBytes,
+        evidence: subLeaked.evidence,
+        codecs,
+        binding: subCtx.binding,
+        bindingDigest: subCtx.bindingDigest,
+      }),
+    (err: unknown) =>
+      err instanceof RenderedContractCompletenessError
+      && err.code === 'rendered_agreement_pdf_incomplete'
+      && err.reason === 'unreplaced_template_token'
+      && err.details.token === '[Mark]',
+  );
+
+  // 5. Shifted non-repeating row below repeating rows: when SOV rows clone (3 actual > 2 sample) and a shared
+  //    leave_untouched token sits on the total/footer row below (T2.r3 -> shifted to T2.r4), verification tracks the exact shifted row.
+  const shiftedRowCtx = buildCustomSyntheticContractContext({
+    allowanceCount: 3,
+    transformDocXml: (xml) =>
+      xml
+        .replace('[[K02]]', '[ShiftedBlank]')
+        .replace('Total Breakdown', 'Total Breakdown [ShiftedBlank]'),
+    transformPin: (pin) => ({
+      ...pin,
+      places: pin.places + 1,
+      fields: [
+        ...pin.fields.map((f) => (f.loc === 'T0.r1.c1#0' ? { ...f, token: '[ShiftedBlank]' } : f)),
+        {
+          loc: 'T2.r3.c0#0',
+          paragraphInCell: 0,
+          token: '[ShiftedBlank]',
+          dollarPrefixed: false,
+          key: 'breakdown.footerInitials',
+          cls: 'blank_until_signing',
+          blankBehavior: 'leave_untouched',
+        },
+      ],
+    }),
+  });
+  assert.deepEqual(shiftedRowCtx.plan.sharedTokens, ['[ShiftedBlank]']);
+  const shiftedClean = layoutPlanAsEvidence(shiftedRowCtx.plan, { addRunningHeaderDecoy: true, addFooterPageNumbers: true });
+  verifyRenderedContractCompleteness({
+    filledDocxBytes: shiftedRowCtx.filled.docxBytes,
+    pin: shiftedRowCtx.pin,
+    report: shiftedRowCtx.report,
+    renderedPdfBytes: shiftedClean.pdfBytes,
+    evidence: shiftedClean.evidence,
+    codecs,
+    binding: shiftedRowCtx.binding,
+    bindingDigest: shiftedRowCtx.bindingDigest,
+  });
+
+  // 6. Pruned repeating row: if a marker's ONLY leave_untouched place is in a repeating allowance row that gets removed
+  //    under zeroAllowanceMode: 'remove', zero concrete kept places remain, so it stays globally forbidden in forbiddenTokens.
+  const prunedKeptCtx = buildCustomSyntheticContractContext({
+    allowanceCount: 0,
+    proofOptions: { unusedRowMode: 'remove', zeroAllowanceMode: 'remove', signingBlankMode: 'ruled_blank' },
+    transformDocXml: (xml) =>
+      xml
+        .replace('[[K02]]', '[PrunedOnly]')
+        .replace('[[K21]]', '[[K21]] [PrunedOnly]')
+        .replace('[[K26]]', '[[K26]] [PrunedOnly]'),
+    transformPin: (pin) => ({
+      ...pin,
+      places: pin.places + 2,
+      fields: [
+        ...pin.fields.map((f) => (f.loc === 'T0.r1.c1#0' ? { ...f, token: '[PrunedOnly]' } : f)),
+        {
+          loc: 'T3.r1.c1#1',
+          paragraphInCell: 0,
+          token: '[PrunedOnly]',
+          dollarPrefixed: false,
+          key: 'allowances.row1.initBlank',
+          cls: 'blank_until_signing',
+          blankBehavior: 'leave_untouched',
+          repeatGroup: 'allowance',
+          repeatIndex: 1,
+        },
+        {
+          loc: 'T3.r2.c1#1',
+          paragraphInCell: 0,
+          token: '[PrunedOnly]',
+          dollarPrefixed: false,
+          key: 'allowances.row2.initBlank',
+          cls: 'blank_until_signing',
+          blankBehavior: 'leave_untouched',
+          repeatGroup: 'allowance',
+          repeatIndex: 2,
+        },
+      ],
+    }),
+  });
+  assert.equal(prunedKeptCtx.plan.sharedTokens.includes('[PrunedOnly]'), false);
+  assert.equal(prunedKeptCtx.plan.forbiddenTokens.includes('[PrunedOnly]'), true);
+  const prunedLeaked = layoutPlanAsEvidence(prunedKeptCtx.plan, {
+    addRunningHeaderDecoy: true,
+    addFooterPageNumbers: true,
+    extraSpansByPage: {
+      0: [fullSpan({ text: '[PrunedOnly]', bbox: { x0: 420, y0: 680, x1: 485, y1: 691 }, fontSizePt: 10 })],
+    },
+  });
+  assert.throws(
+    () =>
+      verifyRenderedContractCompleteness({
+        filledDocxBytes: prunedKeptCtx.filled.docxBytes,
+        pin: prunedKeptCtx.pin,
+        report: prunedKeptCtx.report,
+        renderedPdfBytes: prunedLeaked.pdfBytes,
+        evidence: prunedLeaked.evidence,
+        codecs,
+        binding: prunedKeptCtx.binding,
+        bindingDigest: prunedKeptCtx.bindingDigest,
+      }),
+    (err: unknown) =>
+      err instanceof RenderedContractCompletenessError
+      && err.code === 'rendered_agreement_pdf_incomplete'
+      && err.reason === 'unreplaced_template_token'
+      && err.details.token === '[PrunedOnly]',
+  );
+
+  // 7. Multi-word non-shared forbidden token leaked onto a PDF visual line fails closed with unreplaced_template_token.
+  const multiWordForbiddenCtx = buildCustomSyntheticContractContext({
+    allowanceCount: 1,
+    transformDocXml: (xml) => xml.replace('[[K08]]', '[Client Scope Ref]'),
+    transformPin: (pin) => ({
+      ...pin,
+      fields: pin.fields.map((f) => (f.loc === 'P7#0' ? { ...f, token: '[Client Scope Ref]' } : f)),
+    }),
+  });
+  assert.equal(multiWordForbiddenCtx.plan.forbiddenTokens.includes('[Client Scope Ref]'), true);
+  const multiWordLeaked = layoutPlanAsEvidence(multiWordForbiddenCtx.plan, {
+    addRunningHeaderDecoy: true,
+    addFooterPageNumbers: true,
+    extraSpansByPage: {
+      0: [fullSpan({ text: '[Client Scope Ref]', bbox: { x0: 360, y0: 680, x1: 470, y1: 691 }, fontSizePt: 10 })],
+    },
+  });
+  assert.throws(
+    () =>
+      verifyRenderedContractCompleteness({
+        filledDocxBytes: multiWordForbiddenCtx.filled.docxBytes,
+        pin: multiWordForbiddenCtx.pin,
+        report: multiWordForbiddenCtx.report,
+        renderedPdfBytes: multiWordLeaked.pdfBytes,
+        evidence: multiWordLeaked.evidence,
+        codecs,
+        binding: multiWordForbiddenCtx.binding,
+        bindingDigest: multiWordForbiddenCtx.bindingDigest,
+      }),
+    (err: unknown) =>
+      err instanceof RenderedContractCompletenessError
+      && err.code === 'rendered_agreement_pdf_incomplete'
+      && err.reason === 'unreplaced_template_token'
+      && err.details.token === '[Client Scope Ref]',
+  );
+});

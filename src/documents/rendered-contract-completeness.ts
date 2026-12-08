@@ -68,6 +68,7 @@ const utf8Decode = new TextDecoder('utf-8', { fatal: true });
 const bodyLocRe = /^P(\d+)#(\d+)$/;
 const tableLocRe = /^T(\d+)\.r(\d+)\.c(\d+)#(\d+)$/;
 const pageNumberPlaceholder = '\uE000';
+const defaultRuledBlank = '________________________';
 const pageNumberFieldRe = /^\s*(PAGE|NUMPAGES|SECTIONPAGES)(?:\s+(?:\\[*#@][^\s]*|[A-Za-z0-9_-]+))*\s*$/i;
 const extractorNameRe = /^[a-z0-9][a-z0-9._-]*$/i;
 const serverOwnedEvidenceSeal = Symbol('diligent.projects.serverOwnedPdfEvidence');
@@ -352,6 +353,8 @@ export type DocxVerificationPlan = {
   headerPhrases: readonly string[];
   footerPhrases: readonly string[];
   forbiddenTokens: readonly string[];
+  sharedTokens: readonly string[];
+  keptTokens: readonly string[];
   blocks: readonly ExpectedDocxBlock[];
 };
 
@@ -688,11 +691,11 @@ type ParagraphParseContext = {
   footerPartNames?: Set<string>;
 };
 
-function extractParagraphText(
+function extractParagraphTextPair(
   paraXml: string,
   capsStyles: ReadonlySet<string>,
   ctx: ParagraphParseContext,
-): string {
+): { display: string; raw: string } {
   const root: Span = { start: 0, end: paraXml.length };
   let paraCaps = false;
   for (const ch of directChildren(paraXml, root, ['w:pPr'])) {
@@ -708,6 +711,11 @@ function extractParagraphText(
   }
 
   let out = '';
+  let rawOut = '';
+  const appendBoth = (value: string) => {
+    out += value;
+    rawOut += value;
+  };
   let fieldDepth = 0;
   let fieldState: 'none' | 'instr' | 'result_skip' = 'none';
   let fieldInstr = '';
@@ -739,7 +747,7 @@ function extractParagraphText(
         const instr = readAttr(paraXml.slice(span.start, paraXml.indexOf('>', span.start) + 1), 'w:instr') ?? '';
         if (allowPageNumberField && pageNumberFieldRe.test(instr)) {
           assertSimplePageFieldChildren(span);
-          out += pageNumberPlaceholder;
+          appendBoth(pageNumberPlaceholder);
           continue;
         }
         failUnsupportedStructure(ctx.partName, containerTag, 'w:fldSimple', `Filled DOCX ${ctx.partName} contains unsupported <w:fldSimple> field "${instr.trim()}".`);
@@ -774,7 +782,7 @@ function extractParagraphText(
           } else if (ft === 'separate') {
             if (fieldDepth !== 1 || fieldState !== 'instr') failUnsupportedStructure(ctx.partName, 'w:r', 'w:fldChar', `Filled DOCX ${ctx.partName} contains malformed complex field sequence.`);
             if (allowPageNumberField && pageNumberFieldRe.test(fieldInstr)) {
-              if (!vanished) out += pageNumberPlaceholder;
+              if (!vanished) appendBoth(pageNumberPlaceholder);
               fieldState = 'result_skip';
             } else {
               failUnsupportedStructure(ctx.partName, 'w:r', 'w:fldChar', `Filled DOCX ${ctx.partName} contains unsupported complex field "${fieldInstr.trim()}".`);
@@ -783,7 +791,7 @@ function extractParagraphText(
             if (fieldDepth !== 1) failUnsupportedStructure(ctx.partName, 'w:r', 'w:fldChar', `Filled DOCX ${ctx.partName} contains unmatched complex field end.`);
             if (fieldState === 'instr') {
               if (allowPageNumberField && pageNumberFieldRe.test(fieldInstr)) {
-                if (!vanished) out += pageNumberPlaceholder;
+                if (!vanished) appendBoth(pageNumberPlaceholder);
               } else {
                 failUnsupportedStructure(ctx.partName, 'w:r', 'w:fldChar', `Filled DOCX ${ctx.partName} contains unsupported complex field "${fieldInstr.trim()}".`);
               }
@@ -806,14 +814,14 @@ function extractParagraphText(
           continue;
         }
         if (rc.tag === 'w:pgNum' && allowPageNumberField) {
-          if (!vanished && fieldState === 'none') out += pageNumberPlaceholder;
+          if (!vanished && fieldState === 'none') appendBoth(pageNumberPlaceholder);
           continue;
         }
         if (rc.tag === 'w:fldSimple' && allowPageNumberField) {
           const instr = readAttr(paraXml.slice(rc.span.start, paraXml.indexOf('>', rc.span.start) + 1), 'w:instr') ?? '';
           if (pageNumberFieldRe.test(instr)) {
             assertSimplePageFieldChildren(rc.span);
-            if (!vanished && fieldState === 'none') out += pageNumberPlaceholder;
+            if (!vanished && fieldState === 'none') appendBoth(pageNumberPlaceholder);
             continue;
           }
           failUnsupportedStructure(ctx.partName, 'w:r', 'w:fldSimple', `Filled DOCX ${ctx.partName} contains unsupported <w:fldSimple> field "${instr.trim()}".`);
@@ -829,19 +837,20 @@ function extractParagraphText(
               failUnsupportedStructure(ctx.partName, 'w:t', 'w:t', `Filled DOCX ${ctx.partName} contains reserved PUA character.`);
             }
             out += runCaps ? raw.toUpperCase() : raw;
+            rawOut += raw;
           }
           continue;
         }
         if (rc.tag === 'w:tab') {
-          if (!vanished && fieldState === 'none') out += ' ';
+          if (!vanished && fieldState === 'none') appendBoth(' ');
           continue;
         }
         if (rc.tag === 'w:br' || rc.tag === 'w:cr') {
-          if (!vanished && fieldState === 'none') out += '\n';
+          if (!vanished && fieldState === 'none') appendBoth('\n');
           continue;
         }
         if (rc.tag === 'w:noBreakHyphen') {
-          if (!vanished && fieldState === 'none') out += '-';
+          if (!vanished && fieldState === 'none') appendBoth('-');
           continue;
         }
         failUnsupportedStructure(ctx.partName, 'w:r', rc.tag);
@@ -852,7 +861,7 @@ function extractParagraphText(
   if (fieldDepth !== 0) {
     failUnsupportedStructure(ctx.partName, 'w:p', 'w:fldChar', `Filled DOCX ${ctx.partName} contains an unclosed complex field.`);
   }
-  return out;
+  return { display: out, raw: rawOut };
 }
 
 function toExpectedLines(rawBlocks: readonly string[]): ExpectedDocxLine[] {
@@ -888,6 +897,7 @@ function extractHeaderFooterPart(
   role: 'header' | 'footer',
   xml: string,
   capsStyles: ReadonlySet<string>,
+  onRawParagraph?: (raw: string, partName: string) => void,
 ): ExpectedHeaderFooterPart {
   const expectedRoot = role === 'header' ? 'w:hdr' : 'w:ftr';
   const m = new RegExp(`<${expectedRoot}\\b`).exec(xml);
@@ -922,8 +932,9 @@ function extractHeaderFooterPart(
         continue;
       }
       if (child.tag === 'w:p') {
-        const raw = extractParagraphText(xml.slice(child.span.start, child.span.end), capsStyles, { partName, role });
-        for (const piece of raw.split('\n')) {
+        const { display, raw } = extractParagraphTextPair(xml.slice(child.span.start, child.span.end), capsStyles, { partName, role });
+        onRawParagraph?.(raw, partName);
+        for (const piece of display.split('\n')) {
           const norm = normalizeLegalText(piece);
           if (norm) lines.push({ template: norm, hasPageNumberField: norm.includes(pageNumberPlaceholder) });
         }
@@ -985,16 +996,42 @@ function deriveRepeatingKey(
   return `${last.key}[${n}]`;
 }
 
+type ConcretePinnedPlace = {
+  loc: string;
+  key: string;
+  order: number;
+  paragraphInCell: number;
+  normalizedToken: string;
+  cls: TemplatePinField['cls'];
+  dollarPrefixed: boolean;
+  keepToken: boolean;
+  isBlankedUnusedRow: boolean;
+  repeatGroup?: TemplateRepeatGroup;
+  repeatRowNumber?: number;
+};
+
+function isKeptSigningBlankField(
+  field: TemplatePinField,
+  proofOptions: TemplateReadinessReport['proofOptions'],
+): boolean {
+  return field.cls === 'blank_until_signing'
+    && (field.blankBehavior === 'leave_untouched' || proofOptions.signingBlankMode === 'keep_token');
+}
+
 function buildFieldLookup(pin: OriginalContractTemplatePin, report: TemplateReadinessReport) {
   const bodyFields = new Map<number, ExpectedFieldMeta[]>();
+  const bodyPlaces = new Map<number, ConcretePinnedPlace[]>();
   const nonRepeatTable = new Map<string, ExpectedFieldMeta[]>();
-  const forbidden = new Set<string>();
+  const nonRepeatTablePlaces = new Map<string, ConcretePinnedPlace[]>();
+  const nonKeptPinTokens = new Set<string>();
+  const concreteKeptTokens = new Set<string>();
   type RowSpec = { table: number; rowIndex: number; seq: number; fields: TemplatePinField[] };
   const groups: Record<TemplateRepeatGroup, Map<number, RowSpec>> = { sov: new Map(), allowance: new Map() };
 
   for (const field of pin.fields) {
-    const keepToken = field.cls === 'blank_until_signing' && (field.blankBehavior === 'leave_untouched' || report.proofOptions.signingBlankMode === 'keep_token');
-    if (!keepToken && field.token.trim()) forbidden.add(normalizeLegalText(field.token));
+    const keepToken = isKeptSigningBlankField(field, report.proofOptions);
+    const normalizedToken = normalizeLegalText(field.token);
+    if (!keepToken && normalizedToken) nonKeptPinTokens.add(normalizedToken);
 
     const tMatch = tableLocRe.exec(field.loc);
     if (field.repeatGroup && field.repeatIndex !== undefined && tMatch) {
@@ -1013,23 +1050,65 @@ function buildFieldLookup(pin: OriginalContractTemplatePin, report: TemplateRead
     };
     const bMatch = bodyLocRe.exec(field.loc);
     if (bMatch) {
-      const list = bodyFields.get(Number(bMatch[1])) ?? [];
+      const pIdx = Number(bMatch[1]);
+      const list = bodyFields.get(pIdx) ?? [];
       list.push(meta);
-      bodyFields.set(Number(bMatch[1]), list);
+      bodyFields.set(pIdx, list);
+      const placeList = bodyPlaces.get(pIdx) ?? [];
+      placeList.push({
+        loc: field.loc,
+        key: field.key,
+        order: Number(bMatch[2]),
+        paragraphInCell: 0,
+        normalizedToken,
+        cls: field.cls,
+        dollarPrefixed: field.dollarPrefixed,
+        keepToken,
+        isBlankedUnusedRow: false,
+      });
+      bodyPlaces.set(pIdx, placeList);
+      if (keepToken && normalizedToken) concreteKeptTokens.add(normalizedToken);
     } else if (tMatch) {
-      const key = `${Number(tMatch[1])}:${Number(tMatch[2])}:${Number(tMatch[3])}`;
+      const t = Number(tMatch[1]);
+      const r = Number(tMatch[2]);
+      const c = Number(tMatch[3]);
+      const order = Number(tMatch[4]);
+      const key = `${t}:${r}:${c}`;
       const list = nonRepeatTable.get(key) ?? [];
       list.push(meta);
       nonRepeatTable.set(key, list);
+      const placeKey = `${t}:${r}:${c}:${field.paragraphInCell}`;
+      const placeList = nonRepeatTablePlaces.get(placeKey) ?? [];
+      placeList.push({
+        loc: field.loc,
+        key: field.key,
+        order,
+        paragraphInCell: field.paragraphInCell,
+        normalizedToken,
+        cls: field.cls,
+        dollarPrefixed: field.dollarPrefixed,
+        keepToken,
+        isBlankedUnusedRow: false,
+      });
+      nonRepeatTablePlaces.set(placeKey, placeList);
+      if (keepToken && normalizedToken) concreteKeptTokens.add(normalizedToken);
+    } else {
+      fail('docx_digest_mismatch', 'template_fill_incomplete', `Pinned field "${field.key}" has unsupported address "${field.loc}".`, { loc: field.loc, field: field.key });
     }
   }
 
   const tableCellFields = new Map<string, ExpectedFieldMeta[]>();
+  const tableCellPlaces = new Map<string, ConcretePinnedPlace[]>();
   const rowDeltas = new Map<number, { afterRow: number; delta: number }[]>();
 
-  const registerRepeat = (group: TemplateRepeatGroup, actualCount: number) => {
-    const specs = [...groups[group].values()].sort((a, b) => a.seq - b.seq);
-    if (specs.length === 0) return;
+  const repeatConfigs: { group: TemplateRepeatGroup; actualCount: number; specs: RowSpec[] }[] = [
+    { group: 'sov' as const, actualCount: report.reconciliation.scheduleOfValues.length, specs: [...groups.sov.values()].sort((a, b) => a.seq - b.seq) },
+    { group: 'allowance' as const, actualCount: report.reconciliation.allowances.length, specs: [...groups.allowance.values()].sort((a, b) => a.seq - b.seq) },
+  ]
+    .filter((cfg) => cfg.specs.length > 0)
+    .sort((a, b) => a.specs[0]!.table - b.specs[0]!.table || a.specs[0]!.rowIndex - b.specs[0]!.rowIndex);
+
+  for (const { group, actualCount, specs } of repeatConfigs) {
     const tableIdx = specs[0]!.table;
     const sampleCount = specs.length;
     const bySeq = new Map<number, readonly TemplatePinField[]>(specs.map((s) => {
@@ -1043,6 +1122,12 @@ function buildFieldLookup(pin: OriginalContractTemplatePin, report: TemplateRead
       return [s.seq, s.fields] as const;
     }));
 
+    const priorShift = (origRow: number) => {
+      let shifted = origRow;
+      for (const s of rowDeltas.get(tableIdx) ?? []) if (origRow > s.afterRow) shifted += s.delta;
+      return shifted;
+    };
+
     const active = group === 'allowance' && actualCount === 0
       ? (report.proofOptions.zeroAllowanceMode === 'none_row' ? 1 : 0)
       : actualCount;
@@ -1050,46 +1135,294 @@ function buildFieldLookup(pin: OriginalContractTemplatePin, report: TemplateRead
       || (group === 'allowance' && actualCount === 0 && report.proofOptions.zeroAllowanceMode === 'remove');
     const finalCount = active > sampleCount ? active : removeUnused ? active : sampleCount;
     const delta = finalCount - sampleCount;
+
+    const addRepeatRowPlaces = (i: number, isBlankedUnusedRow: boolean) => {
+      const spec = specs[Math.min(i, sampleCount - 1)]!;
+      const rowIdx = i < sampleCount
+        ? priorShift(spec.rowIndex)
+        : priorShift(specs[sampleCount - 1]!.rowIndex) + (i - sampleCount + 1);
+      spec.fields.forEach((field, slot) => {
+        const m = tableLocRe.exec(field.loc);
+        if (!m) return;
+        const cellIdx = Number(m[3]);
+        const order = Number(m[4]);
+        const derivedKey = deriveRepeatingKey(pin, bySeq, group, i + 1, slot);
+        const keepToken = isKeptSigningBlankField(field, report.proofOptions);
+        const normalizedToken = normalizeLegalText(field.token);
+        if (!isBlankedUnusedRow) {
+          const cellKey = `${tableIdx}:${rowIdx}:${cellIdx}`;
+          const list = tableCellFields.get(cellKey) ?? [];
+          list.push({
+            loc: `T${tableIdx}.r${rowIdx}.c${cellIdx}`,
+            key: derivedKey,
+            ...(field.label ? { label: field.label } : {}),
+            cls: field.cls,
+            dollarPrefixed: field.dollarPrefixed,
+            repeatGroup: group,
+            repeatRowNumber: i + 1,
+          });
+          tableCellFields.set(cellKey, list);
+        }
+        const placeKey = `${tableIdx}:${rowIdx}:${cellIdx}:${field.paragraphInCell}`;
+        const placeList = tableCellPlaces.get(placeKey) ?? [];
+        placeList.push({
+          loc: `T${tableIdx}.r${rowIdx}.c${cellIdx}#${order}`,
+          key: derivedKey,
+          order,
+          paragraphInCell: field.paragraphInCell,
+          normalizedToken,
+          cls: field.cls,
+          dollarPrefixed: field.dollarPrefixed,
+          keepToken,
+          isBlankedUnusedRow: isBlankedUnusedRow && !keepToken && field.cls !== 'blank_until_signing',
+          repeatGroup: group,
+          repeatRowNumber: i + 1,
+        });
+        tableCellPlaces.set(placeKey, placeList);
+        if (keepToken && normalizedToken) concreteKeptTokens.add(normalizedToken);
+      });
+    };
+
+    for (let i = 0; i < active; i += 1) addRepeatRowPlaces(i, false);
+    if (!removeUnused && active < sampleCount) {
+      for (let i = active; i < sampleCount; i += 1) addRepeatRowPlaces(i, true);
+    }
+
     if (delta !== 0) {
       const list = rowDeltas.get(tableIdx) ?? [];
       list.push({ afterRow: specs[sampleCount - 1]!.rowIndex, delta });
       rowDeltas.set(tableIdx, list);
     }
-    for (let i = 0; i < active; i += 1) {
-      const spec = specs[Math.min(i, sampleCount - 1)]!;
-      const rowIdx = specs[0]!.rowIndex + i;
-      spec.fields.forEach((field, slot) => {
-        const m = tableLocRe.exec(field.loc);
-        if (!m) return;
-        const cellIdx = Number(m[3]);
-        const key = `${tableIdx}:${rowIdx}:${cellIdx}`;
-        const list = tableCellFields.get(key) ?? [];
-        list.push({
-          loc: `T${tableIdx}.r${rowIdx}.c${cellIdx}`,
-          key: deriveRepeatingKey(pin, bySeq, group, i + 1, slot),
-          ...(field.label ? { label: field.label } : {}),
-          cls: field.cls,
-          dollarPrefixed: field.dollarPrefixed,
-          repeatGroup: group,
-          repeatRowNumber: i + 1,
-        });
-        tableCellFields.set(key, list);
-      });
-    }
-  };
-
-  registerRepeat('sov', report.reconciliation.scheduleOfValues.length);
-  registerRepeat('allowance', report.reconciliation.allowances.length);
+  }
 
   for (const [key, metas] of nonRepeatTable) {
     const [t, rOrig, c] = key.split(':').map(Number) as [number, number, number];
     let r = rOrig;
-    for (const s of rowDeltas.get(t) ?? []) if (r > s.afterRow) r += s.delta;
+    for (const s of rowDeltas.get(t) ?? []) if (rOrig > s.afterRow) r += s.delta;
     const next = tableCellFields.get(`${t}:${r}:${c}`) ?? [];
     next.push(...metas);
     tableCellFields.set(`${t}:${r}:${c}`, next);
   }
-  return { bodyFields, tableCellFields, forbiddenTokens: [...forbidden] };
+  for (const [key, places] of nonRepeatTablePlaces) {
+    const [t, rOrig, c, pInCell] = key.split(':').map(Number) as [number, number, number, number];
+    let r = rOrig;
+    for (const s of rowDeltas.get(t) ?? []) if (rOrig > s.afterRow) r += s.delta;
+    const next = tableCellPlaces.get(`${t}:${r}:${c}:${pInCell}`) ?? [];
+    next.push(...places);
+    tableCellPlaces.set(`${t}:${r}:${c}:${pInCell}`, next);
+  }
+  for (const list of bodyPlaces.values()) list.sort((a, b) => a.order - b.order);
+  for (const list of tableCellPlaces.values()) list.sort((a, b) => a.order - b.order);
+
+  const forbiddenTokens: string[] = [];
+  const sharedTokens: string[] = [];
+  for (const tok of nonKeptPinTokens) {
+    if (concreteKeptTokens.has(tok)) sharedTokens.push(tok);
+    else forbiddenTokens.push(tok);
+  }
+  forbiddenTokens.sort();
+  sharedTokens.sort();
+  const keptTokens = [...concreteKeptTokens].sort();
+
+  // Scan the filled DOCX for all shared tokens AND any all-replaced forbidden token that is a strict
+  // substring of a kept token (so longer kept tokens never mask an unfilled shorter forbidden token).
+  const docScanSet = new Set<string>(sharedTokens);
+  for (const forbidden of forbiddenTokens) {
+    if (keptTokens.some((kept) => kept.length > forbidden.length && kept.includes(forbidden))) {
+      docScanSet.add(forbidden);
+    }
+  }
+  const docScanTokens = [...docScanSet].sort();
+
+  return {
+    bodyFields,
+    tableCellFields,
+    bodyPlaces,
+    tableCellPlaces,
+    forbiddenTokens,
+    sharedTokens,
+    keptTokens,
+    docScanTokens,
+  };
+}
+
+function verifyParagraphSharedTokens(
+  raw: string,
+  places: readonly ConcretePinnedPlace[],
+  containerLabel: string,
+  docScanTokens: readonly string[],
+  docScanTokenSet: ReadonlySet<string>,
+  resolvedValues: Readonly<Record<string, string>>,
+): void {
+  if (docScanTokens.length === 0) return;
+  const rawLines = raw.split('\n').map(normalizeLegalText);
+
+  // 1. Verify zero unreplaced occurrences of any scanned token remain outside this paragraph's exact kept places.
+  const maskBudgets = new Map<string, number>();
+  for (const place of places) {
+    if (place.keepToken && place.normalizedToken) {
+      maskBudgets.set(place.normalizedToken, (maskBudgets.get(place.normalizedToken) ?? 0) + 1);
+    } else if (
+      !place.keepToken
+      && !place.isBlankedUnusedRow
+      && place.cls === 'blank_until_signing'
+      && docScanTokens.some((tok) => tok.length < defaultRuledBlank.length && defaultRuledBlank.includes(tok))
+    ) {
+      maskBudgets.set(defaultRuledBlank, (maskBudgets.get(defaultRuledBlank) ?? 0) + 1);
+    }
+  }
+  const maskEntries = [...maskBudgets.entries()].sort((a, b) => b[0].length - a[0].length);
+  const residualLines = [...rawLines];
+  for (const [tok, budget] of maskEntries) {
+    let remaining = budget;
+    for (let li = 0; li < residualLines.length && remaining > 0; li += 1) {
+      let line = residualLines[li]!;
+      let pos = 0;
+      while (remaining > 0) {
+        const at = line.indexOf(tok, pos);
+        if (at < 0) break;
+        line = `${line.slice(0, at)}${pageNumberPlaceholder}${line.slice(at + tok.length)}`;
+        pos = at + 1;
+        remaining -= 1;
+      }
+      residualLines[li] = line;
+    }
+  }
+  for (const scanTok of docScanTokens) {
+    for (const line of residualLines) {
+      if (line.includes(scanTok)) {
+        const nonKeptPlace = places.find((p) => !p.keepToken && p.normalizedToken === scanTok);
+        const targetLoc = nonKeptPlace?.loc ?? containerLabel;
+        fail(
+          'rendered_agreement_pdf_incomplete',
+          'unreplaced_template_token',
+          `Unreplaced template placeholder ${scanTok} remains in filled DOCX at ${targetLoc}.`,
+          {
+            token: scanTok,
+            loc: targetLoc,
+            ...(nonKeptPlace
+              ? {
+                  field: nonKeptPlace.key,
+                  ...(nonKeptPlace.repeatGroup ? { repeatGroup: nonKeptPlace.repeatGroup, repeatRowNumber: nonKeptPlace.repeatRowNumber } : {}),
+                }
+              : {}),
+          },
+        );
+      }
+    }
+  }
+
+  // 2. For any paragraph holding a scanned token place, verify every concrete place's verified fill or kept token in order.
+  if (!places.some((p) => docScanTokenSet.has(p.normalizedToken))) return;
+
+  let lineIdx = 0;
+  let charIdx = 0;
+  const advanceMatch = (needle: string, requireNextLine: boolean): boolean => {
+    const startLine = requireNextLine ? lineIdx + 1 : lineIdx;
+    for (let li = startLine; li < rawLines.length; li += 1) {
+      const from = li === lineIdx && !requireNextLine ? charIdx : 0;
+      const at = rawLines[li]!.indexOf(needle, from);
+      if (at >= 0) {
+        lineIdx = li;
+        charIdx = at + needle.length;
+        return true;
+      }
+    }
+    return false;
+  };
+
+  for (const place of places) {
+    if (place.keepToken) {
+      if (!advanceMatch(place.normalizedToken, false)) {
+        fail(
+          'docx_digest_mismatch',
+          'template_fill_incomplete',
+          `Expected kept signing-blank token ${place.normalizedToken} at ${place.loc} is missing or out of order in filled DOCX.`,
+          {
+            loc: place.loc,
+            field: place.key,
+            token: place.normalizedToken,
+            ...(place.repeatGroup ? { repeatGroup: place.repeatGroup, repeatRowNumber: place.repeatRowNumber } : {}),
+          },
+        );
+      }
+      continue;
+    }
+    if (place.isBlankedUnusedRow) continue;
+    if (place.cls === 'blank_until_signing') {
+      const expectedBlank = place.dollarPrefixed ? `$${defaultRuledBlank}` : defaultRuledBlank;
+      if (!advanceMatch(expectedBlank, false)) {
+        fail(
+          'docx_digest_mismatch',
+          'template_fill_incomplete',
+          `Expected signing blank replacement at ${place.loc} is missing or out of order in filled DOCX.`,
+          {
+            loc: place.loc,
+            field: place.key,
+            token: place.normalizedToken,
+            ...(place.repeatGroup ? { repeatGroup: place.repeatGroup, repeatRowNumber: place.repeatRowNumber } : {}),
+          },
+        );
+      }
+      continue;
+    }
+
+    const resolved = Object.hasOwn(resolvedValues, place.key) ? resolvedValues[place.key] : undefined;
+    if (resolved === undefined || resolved.trim().length === 0) {
+      fail(
+        'docx_digest_mismatch',
+        'template_fill_incomplete',
+        `Required pinned non-signing place "${place.key}" at ${place.loc} has no resolved value.`,
+        {
+          loc: place.loc,
+          field: place.key,
+          token: place.normalizedToken,
+          ...(place.repeatGroup ? { repeatGroup: place.repeatGroup, repeatRowNumber: place.repeatRowNumber } : {}),
+        },
+      );
+    }
+    const expLines = resolved.split(/\r?\n/).map(normalizeLegalText).filter(Boolean);
+    if (
+      docScanTokenSet.has(place.normalizedToken)
+      && (normalizeLegalText(resolved).includes(place.normalizedToken) || expLines.some((l) => l.includes(place.normalizedToken)))
+    ) {
+      fail(
+        'rendered_agreement_pdf_incomplete',
+        'unreplaced_template_token',
+        `Resolved value for non-kept place "${place.key}" at ${place.loc} contains unreplaced placeholder ${place.normalizedToken}.`,
+        {
+          token: place.normalizedToken,
+          loc: place.loc,
+          field: place.key,
+          ...(place.repeatGroup ? { repeatGroup: place.repeatGroup, repeatRowNumber: place.repeatRowNumber } : {}),
+        },
+      );
+    }
+    if (expLines.length === 0) {
+      fail(
+        'docx_digest_mismatch',
+        'template_fill_incomplete',
+        `Required pinned non-signing place "${place.key}" at ${place.loc} normalized to empty text.`,
+        { loc: place.loc, field: place.key, token: place.normalizedToken },
+      );
+    }
+    if (place.dollarPrefixed) expLines[0] = `$${expLines[0]!}`;
+    for (let ei = 0; ei < expLines.length; ei += 1) {
+      if (!advanceMatch(expLines[ei]!, ei > 0)) {
+        fail(
+          'docx_digest_mismatch',
+          'template_fill_incomplete',
+          `Filled DOCX at ${place.loc} does not contain the verified bound value for "${place.key}".`,
+          {
+            loc: place.loc,
+            field: place.key,
+            token: place.normalizedToken,
+            ...(place.repeatGroup ? { repeatGroup: place.repeatGroup, repeatRowNumber: place.repeatRowNumber } : {}),
+          },
+        );
+      }
+    }
+  }
 }
 
 /** Extract the authoritative expected verification spine directly from `filledDocxBytes` + `pin` + `report`. */
@@ -1169,7 +1502,19 @@ export function extractDocxVerificationPlan(
     }
   }
 
-  const { bodyFields, tableCellFields, forbiddenTokens } = buildFieldLookup(pin, report);
+  const {
+    bodyFields,
+    tableCellFields,
+    bodyPlaces,
+    tableCellPlaces,
+    forbiddenTokens,
+    sharedTokens,
+    keptTokens,
+    docScanTokens,
+  } = buildFieldLookup(pin, report);
+  const docScanTokenSet = new Set(docScanTokens);
+  const visitedBodyPlaces = new Set<number>();
+  const visitedCellPlaces = new Set<string>();
   const blocks: ExpectedDocxBlock[] = [];
   let pIdx = 0;
   let tIdx = 0;
@@ -1181,9 +1526,10 @@ export function extractDocxVerificationPlan(
     footerPartNames: referencedFooters,
   };
 
-  const collectCellParagraphs = (xml: string, container: Span): string[] => {
+  const collectCellParagraphs = (xml: string, container: Span, tableIndex: number, rowIndex: number, cellIndex: number): string[] => {
     const texts: string[] = [];
-    const walkCell = (c: Span) => {
+    let directParaIdx = 0;
+    const walkCell = (c: Span, isDirectCell: boolean) => {
       for (const child of directChildren(xml, c)) {
         if (safeAnchorTags.has(child.tag)) continue;
         if (child.tag === 'w:tcPr') {
@@ -1191,7 +1537,30 @@ export function extractDocxVerificationPlan(
           continue;
         }
         if (child.tag === 'w:p') {
-          texts.push(extractParagraphText(xml.slice(child.span.start, child.span.end), capsStyles, bodyParaCtx));
+          const { display, raw } = extractParagraphTextPair(xml.slice(child.span.start, child.span.end), capsStyles, bodyParaCtx);
+          if (isDirectCell) {
+            const pInCell = directParaIdx++;
+            const placeKey = `${tableIndex}:${rowIndex}:${cellIndex}:${pInCell}`;
+            visitedCellPlaces.add(placeKey);
+            verifyParagraphSharedTokens(
+              raw,
+              tableCellPlaces.get(placeKey) ?? [],
+              `T${tableIndex}.r${rowIndex}.c${cellIndex}`,
+              docScanTokens,
+              docScanTokenSet,
+              report.resolvedValues,
+            );
+          } else {
+            verifyParagraphSharedTokens(
+              raw,
+              [],
+              `T${tableIndex}.r${rowIndex}.c${cellIndex}`,
+              docScanTokens,
+              docScanTokenSet,
+              report.resolvedValues,
+            );
+          }
+          texts.push(display);
           continue;
         }
         if (child.tag === 'w:tbl') {
@@ -1209,7 +1578,7 @@ export function extractDocxVerificationPlan(
                 continue;
               }
               if (trChild.tag !== 'w:tc') failUnsupportedStructure('word/document.xml', 'w:tr', trChild.tag);
-              walkCell(trChild.span);
+              walkCell(trChild.span, false);
             }
           }
           continue;
@@ -1217,7 +1586,7 @@ export function extractDocxVerificationPlan(
         failUnsupportedStructure('word/document.xml', 'w:tc', child.tag);
       }
     };
-    walkCell(container);
+    walkCell(container, true);
     return texts;
   };
 
@@ -1225,7 +1594,17 @@ export function extractDocxVerificationPlan(
     if (child.tag !== 'w:p' && child.tag !== 'w:tbl') continue;
     if (child.tag === 'w:p') {
       const idx = pIdx++;
-      const lines = toExpectedLines([extractParagraphText(docXml.slice(child.span.start, child.span.end), capsStyles, bodyParaCtx)]);
+      const { display, raw } = extractParagraphTextPair(docXml.slice(child.span.start, child.span.end), capsStyles, bodyParaCtx);
+      visitedBodyPlaces.add(idx);
+      verifyParagraphSharedTokens(
+        raw,
+        bodyPlaces.get(idx) ?? [],
+        `P${idx}`,
+        docScanTokens,
+        docScanTokenSet,
+        report.resolvedValues,
+      );
+      const lines = toExpectedLines([display]);
       if (lines.length > 0) blocks.push({ kind: 'paragraph', paragraphIndex: idx, lines, fields: bodyFields.get(idx) ?? [] });
     } else {
       const idx = tIdx++;
@@ -1276,7 +1655,7 @@ export function extractDocxVerificationPlan(
             gridColEnd,
             gridSpan,
             vMerge,
-            lines: toExpectedLines(collectCellParagraphs(cellXml, { start: 0, end: cellXml.length })),
+            lines: toExpectedLines(collectCellParagraphs(cellXml, { start: 0, end: cellXml.length }, idx, rIdx, cIdx)),
             fields: tableCellFields.get(`${idx}:${rIdx}:${cIdx}`) ?? [],
           };
         });
@@ -1287,18 +1666,53 @@ export function extractDocxVerificationPlan(
     }
   }
 
+  if (docScanTokens.length > 0) {
+    for (const [paraIdx, places] of bodyPlaces) {
+      if (visitedBodyPlaces.has(paraIdx)) continue;
+      const missing = places.find((p) => docScanTokenSet.has(p.normalizedToken));
+      if (missing) {
+        fail(
+          'docx_digest_mismatch',
+          'template_fill_incomplete',
+          `Pinned body paragraph P${paraIdx} for "${missing.key}" (${missing.loc}) is missing from filled DOCX.`,
+          { loc: missing.loc, field: missing.key, token: missing.normalizedToken },
+        );
+      }
+    }
+    for (const [placeKey, places] of tableCellPlaces) {
+      if (visitedCellPlaces.has(placeKey)) continue;
+      const missing = places.find((p) => docScanTokenSet.has(p.normalizedToken));
+      if (missing) {
+        fail(
+          'docx_digest_mismatch',
+          'template_fill_incomplete',
+          `Pinned table cell paragraph for "${missing.key}" (${missing.loc}) is missing from filled DOCX.`,
+          {
+            loc: missing.loc,
+            field: missing.key,
+            token: missing.normalizedToken,
+            ...(missing.repeatGroup ? { repeatGroup: missing.repeatGroup, repeatRowNumber: missing.repeatRowNumber } : {}),
+          },
+        );
+      }
+    }
+  }
+
+  const verifyHeaderFooterRaw = (raw: string, partName: string) => {
+    verifyParagraphSharedTokens(raw, [], partName, docScanTokens, docScanTokenSet, report.resolvedValues);
+  };
   const headerParts: ExpectedHeaderFooterPart[] = [];
   for (const partName of [...referencedHeaders].sort()) {
     const xml = readXml(partName);
     if (!xml) fail('docx_digest_mismatch', 'template_fill_incomplete', `Filled DOCX is missing referenced header part "${partName}".`);
-    const parsed = extractHeaderFooterPart(partName, 'header', xml, capsStyles);
+    const parsed = extractHeaderFooterPart(partName, 'header', xml, capsStyles, verifyHeaderFooterRaw);
     if (parsed.lines.length > 0) headerParts.push(parsed);
   }
   const footerParts: ExpectedHeaderFooterPart[] = [];
   for (const partName of [...referencedFooters].sort()) {
     const xml = readXml(partName);
     if (!xml) fail('docx_digest_mismatch', 'template_fill_incomplete', `Filled DOCX is missing referenced footer part "${partName}".`);
-    const parsed = extractHeaderFooterPart(partName, 'footer', xml, capsStyles);
+    const parsed = extractHeaderFooterPart(partName, 'footer', xml, capsStyles, verifyHeaderFooterRaw);
     if (parsed.lines.length > 0) footerParts.push(parsed);
   }
   const headerPhrases = headerParts.flatMap((hp) => hp.lines.map((l) => l.template.replaceAll(pageNumberPlaceholder, '#')));
@@ -1314,6 +1728,8 @@ export function extractDocxVerificationPlan(
     headerPhrases,
     footerPhrases,
     forbiddenTokens,
+    sharedTokens,
+    keptTokens,
     blocks,
   };
 }
@@ -2339,14 +2755,63 @@ export function verifyRenderedContractCompleteness(input: VerifyRenderedContract
       exemptedCoreRejectedSpanIds.add(spanId);
     }
   }
-  if (plan.forbiddenTokens.length > 0) {
-    for (const tok of [...bodyTokens, ...headerFooterTokens]) {
-      for (const forbidden of plan.forbiddenTokens) {
-        if (tok.text.includes(forbidden)) {
-          fail('rendered_agreement_pdf_incomplete', 'unreplaced_template_token', `Unreplaced template placeholder ${forbidden} is visible on page ${tok.pageIndex + 1}.`, { token: forbidden, page: tok.pageIndex + 1 });
+  const keptTokensLongestFirst = [...plan.keptTokens].sort((a, b) => b.length - a.length);
+  const maskLongerKeptTokens = (text: string, target: string): string => {
+    let out = text;
+    for (const kept of keptTokensLongestFirst) {
+      if (kept.length > target.length && kept.includes(target) && out.includes(kept)) {
+        out = out.replaceAll(kept, pageNumberPlaceholder);
+      }
+    }
+    return out;
+  };
+  const scanVisualLinesForTokens = (tokens: readonly PdfToken[], needles: readonly string[], maskKept: boolean) => {
+    if (needles.length === 0 || tokens.length === 0) return;
+    const byPage = new Map<number, PdfToken[]>();
+    for (const tok of tokens) {
+      const list = byPage.get(tok.pageIndex) ?? [];
+      list.push(tok);
+      byPage.set(tok.pageIndex, list);
+    }
+    for (const [pageIdx, pageToks] of byPage) {
+      for (const line of buildVisualLines(pageToks)) {
+        for (const needle of needles) {
+          const text = maskKept ? maskLongerKeptTokens(line.text, needle) : line.text;
+          if (text.includes(needle)) {
+            fail('rendered_agreement_pdf_incomplete', 'unreplaced_template_token', `Unreplaced template placeholder ${needle} is visible on page ${pageIdx + 1}.`, { token: needle, page: pageIdx + 1 });
+          }
         }
       }
     }
+  };
+  if (plan.forbiddenTokens.length > 0) {
+    const singleWordForbidden = plan.forbiddenTokens.filter((t) => !t.includes(' '));
+    const multiWordForbidden = plan.forbiddenTokens.filter((t) => t.includes(' '));
+    if (singleWordForbidden.length > 0) {
+      for (const tok of [...bodyTokens, ...headerFooterTokens]) {
+        for (const forbidden of singleWordForbidden) {
+          if (maskLongerKeptTokens(tok.text, forbidden).includes(forbidden)) {
+            fail('rendered_agreement_pdf_incomplete', 'unreplaced_template_token', `Unreplaced template placeholder ${forbidden} is visible on page ${tok.pageIndex + 1}.`, { token: forbidden, page: tok.pageIndex + 1 });
+          }
+        }
+      }
+    }
+    if (multiWordForbidden.length > 0) {
+      scanVisualLinesForTokens(bodyTokens, multiWordForbidden, true);
+      scanVisualLinesForTokens(headerFooterTokens, multiWordForbidden, true);
+    }
+  }
+  if (plan.sharedTokens.length > 0 && headerFooterTokens.length > 0) {
+    const singleWordShared = plan.sharedTokens.filter((t) => !t.includes(' '));
+    const multiWordShared = plan.sharedTokens.filter((t) => t.includes(' '));
+    for (const tok of headerFooterTokens) {
+      for (const shared of singleWordShared) {
+        if (tok.text.includes(shared)) {
+          fail('rendered_agreement_pdf_incomplete', 'unreplaced_template_token', `Unreplaced template placeholder ${shared} is visible on page ${tok.pageIndex + 1}.`, { token: shared, page: tok.pageIndex + 1 });
+        }
+      }
+    }
+    scanVisualLinesForTokens(headerFooterTokens, multiWordShared, false);
   }
 
   // 6. Walk expected DOCX spine in strict source order with 2D table row/column anti-decoy invariants.
