@@ -96,6 +96,42 @@ export type ScheduleReadPort = {
   } | null;
 };
 
+export type ScheduleAck = {
+  requestId: string;
+  baseRevision: number;
+  revision: number;
+  contentHash: string;
+};
+
+export type ScheduleWriteMeta = {
+  actor: Actor;
+  operation: string;
+  at: string;
+};
+
+export type ScheduleApplyResult =
+  | { status: 'accepted'; ack: ScheduleAck; document: ScheduleDocument; previous: ScheduleDocument | null; entry: ScheduleReadHistoryEntry; replayed: boolean }
+  | { status: 'conflict'; serverRevision: number; serverDocument: ScheduleDocument }
+  | { status: 'rejected'; reason: 'request_id_reused' | 'unknown_schedule' | 'schedule_exists' };
+
+export type ScheduleStorePort = ScheduleReadPort & {
+  /** Create revision 1. Replaying the same requestId returns the first result; a different request on an existing schedule is refused. */
+  create: (
+    jobId: string,
+    request: { requestId: string; contentHash: string; meta: ScheduleWriteMeta },
+    document: () => ScheduleDocument,
+  ) => ScheduleApplyResult;
+  /**
+   * Read, check and write one schedule in a single step. `next` runs only after the replay and base-revision checks
+   * pass, and may throw to refuse the write; nothing is written then.
+   */
+  apply: (
+    jobId: string,
+    request: { requestId: string; baseRevision: number; contentHash: string; meta: ScheduleWriteMeta },
+    next: (current: ScheduleDocument) => ScheduleDocument,
+  ) => ScheduleApplyResult;
+};
+
 export type PreviewSettingsPort = (store: JobStore) => Parameters<typeof buildPacket>[3];
 
 export type DatedScheduleReadPort = (

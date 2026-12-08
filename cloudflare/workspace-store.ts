@@ -21,6 +21,7 @@ import {
 } from '../src/jobs/revision.ts';
 import { themePresets } from '../src/theme/presets.js';
 import { defaultChoice, themeModes, type ThemeList, type ThemeMode } from '../src/theme/theme.js';
+import type { ScheduleDocument } from '../src/schedule/model.ts';
 import { OperationFailure } from '../server/catalog.ts';
 import {
   hashBytes,
@@ -32,6 +33,12 @@ import {
   type StoredJob,
   type WarrantyChange,
 } from '../server/job-store-types.ts';
+import type {
+  ScheduleAck,
+  ScheduleApplyResult,
+  ScheduleReadHistoryEntry,
+  ScheduleStorePort,
+} from '../server/runtime-ports.ts';
 import type { TransactionalStorageLike } from './types.ts';
 
 export type StoredDocumentRecord = {
@@ -77,6 +84,25 @@ type AppearanceRow = {
   journal_json: string;
 };
 
+type ScheduleRow = {
+  job_id: string;
+  revision: number;
+  document_json: string;
+};
+
+type ScheduleRevisionRow = {
+  revision: number;
+  document_json: string;
+  history_entry_json: string;
+};
+
+type ScheduleRequestRow = {
+  request_id: string;
+  base_revision: number;
+  revision: number;
+  content_hash: string;
+};
+
 type AppearanceChoice = { mode: ThemeMode; theme: string };
 type AppearanceJournalEntry = { hash: string; revision: number; choice: AppearanceChoice };
 
@@ -86,6 +112,7 @@ const starterIds = new Set(starterThemes.map((item) => item.id));
 export type HostedWorkspaceStore = JobStore & {
   readDocumentRecord: (jobId: string, documentId: string) => StoredDocumentRecord | null;
   commitDocumentRecord: (jobId: string, document: JobDocument, r2Key: string, at: string) => JobDocument;
+  schedules: ScheduleStorePort;
   listAppearance: () => ThemeList;
   chooseAppearance: (write: { baseRevision: number; requestId: string; hash: string; mode: ThemeMode; theme?: string }) => {
     revision: number;
@@ -157,6 +184,34 @@ export function initWorkspaceSchema(storage: TransactionalStorageLike): void {
       revision INTEGER NOT NULL,
       choice_json TEXT NOT NULL,
       journal_json TEXT NOT NULL
+    )
+  `);
+  storage.sql.exec(`
+    CREATE TABLE IF NOT EXISTS schedules (
+      job_id TEXT PRIMARY KEY,
+      revision INTEGER NOT NULL,
+      document_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )
+  `);
+  storage.sql.exec(`
+    CREATE TABLE IF NOT EXISTS schedule_revisions (
+      job_id TEXT NOT NULL,
+      revision INTEGER NOT NULL,
+      document_json TEXT NOT NULL,
+      history_entry_json TEXT NOT NULL,
+      PRIMARY KEY (job_id, revision)
+    )
+  `);
+  storage.sql.exec(`
+    CREATE TABLE IF NOT EXISTS schedule_requests (
+      job_id TEXT NOT NULL,
+      request_id TEXT NOT NULL,
+      base_revision INTEGER NOT NULL,
+      revision INTEGER NOT NULL,
+      content_hash TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (job_id, request_id)
     )
   `);
 }
@@ -377,6 +432,174 @@ export function createHostedWorkspaceStore(storage: TransactionalStorageLike, wo
     };
   }
 
+  function readScheduleRow(jobId: string): ScheduleRow | null {
+    return storage.sql.exec<ScheduleRow>(
+      'SELECT job_id, revision, document_json FROM schedules WHERE job_id = ?',
+      jobId,
+    ).toArray()[0] ?? null;
+  }
+
+  function replaySchedule(jobId: string, requestId: string, contentHash: string): ScheduleApplyResult | null {
+    const req = storage.sql.exec<ScheduleRequestRow>(
+      'SELECT request_id, base_revision, revision, content_hash FROM schedule_requests WHERE job_id = ? AND request_id = ?',
+      jobId,
+      requestId,
+    ).toArray()[0];
+    if (!req) return null;
+    if (req.content_hash !== contentHash) return { status: 'rejected', reason: 'request_id_reused' };
+    const revRow = storage.sql.exec<ScheduleRevisionRow>(
+      'SELECT revision, document_json, history_entry_json FROM schedule_revisions WHERE job_id = ? AND revision = ?',
+      jobId,
+      req.revision,
+    ).toArray()[0];
+    if (!revRow) throw new Error('store_damaged');
+    const prevRow = req.revision > 1
+      ? storage.sql.exec<ScheduleRevisionRow>(
+        'SELECT revision, document_json, history_entry_json FROM schedule_revisions WHERE job_id = ? AND revision = ?',
+        jobId,
+        req.revision - 1,
+      ).toArray()[0]
+      : undefined;
+    const ack: ScheduleAck = {
+      requestId: req.request_id,
+      baseRevision: req.base_revision,
+      revision: req.revision,
+      contentHash: req.content_hash,
+    };
+    return {
+      status: 'accepted',
+      ack,
+      document: parseJson<ScheduleDocument>(revRow.document_json),
+      previous: prevRow ? parseJson<ScheduleDocument>(prevRow.document_json) : null,
+      entry: parseJson<ScheduleReadHistoryEntry>(revRow.history_entry_json),
+      replayed: true,
+    };
+  }
+
+  const schedules: ScheduleStorePort = {
+    read(jobId) {
+      requireId(jobId);
+      const row = readScheduleRow(jobId);
+      if (!row) return null;
+      const historyRows = storage.sql.exec<Pick<ScheduleRevisionRow, 'history_entry_json'>>(
+        'SELECT history_entry_json FROM schedule_revisions WHERE job_id = ? ORDER BY revision ASC',
+        jobId,
+      ).toArray();
+      return {
+        jobId,
+        revision: row.revision,
+        document: parseJson<ScheduleDocument>(row.document_json),
+        history: historyRows.map((entry) => parseJson<ScheduleReadHistoryEntry>(entry.history_entry_json)),
+      };
+    },
+    readRevision(jobId, revision) {
+      requireId(jobId);
+      if (!Number.isSafeInteger(revision) || revision < 1) return null;
+      const row = storage.sql.exec<ScheduleRevisionRow>(
+        'SELECT revision, document_json, history_entry_json FROM schedule_revisions WHERE job_id = ? AND revision = ?',
+        jobId,
+        revision,
+      ).toArray()[0];
+      if (!row) return null;
+      return {
+        revision: row.revision,
+        document: parseJson<ScheduleDocument>(row.document_json),
+        entry: parseJson<ScheduleReadHistoryEntry>(row.history_entry_json),
+      };
+    },
+    create(jobId, request, build) {
+      requireId(jobId);
+      requireId(request.requestId);
+      return storage.transactionSync(() => {
+        const existing = readScheduleRow(jobId);
+        if (existing) {
+          return replaySchedule(jobId, request.requestId, request.contentHash) ?? { status: 'rejected', reason: 'schedule_exists' };
+        }
+        const document = build();
+        const storedDocument = structuredClone(document);
+        const ack: ScheduleAck = { requestId: request.requestId, baseRevision: 0, revision: 1, contentHash: request.contentHash };
+        const entry: ScheduleReadHistoryEntry = { requestId: request.requestId, revision: 1, ...request.meta };
+        const serializedDocument = JSON.stringify(storedDocument);
+        const serializedEntry = JSON.stringify(entry);
+        storage.sql.exec(
+          'INSERT INTO schedules (job_id, revision, document_json, updated_at) VALUES (?, ?, ?, ?)',
+          jobId,
+          1,
+          serializedDocument,
+          request.meta.at,
+        );
+        storage.sql.exec(
+          'INSERT INTO schedule_revisions (job_id, revision, document_json, history_entry_json) VALUES (?, ?, ?, ?)',
+          jobId,
+          1,
+          serializedDocument,
+          serializedEntry,
+        );
+        storage.sql.exec(
+          'INSERT INTO schedule_requests (job_id, request_id, base_revision, revision, content_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+          jobId,
+          request.requestId,
+          0,
+          1,
+          request.contentHash,
+          request.meta.at,
+        );
+        return { status: 'accepted', ack, document: storedDocument, previous: null, entry, replayed: false };
+      });
+    },
+    apply(jobId, request, next) {
+      requireId(jobId);
+      requireId(request.requestId);
+      return storage.transactionSync(() => {
+        const row = readScheduleRow(jobId);
+        if (!row) return { status: 'rejected', reason: 'unknown_schedule' };
+        const replayed = replaySchedule(jobId, request.requestId, request.contentHash);
+        if (replayed) return replayed;
+        const currentDocument = parseJson<ScheduleDocument>(row.document_json);
+        if (row.revision !== request.baseRevision) {
+          return { status: 'conflict', serverRevision: row.revision, serverDocument: currentDocument };
+        }
+        const previous = structuredClone(currentDocument);
+        const document = next(structuredClone(currentDocument));
+        const storedDocument = structuredClone(document);
+        const nextRevision = row.revision + 1;
+        const ack: ScheduleAck = {
+          requestId: request.requestId,
+          baseRevision: request.baseRevision,
+          revision: nextRevision,
+          contentHash: request.contentHash,
+        };
+        const entry: ScheduleReadHistoryEntry = { requestId: request.requestId, revision: nextRevision, ...request.meta };
+        const serializedDocument = JSON.stringify(storedDocument);
+        const serializedEntry = JSON.stringify(entry);
+        storage.sql.exec(
+          'UPDATE schedules SET revision = ?, document_json = ?, updated_at = ? WHERE job_id = ?',
+          nextRevision,
+          serializedDocument,
+          request.meta.at,
+          jobId,
+        );
+        storage.sql.exec(
+          'INSERT INTO schedule_revisions (job_id, revision, document_json, history_entry_json) VALUES (?, ?, ?, ?)',
+          jobId,
+          nextRevision,
+          serializedDocument,
+          serializedEntry,
+        );
+        storage.sql.exec(
+          'INSERT INTO schedule_requests (job_id, request_id, base_revision, revision, content_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+          jobId,
+          request.requestId,
+          request.baseRevision,
+          nextRevision,
+          request.contentHash,
+          request.meta.at,
+        );
+        return { status: 'accepted', ack, document: storedDocument, previous, entry, replayed: false };
+      });
+    },
+  };
+
   return {
     directory: `cloudflare-do:${workspaceId}`,
     createJob(jobId, snapshot, meta, warranty) {
@@ -512,6 +735,7 @@ export function createHostedWorkspaceStore(storage: TransactionalStorageLike, wo
     },
     readDocumentRecord,
     commitDocumentRecord,
+    schedules,
     listAppearance(): ThemeList {
       const state = readAppearanceState();
       return { revision: state.revision, choice: state.choice, themes: [...starterThemes] };

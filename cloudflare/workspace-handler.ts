@@ -364,7 +364,7 @@ export async function handleHostedFetch(
       ok: true,
       runtime: 'cloudflare-worker',
       storage: 'durable-object-sqlite+r2',
-      slice: 'jobs-estimate-v1',
+      slice: 'jobs-estimate-schedule-v2',
       authConfigured: config.configured,
     });
   }
