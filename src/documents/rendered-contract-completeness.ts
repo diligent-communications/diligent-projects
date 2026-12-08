@@ -18,12 +18,15 @@ import {
   type DocxZipLimits,
   type RawDeflateCodecs,
 } from './docx-zip.ts';
-import type {
-  OriginalContractTemplatePin,
-  OriginalTemplateBindingIdentity,
-  TemplatePinField,
-  TemplateReadinessReport,
-  TemplateRepeatGroup,
+import {
+  originalContractBindingSchema,
+  originalTemplateBindingDigest,
+  originalTemplatePinDigest,
+  type OriginalContractTemplatePin,
+  type OriginalTemplateBindingIdentity,
+  type TemplatePinField,
+  type TemplateReadinessReport,
+  type TemplateRepeatGroup,
 } from './original-contract-template.ts';
 import {
   importPdfDocument,
@@ -35,10 +38,19 @@ import {
 export const renderedPdfTextEvidenceSchema = 'rendered-pdf-text-evidence/v1' as const;
 export const renderedContractCompletenessSchema = 'rendered-contract-completeness/v1' as const;
 
+export const maxFilledDocxBytes = 8 * 1024 * 1024;
 export const maxRenderedContractPdfBytes = 8 * 1024 * 1024;
 export const maxRenderedContractPages = 100;
 export const maxEvidenceSpansPerPage = 25_000;
 export const maxEvidenceTotalSpans = 200_000;
+export const maxEvidenceSpanTextLength = 16_384;
+export const maxEvidenceWordsPerSpan = 2_048;
+export const maxEvidenceTotalTokens = 250_000;
+export const maxEvidenceTotalChars = 4_000_000;
+export const maxEvidenceRejectedSpansPerPage = 10_000;
+export const maxEvidenceTotalRejectedSpans = 50_000;
+export const maxEvidenceUnsupportedFeaturesPerPage = 64;
+export const maxEvidenceExtractorFieldLength = 128;
 
 const usLetterWidthPt = 612;
 const usLetterHeightPt = 792;
@@ -55,7 +67,21 @@ const hex64 = /^[0-9a-f]{64}$/;
 const utf8Decode = new TextDecoder('utf-8', { fatal: true });
 const bodyLocRe = /^P(\d+)#(\d+)$/;
 const tableLocRe = /^T(\d+)\.r(\d+)\.c(\d+)#(\d+)$/;
-const dynamicFieldRe = /\b(PAGE|NUMPAGES|DATE|TIME|SAVEDATE|PRINTDATE|SECTIONPAGES)\b/i;
+const pageNumberPlaceholder = '\uE000';
+const pageNumberFieldRe = /^\s*(PAGE|NUMPAGES|SECTIONPAGES)(?:\s+(?:\\[*#@][^\s]*|[A-Za-z0-9_-]+))*\s*$/i;
+const extractorNameRe = /^[a-z0-9][a-z0-9._-]*$/i;
+const serverOwnedEvidenceSeal = Symbol('diligent.projects.serverOwnedPdfEvidence');
+
+const validSpanRejectionReasons: ReadonlySet<PdfSpanRejectionReason> = new Set([
+  'invisible_render_mode',
+  'transparent',
+  'microscopic',
+  'clipped',
+  'off_page',
+  'below_printable_body',
+  'white_on_white',
+  'hidden_in_raster',
+]);
 
 /** Top-down PDF point rectangle: x0 <= x1 (left->right), y0 <= y1 (top->bottom, 0 = top of page). */
 export type PdfRect = { x0: number; y0: number; x1: number; y1: number };
@@ -76,12 +102,17 @@ export type PdfEvidenceSpan = {
   text: string;
   bbox: PdfRect;
   fontSizePt: number;
-  renderMode?: number;
-  opacity?: number;
-  colorLuminance?: number;
+  /** PDF text rendering mode (0..7). Required when `visibilityAware: true`; 3 and 7 are invisible. */
+  renderMode: number;
+  /** Effective fill/stroke opacity in [0, 1]. Required when `visibilityAware: true`. */
+  opacity: number;
+  /** Relative luminance in [0, 1]. Required when `visibilityAware: true`. */
+  colorLuminance: number;
+  /** Explicit clip verdict from clip-aware extraction. Required when `clipAware: true`. */
+  clipped: boolean;
   hasDarkBackground?: boolean;
-  clipped?: boolean;
   clipBox?: PdfRect;
+  /** Independent raster visibility verdict. Required boolean on every span when `rasterVisibilityVerified: true`. */
   rasterVisible?: boolean;
   artifactRole?: 'header' | 'footer' | 'other';
   words?: readonly PdfEvidenceWordBox[];
@@ -116,6 +147,82 @@ export type RenderedPdfTextEvidence = {
   pages: readonly PdfEvidencePage[];
 };
 
+type ServerEvidenceProvenance = {
+  readonly adapterName: string;
+  readonly adapterVersion: string;
+  readonly renderedPdfSha256: string;
+  readonly canonicalEvidenceSha256: string;
+};
+
+/**
+ * Evidence envelope minted exclusively by a server-owned extractor adapter via
+ * `createTrustedPdfEvidenceAdapter`. Plain JSON or user-supplied objects cannot carry
+ * the non-enumerable provenance seal and are refused fail-closed.
+ */
+export type ServerOwnedPdfTextEvidence = RenderedPdfTextEvidence & {
+  readonly [serverOwnedEvidenceSeal]: ServerEvidenceProvenance;
+};
+
+export type TrustedExtractorAllowlistEntry = {
+  readonly name: string;
+  readonly exactVersion?: string;
+  readonly versionPrefix?: string;
+};
+
+export type TrustedPdfEvidenceAdapter<TOptions = void> = {
+  readonly name: string;
+  readonly extract: (pdfBytes: Uint8Array, options?: TOptions) => ServerOwnedPdfTextEvidence;
+};
+
+/**
+ * Wrap a server-owned PDF text evidence extractor so its output carries an unforgeable
+ * provenance seal binding the adapter identity and canonical evidence digest to `pdfBytes`.
+ * Authority to supply evidence comes strictly from this server-owned adapter boundary,
+ * never from client/user input or an unchecked caller declaration.
+ */
+export function createTrustedPdfEvidenceAdapter<TOptions = void>(spec: {
+  name: string;
+  extractRaw: (pdfBytes: Uint8Array, options?: TOptions) => {
+    version: string;
+    capabilities: RenderedPdfTextEvidence['capabilities'];
+    pages: readonly PdfEvidencePage[];
+    renderedPdfSha256?: string;
+  };
+}): TrustedPdfEvidenceAdapter<TOptions> {
+  const adapterName = typeof spec.name === 'string' ? spec.name.trim() : '';
+  if (!adapterName || adapterName.length > maxEvidenceExtractorFieldLength || !extractorNameRe.test(adapterName)) {
+    fail('unsupported_extraction_evidence', 'untrusted_extractor', 'Trusted PDF extractor adapter must declare a valid extractor name.');
+  }
+  return {
+    name: adapterName,
+    extract(pdfBytes: Uint8Array, options?: TOptions): ServerOwnedPdfTextEvidence {
+      const raw = spec.extractRaw(pdfBytes, options);
+      const renderedPdfSha256 = raw.renderedPdfSha256 ?? sha256HexBytes(pdfBytes);
+      const payload: RenderedPdfTextEvidence = {
+        schema: renderedPdfTextEvidenceSchema,
+        renderedPdfSha256,
+        extractor: { name: adapterName, version: raw.version },
+        capabilities: raw.capabilities,
+        pages: raw.pages,
+      };
+      const canonicalEvidenceSha256 = sha256Hex(canonicalJson(payload));
+      const sealed = { ...payload } as ServerOwnedPdfTextEvidence;
+      Object.defineProperty(sealed, serverOwnedEvidenceSeal, {
+        value: Object.freeze<ServerEvidenceProvenance>({
+          adapterName,
+          adapterVersion: raw.version,
+          renderedPdfSha256,
+          canonicalEvidenceSha256,
+        }),
+        enumerable: false,
+        writable: false,
+        configurable: false,
+      });
+      return sealed;
+    },
+  };
+}
+
 export type RenderedContractCompletenessErrorCode =
   | 'docx_digest_mismatch'
   | 'pdf_digest_mismatch'
@@ -126,8 +233,13 @@ export type RenderedContractCompletenessErrorCode =
 
 export type CompletenessFailureReason =
   | 'docx_digest_mismatch'
+  | 'binding_required'
   | 'binding_mismatch'
+  | 'binding_digest_mismatch'
+  | 'pin_digest_mismatch'
+  | 'proof_options_mismatch'
   | 'template_fill_incomplete'
+  | 'unsupported_template_structure'
   | 'pdf_digest_mismatch'
   | 'pdf_invalid'
   | 'page_count_mismatch'
@@ -139,10 +251,12 @@ export type CompletenessFailureReason =
   | 'visibility_unaware_extractor'
   | 'raster_verification_required'
   | 'malformed_evidence_span'
+  | 'evidence_bounds_exceeded'
   | 'unsupported_pdf_feature'
   | 'unmapped_font_glyphs'
   | 'no_extractable_text'
   | 'unreplaced_template_token'
+  | 'unexpected_visible_content'
   | 'content_omitted'
   | 'hard_line_break_collapsed'
   | 'column_displaced'
@@ -217,11 +331,24 @@ export type ExpectedDocxBlock =
   | { kind: 'paragraph'; paragraphIndex: number; lines: readonly ExpectedDocxLine[]; fields: readonly ExpectedFieldMeta[] }
   | { kind: 'table'; tableIndex: number; gridColumnCount: number; rows: readonly ExpectedDocxRow[] };
 
+export type ExpectedHeaderFooterLinePattern = {
+  /** Normalized line template using `\uE000` for each standard PAGE / NUMPAGES / SECTIONPAGES field slot. */
+  template: string;
+  hasPageNumberField: boolean;
+};
+
+export type ExpectedHeaderFooterPart = {
+  partName: string;
+  lines: readonly ExpectedHeaderFooterLinePattern[];
+};
+
 export type DocxVerificationPlan = {
   filledDocxSha256: string;
   pageWidthPt: number;
   pageHeightPt: number;
   marginsPt: { top: number; right: number; bottom: number; left: number; header: number; footer: number };
+  headerParts: readonly ExpectedHeaderFooterPart[];
+  footerParts: readonly ExpectedHeaderFooterPart[];
   headerPhrases: readonly string[];
   footerPhrases: readonly string[];
   forbiddenTokens: readonly string[];
@@ -233,7 +360,9 @@ export type RenderedContractCompletenessReceipt = {
   templateSha256: string;
   filledDocxSha256: string;
   renderedPdfSha256: string;
-  bindingDigest: string | null;
+  bindingDigest: string;
+  planSha256: string;
+  evidenceSha256: string;
   extractor: {
     name: string;
     version: string;
@@ -257,14 +386,15 @@ export type VerifyRenderedContractInput = {
   pin: OriginalContractTemplatePin;
   report: TemplateReadinessReport;
   renderedPdfBytes: Uint8Array;
-  evidence: RenderedPdfTextEvidence;
+  evidence: ServerOwnedPdfTextEvidence;
   codecs: Pick<RawDeflateCodecs, 'inflateRaw'> & { inflatePdf: Inflate };
-  binding?: OriginalTemplateBindingIdentity | null;
-  bindingDigest?: string | null;
+  binding: OriginalTemplateBindingIdentity;
+  bindingDigest: string;
   expectedFilledDocxSha256?: string;
   options?: {
     requireRasterVisibility?: boolean;
     rejectSplitCantSplitRows?: boolean;
+    allowedExtractors?: readonly TrustedExtractorAllowlistEntry[];
     docxLimits?: DocxZipLimits;
     pdfLimits?: PdfExpansionLimits;
   };
@@ -385,11 +515,157 @@ function readAttr(tagXml: string, attr: string): string | undefined {
   return m ? unescapeXml(m[1]!) : undefined;
 }
 
-function flagOn(propsXml: string, tagName: string): boolean {
+function readFlagState(propsXml: string, tagName: string): boolean | undefined {
   const m = new RegExp(`<${tagName}\\b([^>]*)/?>`).exec(propsXml);
-  if (!m) return false;
+  if (!m) return undefined;
   const val = readAttr(m[1]!, 'w:val')?.toLowerCase();
   return val === undefined || (val !== '0' && val !== 'false' && val !== 'off');
+}
+
+function flagOn(propsXml: string, tagName: string): boolean {
+  return readFlagState(propsXml, tagName) === true;
+}
+
+const safeAnchorTags: ReadonlySet<string> = new Set([
+  'w:bookmarkStart',
+  'w:bookmarkEnd',
+  'w:permStart',
+  'w:permEnd',
+]);
+
+const safeParagraphMarkerTags: ReadonlySet<string> = new Set([
+  'w:bookmarkStart',
+  'w:bookmarkEnd',
+  'w:proofErr',
+  'w:permStart',
+  'w:permEnd',
+  'w:lastRenderedPageBreak',
+]);
+
+const trackedPropChangeTags: ReadonlySet<string> = new Set([
+  'w:pPrChange',
+  'w:rPrChange',
+  'w:sectPrChange',
+  'w:tblPrChange',
+  'w:tblGridChange',
+  'w:trPrChange',
+  'w:tcPrChange',
+  'w:ins',
+  'w:del',
+  'w:moveFrom',
+  'w:moveTo',
+]);
+
+function failUnsupportedStructure(part: string, container: string, tag: string, detail?: string): never {
+  fail(
+    'rendered_agreement_pdf_unverifiable',
+    'unsupported_template_structure',
+    detail ?? `Filled DOCX ${part} contains unsupported OOXML element <${tag}> inside <${container}>.`,
+    { part, container, tag },
+  );
+}
+
+function assertNoTrackedPropChanges(xml: string, propSpan: Span, propTag: string, partName: string): void {
+  for (const child of directChildren(xml, propSpan)) {
+    if (trackedPropChangeTags.has(child.tag)) {
+      failUnsupportedStructure(partName, propTag, child.tag, `Filled DOCX ${partName} contains tracked revision <${child.tag}> inside <${propTag}>.`);
+    }
+    if (propTag === 'w:pPr' && (child.tag === 'w:rPr' || child.tag === 'w:sectPr')) {
+      assertNoTrackedPropChanges(xml, child.span, child.tag, partName);
+    }
+  }
+}
+
+function assertNoUnsupportedCompanionParts(
+  parts: readonly { name: string }[],
+  readXml: (name: string) => string | undefined,
+): void {
+  const footnotesXml = readXml('word/footnotes.xml');
+  if (footnotesXml) {
+    const start = footnotesXml.indexOf('<w:footnotes');
+    if (start >= 0) {
+      for (const child of directChildren(footnotesXml, findElementSpan(footnotesXml, 'w:footnotes', start))) {
+        if (child.tag !== 'w:footnote') {
+          failUnsupportedStructure('word/footnotes.xml', 'w:footnotes', child.tag);
+        }
+        const openTag = footnotesXml.slice(child.span.start, footnotesXml.indexOf('>', child.span.start) + 1);
+        const typeAttr = readAttr(openTag, 'w:type');
+        if (typeAttr !== 'separator' && typeAttr !== 'continuationSeparator') {
+          failUnsupportedStructure('word/footnotes.xml', 'w:footnotes', 'w:footnote', 'Filled DOCX contains footnotes outside the supported main-body verification shape.');
+        }
+      }
+    }
+  }
+
+  const endnotesXml = readXml('word/endnotes.xml');
+  if (endnotesXml) {
+    const start = endnotesXml.indexOf('<w:endnotes');
+    if (start >= 0) {
+      for (const child of directChildren(endnotesXml, findElementSpan(endnotesXml, 'w:endnotes', start))) {
+        if (child.tag !== 'w:endnote') {
+          failUnsupportedStructure('word/endnotes.xml', 'w:endnotes', child.tag);
+        }
+        const openTag = endnotesXml.slice(child.span.start, endnotesXml.indexOf('>', child.span.start) + 1);
+        const typeAttr = readAttr(openTag, 'w:type');
+        if (typeAttr !== 'separator' && typeAttr !== 'continuationSeparator') {
+          failUnsupportedStructure('word/endnotes.xml', 'w:endnotes', 'w:endnote', 'Filled DOCX contains endnotes outside the supported main-body verification shape.');
+        }
+      }
+    }
+  }
+
+  const commentsXml = readXml('word/comments.xml');
+  if (commentsXml) {
+    const start = commentsXml.indexOf('<w:comments');
+    if (start >= 0 && directChildren(commentsXml, findElementSpan(commentsXml, 'w:comments', start), ['w:comment']).length > 0) {
+      failUnsupportedStructure('word/comments.xml', 'w:comments', 'w:comment', 'Filled DOCX contains comments outside the supported verification shape.');
+    }
+  }
+
+  for (const part of parts) {
+    if (/^word\/afchunk/i.test(part.name)) {
+      failUnsupportedStructure(part.name, 'docx', 'w:altChunk', `Filled DOCX contains embedded alternative chunk part "${part.name}".`);
+    }
+  }
+}
+
+function parseDocumentRelationships(relsXml: string | undefined): Map<string, string> {
+  const map = new Map<string, string>();
+  if (!relsXml) return map;
+  const start = relsXml.indexOf('<Relationships');
+  if (start < 0) return map;
+  for (const child of directChildren(relsXml, findElementSpan(relsXml, 'Relationships', start), ['Relationship'])) {
+    const openTag = relsXml.slice(child.span.start, relsXml.indexOf('>', child.span.start) + 1);
+    const id = readAttr(openTag, 'Id');
+    const target = readAttr(openTag, 'Target');
+    if (id && target) {
+      const clean = target.replace(/^\/+/, '').replace(/^\.\//, '');
+      map.set(id, clean.startsWith('word/') ? clean : `word/${clean}`);
+    }
+  }
+  return map;
+}
+
+function collectSectPrHeaderFooterRefs(
+  xml: string,
+  sectSpan: Span,
+  rels: ReadonlyMap<string, string>,
+  headerPartNames: Set<string>,
+  footerPartNames: Set<string>,
+): void {
+  for (const child of directChildren(xml, sectSpan, ['w:headerReference', 'w:footerReference'])) {
+    const openTag = xml.slice(child.span.start, xml.indexOf('>', child.span.start) + 1);
+    const rId = readAttr(openTag, 'r:id');
+    if (!rId) {
+      fail('docx_digest_mismatch', 'template_fill_incomplete', `Filled DOCX <${child.tag}> is missing r:id.`);
+    }
+    const target = rels.get(rId);
+    if (!target) {
+      fail('docx_digest_mismatch', 'template_fill_incomplete', `Filled DOCX <${child.tag}> references unknown relationship "${rId}".`);
+    }
+    if (child.tag === 'w:headerReference') headerPartNames.add(target);
+    else footerPartNames.add(target);
+  }
 }
 
 function parseCapsStyles(stylesXml: string | undefined): Set<string> {
@@ -404,81 +680,178 @@ function parseCapsStyles(stylesXml: string | undefined): Set<string> {
   return caps;
 }
 
-function extractParagraphText(paraXml: string, capsStyles: ReadonlySet<string>): string {
+type ParagraphParseContext = {
+  partName: string;
+  role: 'body' | 'header' | 'footer';
+  rels?: ReadonlyMap<string, string>;
+  headerPartNames?: Set<string>;
+  footerPartNames?: Set<string>;
+};
+
+function extractParagraphText(
+  paraXml: string,
+  capsStyles: ReadonlySet<string>,
+  ctx: ParagraphParseContext,
+): string {
   const root: Span = { start: 0, end: paraXml.length };
   let paraCaps = false;
   for (const ch of directChildren(paraXml, root, ['w:pPr'])) {
+    assertNoTrackedPropChanges(paraXml, ch.span, 'w:pPr', ctx.partName);
     const pPr = paraXml.slice(ch.span.start, ch.span.end);
     const styleId = /<w:pStyle\b[^>]*>/.exec(pPr)?.[0];
-    if ((styleId && capsStyles.has(readAttr(styleId, 'w:val') ?? '')) || flagOn(pPr, 'w:caps')) paraCaps = true;
+    if (styleId && capsStyles.has(readAttr(styleId, 'w:val') ?? '')) paraCaps = true;
+    if (ctx.role === 'body' && ctx.rels && ctx.headerPartNames && ctx.footerPartNames) {
+      for (const sect of directChildren(paraXml, ch.span, ['w:sectPr'])) {
+        collectSectPrHeaderFooterRefs(paraXml, sect.span, ctx.rels, ctx.headerPartNames, ctx.footerPartNames);
+      }
+    }
   }
 
   let out = '';
   let fieldDepth = 0;
-  let fieldState: 'none' | 'instr' | 'result' = 'none';
+  let fieldState: 'none' | 'instr' | 'result_skip' = 'none';
   let fieldInstr = '';
 
-  const walk = (container: Span, inheritedCaps: boolean) => {
+  const allowPageNumberField = ctx.role === 'header' || ctx.role === 'footer';
+
+  const assertSimplePageFieldChildren = (container: Span) => {
     for (const { tag, span } of directChildren(paraXml, container)) {
-      if (tag === 'w:pPr' || tag === 'w:del' || tag === 'w:moveFrom' || tag === 'w:bookmarkStart' || tag === 'w:bookmarkEnd' || tag === 'w:proofErr') continue;
+      if (safeParagraphMarkerTags.has(tag)) continue;
+      if (tag !== 'w:r') failUnsupportedStructure(ctx.partName, 'w:fldSimple', tag);
+      for (const rc of directChildren(paraXml, span)) {
+        if (rc.tag === 'w:rPr') assertNoTrackedPropChanges(paraXml, rc.span, 'w:rPr', ctx.partName);
+        else if (rc.tag !== 'w:t' && rc.tag !== 'w:lastRenderedPageBreak') {
+          failUnsupportedStructure(ctx.partName, 'w:fldSimple/w:r', rc.tag);
+        }
+      }
+    }
+  };
+
+  const walk = (container: Span, containerTag: string, inheritedCaps: boolean) => {
+    for (const { tag, span } of directChildren(paraXml, container)) {
+      if (tag === 'w:pPr' && containerTag === 'w:p') continue;
+      if (safeParagraphMarkerTags.has(tag)) continue;
+      if (tag === 'w:hyperlink') {
+        walk(span, 'w:hyperlink', inheritedCaps);
+        continue;
+      }
       if (tag === 'w:fldSimple') {
         const instr = readAttr(paraXml.slice(span.start, paraXml.indexOf('>', span.start) + 1), 'w:instr') ?? '';
-        if (!dynamicFieldRe.test(instr)) walk(span, inheritedCaps);
-        continue;
+        if (allowPageNumberField && pageNumberFieldRe.test(instr)) {
+          assertSimplePageFieldChildren(span);
+          out += pageNumberPlaceholder;
+          continue;
+        }
+        failUnsupportedStructure(ctx.partName, containerTag, 'w:fldSimple', `Filled DOCX ${ctx.partName} contains unsupported <w:fldSimple> field "${instr.trim()}".`);
       }
-      if (tag === 'w:hyperlink' || tag === 'w:ins' || tag === 'w:smartTag') { walk(span, inheritedCaps); continue; }
-      if (tag === 'w:sdt') {
-        for (const c of directChildren(paraXml, span, ['w:sdtContent'])) walk(c.span, inheritedCaps);
-        continue;
+      if (tag !== 'w:r') {
+        failUnsupportedStructure(ctx.partName, containerTag, tag);
       }
-      if (tag !== 'w:r') continue;
 
       const runKids = directChildren(paraXml, span);
       let vanished = false;
       let runCaps = inheritedCaps;
       for (const rc of runKids) {
         if (rc.tag !== 'w:rPr') continue;
+        assertNoTrackedPropChanges(paraXml, rc.span, 'w:rPr', ctx.partName);
         const rPr = paraXml.slice(rc.span.start, rc.span.end);
         if (flagOn(rPr, 'w:vanish') || flagOn(rPr, 'w:webHidden')) vanished = true;
-        if (flagOn(rPr, 'w:caps')) runCaps = true;
         const rStyle = /<w:rStyle\b[^>]*>/.exec(rPr)?.[0];
         if (rStyle && capsStyles.has(readAttr(rStyle, 'w:val') ?? '')) runCaps = true;
+        const explicitCaps = readFlagState(rPr, 'w:caps');
+        if (explicitCaps !== undefined) runCaps = explicitCaps;
       }
-      if (vanished) continue;
 
       for (const rc of runKids) {
-        if (rc.tag === 'w:rPr' || rc.tag === 'w:delText') continue;
+        if (rc.tag === 'w:rPr' || rc.tag === 'w:lastRenderedPageBreak' || rc.tag === 'w:softHyphen') continue;
         if (rc.tag === 'w:fldChar') {
           const ft = readAttr(paraXml.slice(rc.span.start, rc.span.end), 'w:fldCharType');
-          if (ft === 'begin') { fieldDepth += 1; if (fieldDepth === 1) { fieldState = 'instr'; fieldInstr = ''; } }
-          else if (ft === 'separate' && fieldDepth === 1) fieldState = 'result';
-          else if (ft === 'end' && fieldDepth > 0) { fieldDepth -= 1; if (fieldDepth === 0) { fieldState = 'none'; fieldInstr = ''; } }
-          continue;
-        }
-        if (rc.tag === 'w:instrText') {
-          if (fieldDepth > 0) {
-            const o = paraXml.indexOf('>', rc.span.start);
-            const c = paraXml.lastIndexOf('</', rc.span.end - 1);
-            if (o >= 0 && c > o) fieldInstr += unescapeXml(paraXml.slice(o + 1, c));
+          if (ft === 'begin') {
+            if (fieldDepth > 0) failUnsupportedStructure(ctx.partName, 'w:r', 'w:fldChar', `Filled DOCX ${ctx.partName} contains nested complex fields.`);
+            fieldDepth = 1;
+            fieldState = 'instr';
+            fieldInstr = '';
+          } else if (ft === 'separate') {
+            if (fieldDepth !== 1 || fieldState !== 'instr') failUnsupportedStructure(ctx.partName, 'w:r', 'w:fldChar', `Filled DOCX ${ctx.partName} contains malformed complex field sequence.`);
+            if (allowPageNumberField && pageNumberFieldRe.test(fieldInstr)) {
+              if (!vanished) out += pageNumberPlaceholder;
+              fieldState = 'result_skip';
+            } else {
+              failUnsupportedStructure(ctx.partName, 'w:r', 'w:fldChar', `Filled DOCX ${ctx.partName} contains unsupported complex field "${fieldInstr.trim()}".`);
+            }
+          } else if (ft === 'end') {
+            if (fieldDepth !== 1) failUnsupportedStructure(ctx.partName, 'w:r', 'w:fldChar', `Filled DOCX ${ctx.partName} contains unmatched complex field end.`);
+            if (fieldState === 'instr') {
+              if (allowPageNumberField && pageNumberFieldRe.test(fieldInstr)) {
+                if (!vanished) out += pageNumberPlaceholder;
+              } else {
+                failUnsupportedStructure(ctx.partName, 'w:r', 'w:fldChar', `Filled DOCX ${ctx.partName} contains unsupported complex field "${fieldInstr.trim()}".`);
+              }
+            }
+            fieldDepth = 0;
+            fieldState = 'none';
+            fieldInstr = '';
+          } else {
+            failUnsupportedStructure(ctx.partName, 'w:r', 'w:fldChar');
           }
           continue;
         }
-        if (fieldState === 'instr' || (fieldState === 'result' && dynamicFieldRe.test(fieldInstr))) continue;
+        if (rc.tag === 'w:instrText') {
+          if (fieldDepth !== 1 || fieldState !== 'instr') {
+            failUnsupportedStructure(ctx.partName, 'w:r', 'w:instrText', `Filled DOCX ${ctx.partName} contains <w:instrText> outside an active field.`);
+          }
+          const o = paraXml.indexOf('>', rc.span.start);
+          const c = paraXml.lastIndexOf('</', rc.span.end - 1);
+          if (o >= 0 && c > o) fieldInstr += unescapeXml(paraXml.slice(o + 1, c));
+          continue;
+        }
+        if (rc.tag === 'w:pgNum' && allowPageNumberField) {
+          if (!vanished && fieldState === 'none') out += pageNumberPlaceholder;
+          continue;
+        }
+        if (rc.tag === 'w:fldSimple' && allowPageNumberField) {
+          const instr = readAttr(paraXml.slice(rc.span.start, paraXml.indexOf('>', rc.span.start) + 1), 'w:instr') ?? '';
+          if (pageNumberFieldRe.test(instr)) {
+            assertSimplePageFieldChildren(rc.span);
+            if (!vanished && fieldState === 'none') out += pageNumberPlaceholder;
+            continue;
+          }
+          failUnsupportedStructure(ctx.partName, 'w:r', 'w:fldSimple', `Filled DOCX ${ctx.partName} contains unsupported <w:fldSimple> field "${instr.trim()}".`);
+        }
         if (rc.tag === 'w:t') {
+          if (vanished || fieldState === 'instr' || fieldState === 'result_skip') continue;
           const o = paraXml.indexOf('>', rc.span.start);
           if (o < 0 || paraXml[o - 1] === '/') continue;
           const c = paraXml.lastIndexOf('</', rc.span.end - 1);
           if (c > o) {
             const raw = unescapeXml(paraXml.slice(o + 1, c));
+            if (raw.includes(pageNumberPlaceholder)) {
+              failUnsupportedStructure(ctx.partName, 'w:t', 'w:t', `Filled DOCX ${ctx.partName} contains reserved PUA character.`);
+            }
             out += runCaps ? raw.toUpperCase() : raw;
           }
-        } else if (rc.tag === 'w:tab') out += ' ';
-        else if (rc.tag === 'w:br' || rc.tag === 'w:cr') out += '\n';
-        else if (rc.tag === 'w:noBreakHyphen') out += '-';
+          continue;
+        }
+        if (rc.tag === 'w:tab') {
+          if (!vanished && fieldState === 'none') out += ' ';
+          continue;
+        }
+        if (rc.tag === 'w:br' || rc.tag === 'w:cr') {
+          if (!vanished && fieldState === 'none') out += '\n';
+          continue;
+        }
+        if (rc.tag === 'w:noBreakHyphen') {
+          if (!vanished && fieldState === 'none') out += '-';
+          continue;
+        }
+        failUnsupportedStructure(ctx.partName, 'w:r', rc.tag);
       }
     }
   };
-  walk(root, paraCaps);
+  walk(root, 'w:p', paraCaps);
+  if (fieldDepth !== 0) {
+    failUnsupportedStructure(ctx.partName, 'w:p', 'w:fldChar', `Filled DOCX ${ctx.partName} contains an unclosed complex field.`);
+  }
   return out;
 }
 
@@ -500,26 +873,80 @@ function toExpectedLines(rawBlocks: readonly string[]): ExpectedDocxLine[] {
   return built.map((line) => ({ ...line, totalLines: built.length }));
 }
 
-function extractHeaderFooterPhrases(xml: string, capsStyles: ReadonlySet<string>): string[] {
-  const m = /<w:(hdr|ftr)\b/.exec(xml);
-  if (!m) return [];
-  const phrases: string[] = [];
-  const walk = (container: Span) => {
-    for (const child of directChildren(xml, container, ['w:p', 'w:tbl'])) {
-      if (child.tag === 'w:p') {
-        for (const part of extractParagraphText(xml.slice(child.span.start, child.span.end), capsStyles).split('\n')) {
-          const norm = normalizeLegalText(part);
-          if (norm) phrases.push(norm);
+function isPageNumberGallerySdt(xml: string, sdtSpan: Span): boolean {
+  const sdtPr = directChildren(xml, sdtSpan, ['w:sdtPr'])[0];
+  if (!sdtPr) return false;
+  const prXml = xml.slice(sdtPr.span.start, sdtPr.span.end);
+  const gallery = /<w:docPartGallery\b[^>]*>/.exec(prXml)?.[0];
+  if (!gallery) return false;
+  const val = readAttr(gallery, 'w:val') ?? '';
+  return /^page\s+numbers/i.test(val);
+}
+
+function extractHeaderFooterPart(
+  partName: string,
+  role: 'header' | 'footer',
+  xml: string,
+  capsStyles: ReadonlySet<string>,
+): ExpectedHeaderFooterPart {
+  const expectedRoot = role === 'header' ? 'w:hdr' : 'w:ftr';
+  const m = new RegExp(`<${expectedRoot}\\b`).exec(xml);
+  if (!m) fail('docx_digest_mismatch', 'template_fill_incomplete', `Filled DOCX ${partName} is missing <${expectedRoot}>.`);
+  const lines: ExpectedHeaderFooterLinePattern[] = [];
+
+  const walkTable = (tblSpan: Span) => {
+    for (const child of directChildren(xml, tblSpan)) {
+      if (safeAnchorTags.has(child.tag)) continue;
+      if (child.tag === 'w:tblPr' || child.tag === 'w:tblGrid') {
+        assertNoTrackedPropChanges(xml, child.span, child.tag, partName);
+        continue;
+      }
+      if (child.tag !== 'w:tr') failUnsupportedStructure(partName, 'w:tbl', child.tag);
+      for (const trChild of directChildren(xml, child.span)) {
+        if (safeAnchorTags.has(trChild.tag) || trChild.tag === 'w:tblPrEx') continue;
+        if (trChild.tag === 'w:trPr') {
+          assertNoTrackedPropChanges(xml, trChild.span, 'w:trPr', partName);
+          continue;
         }
-      } else {
-        for (const tr of directChildren(xml, child.span, ['w:tr'])) {
-          for (const tc of directChildren(xml, tr.span, ['w:tc'])) walk(tc.span);
-        }
+        if (trChild.tag !== 'w:tc') failUnsupportedStructure(partName, 'w:tr', trChild.tag);
+        walkContainer(trChild.span, 'w:tc');
       }
     }
   };
-  walk(findElementSpan(xml, `w:${m[1]!}`, m.index));
-  return phrases;
+
+  const walkContainer = (container: Span, containerTag: string) => {
+    for (const child of directChildren(xml, container)) {
+      if (safeAnchorTags.has(child.tag)) continue;
+      if (child.tag === 'w:tcPr' && containerTag === 'w:tc') {
+        assertNoTrackedPropChanges(xml, child.span, 'w:tcPr', partName);
+        continue;
+      }
+      if (child.tag === 'w:p') {
+        const raw = extractParagraphText(xml.slice(child.span.start, child.span.end), capsStyles, { partName, role });
+        for (const piece of raw.split('\n')) {
+          const norm = normalizeLegalText(piece);
+          if (norm) lines.push({ template: norm, hasPageNumberField: norm.includes(pageNumberPlaceholder) });
+        }
+        continue;
+      }
+      if (child.tag === 'w:tbl') {
+        walkTable(child.span);
+        continue;
+      }
+      if (child.tag === 'w:sdt' && isPageNumberGallerySdt(xml, child.span)) {
+        for (const sc of directChildren(xml, child.span)) {
+          if (sc.tag === 'w:sdtPr' || sc.tag === 'w:sdtEndPr') continue;
+          if (sc.tag === 'w:sdtContent') walkContainer(sc.span, 'w:sdtContent');
+          else failUnsupportedStructure(partName, 'w:sdt', sc.tag);
+        }
+        continue;
+      }
+      failUnsupportedStructure(partName, containerTag, child.tag);
+    }
+  };
+
+  walkContainer(findElementSpan(xml, expectedRoot, m.index), expectedRoot);
+  return { partName, lines };
 }
 
 function deriveRepeatingKey(
@@ -689,38 +1116,56 @@ export function extractDocxVerificationPlan(
 
   const docXml = readXml('word/document.xml');
   if (!docXml) fail('docx_digest_mismatch', 'template_fill_incomplete', 'Filled DOCX archive is missing word/document.xml.');
+  assertNoUnsupportedCompanionParts(parts, readXml);
   const capsStyles = parseCapsStyles(readXml('word/styles.xml'));
+  const rels = parseDocumentRelationships(readXml('word/_rels/document.xml.rels'));
 
-  const headerPhrases: string[] = [];
-  const footerPhrases: string[] = [];
-  for (const part of parts) {
-    if (/^word\/header\d*\.xml$/i.test(part.name)) headerPhrases.push(...extractHeaderFooterPhrases(readXml(part.name) ?? '', capsStyles));
-    else if (/^word\/footer\d*\.xml$/i.test(part.name)) footerPhrases.push(...extractHeaderFooterPhrases(readXml(part.name) ?? '', capsStyles));
+  const docRootStart = docXml.indexOf('<w:document');
+  if (docRootStart < 0) fail('docx_digest_mismatch', 'template_fill_incomplete', 'Filled DOCX word/document.xml is missing <w:document>.');
+  const docRootSpan = findElementSpan(docXml, 'w:document', docRootStart);
+  let bodySpan: Span | undefined;
+  for (const rootChild of directChildren(docXml, docRootSpan)) {
+    if (rootChild.tag === 'w:body') {
+      if (bodySpan) failUnsupportedStructure('word/document.xml', 'w:document', 'w:body', 'Filled DOCX word/document.xml contains multiple <w:body> elements.');
+      bodySpan = rootChild.span;
+    } else if (rootChild.tag === 'w:background') {
+      if (directChildren(docXml, rootChild.span).length > 0) {
+        failUnsupportedStructure('word/document.xml', 'w:background', directChildren(docXml, rootChild.span)[0]!.tag);
+      }
+    } else {
+      failUnsupportedStructure('word/document.xml', 'w:document', rootChild.tag);
+    }
   }
+  if (!bodySpan) fail('docx_digest_mismatch', 'template_fill_incomplete', 'Filled DOCX word/document.xml is missing <w:body>.');
 
-  const bodyStart = docXml.indexOf('<w:body');
-  if (bodyStart < 0) fail('docx_digest_mismatch', 'template_fill_incomplete', 'Filled DOCX word/document.xml is missing <w:body>.');
-  const bodySpan = findElementSpan(docXml, 'w:body', bodyStart);
-
+  const referencedHeaders = new Set<string>();
+  const referencedFooters = new Set<string>();
   let pageWidthPt = usLetterWidthPt;
   let pageHeightPt = usLetterHeightPt;
   const marginsPt = { top: 72, right: 72, bottom: 72, left: 72, header: 36, footer: 36 };
-  const lastSect = directChildren(docXml, bodySpan, ['w:sectPr']).at(-1);
-  if (lastSect) {
-    const sectXml = docXml.slice(lastSect.span.start, lastSect.span.end);
-    const pgSz = /<w:pgSz\b[^>]*>/.exec(sectXml)?.[0];
-    if (pgSz) {
-      const w = Number(readAttr(pgSz, 'w:w'));
-      const h = Number(readAttr(pgSz, 'w:h'));
-      if (Number.isFinite(w) && w > 0) pageWidthPt = w / 20;
-      if (Number.isFinite(h) && h > 0) pageHeightPt = h / 20;
-    }
-    const pgMar = /<w:pgMar\b[^>]*>/.exec(sectXml)?.[0];
-    if (pgMar) {
-      for (const key of ['top', 'right', 'bottom', 'left', 'header', 'footer'] as const) {
-        const val = Number(readAttr(pgMar, `w:${key}`));
-        if (Number.isFinite(val) && val >= 0) marginsPt[key] = val / 20;
+  const bodyChildren = directChildren(docXml, bodySpan);
+
+  for (const child of bodyChildren) {
+    if (child.tag === 'w:sectPr') {
+      assertNoTrackedPropChanges(docXml, child.span, 'w:sectPr', 'word/document.xml');
+      collectSectPrHeaderFooterRefs(docXml, child.span, rels, referencedHeaders, referencedFooters);
+      const sectXml = docXml.slice(child.span.start, child.span.end);
+      const pgSz = /<w:pgSz\b[^>]*>/.exec(sectXml)?.[0];
+      if (pgSz) {
+        const w = Number(readAttr(pgSz, 'w:w'));
+        const h = Number(readAttr(pgSz, 'w:h'));
+        if (Number.isFinite(w) && w > 0) pageWidthPt = w / 20;
+        if (Number.isFinite(h) && h > 0) pageHeightPt = h / 20;
       }
+      const pgMar = /<w:pgMar\b[^>]*>/.exec(sectXml)?.[0];
+      if (pgMar) {
+        for (const key of ['top', 'right', 'bottom', 'left', 'header', 'footer'] as const) {
+          const val = Number(readAttr(pgMar, `w:${key}`));
+          if (Number.isFinite(val) && val >= 0) marginsPt[key] = val / 20;
+        }
+      }
+    } else if (child.tag !== 'w:p' && child.tag !== 'w:tbl' && !safeAnchorTags.has(child.tag)) {
+      failUnsupportedStructure('word/document.xml', 'w:body', child.tag);
     }
   }
 
@@ -728,34 +1173,92 @@ export function extractDocxVerificationPlan(
   const blocks: ExpectedDocxBlock[] = [];
   let pIdx = 0;
   let tIdx = 0;
+  const bodyParaCtx: ParagraphParseContext = {
+    partName: 'word/document.xml',
+    role: 'body',
+    rels,
+    headerPartNames: referencedHeaders,
+    footerPartNames: referencedFooters,
+  };
 
   const collectCellParagraphs = (xml: string, container: Span): string[] => {
     const texts: string[] = [];
-    const walk = (c: Span) => {
-      for (const child of directChildren(xml, c, ['w:p', 'w:tbl'])) {
-        if (child.tag === 'w:p') texts.push(extractParagraphText(xml.slice(child.span.start, child.span.end), capsStyles));
-        else for (const tr of directChildren(xml, child.span, ['w:tr'])) for (const tc of directChildren(xml, tr.span, ['w:tc'])) walk(tc.span);
+    const walkCell = (c: Span) => {
+      for (const child of directChildren(xml, c)) {
+        if (safeAnchorTags.has(child.tag)) continue;
+        if (child.tag === 'w:tcPr') {
+          assertNoTrackedPropChanges(xml, child.span, 'w:tcPr', 'word/document.xml');
+          continue;
+        }
+        if (child.tag === 'w:p') {
+          texts.push(extractParagraphText(xml.slice(child.span.start, child.span.end), capsStyles, bodyParaCtx));
+          continue;
+        }
+        if (child.tag === 'w:tbl') {
+          for (const tblChild of directChildren(xml, child.span)) {
+            if (safeAnchorTags.has(tblChild.tag)) continue;
+            if (tblChild.tag === 'w:tblPr' || tblChild.tag === 'w:tblGrid') {
+              assertNoTrackedPropChanges(xml, tblChild.span, tblChild.tag, 'word/document.xml');
+              continue;
+            }
+            if (tblChild.tag !== 'w:tr') failUnsupportedStructure('word/document.xml', 'w:tbl', tblChild.tag);
+            for (const trChild of directChildren(xml, tblChild.span)) {
+              if (safeAnchorTags.has(trChild.tag) || trChild.tag === 'w:tblPrEx') continue;
+              if (trChild.tag === 'w:trPr') {
+                assertNoTrackedPropChanges(xml, trChild.span, 'w:trPr', 'word/document.xml');
+                continue;
+              }
+              if (trChild.tag !== 'w:tc') failUnsupportedStructure('word/document.xml', 'w:tr', trChild.tag);
+              walkCell(trChild.span);
+            }
+          }
+          continue;
+        }
+        failUnsupportedStructure('word/document.xml', 'w:tc', child.tag);
       }
     };
-    walk(container);
+    walkCell(container);
     return texts;
   };
 
-  for (const child of directChildren(docXml, bodySpan, ['w:p', 'w:tbl'])) {
+  for (const child of bodyChildren) {
+    if (child.tag !== 'w:p' && child.tag !== 'w:tbl') continue;
     if (child.tag === 'w:p') {
       const idx = pIdx++;
-      const lines = toExpectedLines([extractParagraphText(docXml.slice(child.span.start, child.span.end), capsStyles)]);
+      const lines = toExpectedLines([extractParagraphText(docXml.slice(child.span.start, child.span.end), capsStyles, bodyParaCtx)]);
       if (lines.length > 0) blocks.push({ kind: 'paragraph', paragraphIndex: idx, lines, fields: bodyFields.get(idx) ?? [] });
     } else {
       const idx = tIdx++;
       const tblXml = docXml.slice(child.span.start, child.span.end);
+      const tblChildren = directChildren(tblXml, { start: 0, end: tblXml.length });
+      const rowEls: { tag: string; span: Span }[] = [];
+      for (const tc of tblChildren) {
+        if (safeAnchorTags.has(tc.tag)) continue;
+        if (tc.tag === 'w:tblPr' || tc.tag === 'w:tblGrid') {
+          assertNoTrackedPropChanges(tblXml, tc.span, tc.tag, 'word/document.xml');
+          continue;
+        }
+        if (tc.tag !== 'w:tr') failUnsupportedStructure('word/document.xml', 'w:tbl', tc.tag);
+        rowEls.push(tc);
+      }
       let maxCols = 0;
-      const rows: ExpectedDocxRow[] = directChildren(tblXml, { start: 0, end: tblXml.length }, ['w:tr']).map((rowEl, rIdx) => {
+      const rows: ExpectedDocxRow[] = rowEls.map((rowEl, rIdx) => {
         const rowXml = tblXml.slice(rowEl.span.start, rowEl.span.end);
-        const trPr = directChildren(rowXml, { start: 0, end: rowXml.length }, ['w:trPr'])[0];
-        const trPrXml = trPr ? rowXml.slice(trPr.span.start, trPr.span.end) : '';
+        const rowChildren = directChildren(rowXml, { start: 0, end: rowXml.length });
+        let trPrXml = '';
+        const cellEls: { tag: string; span: Span }[] = [];
+        for (const rc of rowChildren) {
+          if (safeAnchorTags.has(rc.tag) || rc.tag === 'w:tblPrEx') continue;
+          if (rc.tag === 'w:trPr') {
+            assertNoTrackedPropChanges(rowXml, rc.span, 'w:trPr', 'word/document.xml');
+            trPrXml = rowXml.slice(rc.span.start, rc.span.end);
+            continue;
+          }
+          if (rc.tag !== 'w:tc') failUnsupportedStructure('word/document.xml', 'w:tr', rc.tag);
+          cellEls.push(rc);
+        }
         let gridCol = 0;
-        const cells: ExpectedDocxCell[] = directChildren(rowXml, { start: 0, end: rowXml.length }, ['w:tc']).map((cellEl, cIdx) => {
+        const cells: ExpectedDocxCell[] = cellEls.map((cellEl, cIdx) => {
           const cellXml = rowXml.slice(cellEl.span.start, cellEl.span.end);
           const tcPr = directChildren(cellXml, { start: 0, end: cellXml.length }, ['w:tcPr'])[0];
           const tcPrXml = tcPr ? cellXml.slice(tcPr.span.start, tcPr.span.end) : '';
@@ -784,7 +1287,35 @@ export function extractDocxVerificationPlan(
     }
   }
 
-  return { filledDocxSha256: sha256HexBytes(filledDocxBytes), pageWidthPt, pageHeightPt, marginsPt, headerPhrases, footerPhrases, forbiddenTokens, blocks };
+  const headerParts: ExpectedHeaderFooterPart[] = [];
+  for (const partName of [...referencedHeaders].sort()) {
+    const xml = readXml(partName);
+    if (!xml) fail('docx_digest_mismatch', 'template_fill_incomplete', `Filled DOCX is missing referenced header part "${partName}".`);
+    const parsed = extractHeaderFooterPart(partName, 'header', xml, capsStyles);
+    if (parsed.lines.length > 0) headerParts.push(parsed);
+  }
+  const footerParts: ExpectedHeaderFooterPart[] = [];
+  for (const partName of [...referencedFooters].sort()) {
+    const xml = readXml(partName);
+    if (!xml) fail('docx_digest_mismatch', 'template_fill_incomplete', `Filled DOCX is missing referenced footer part "${partName}".`);
+    const parsed = extractHeaderFooterPart(partName, 'footer', xml, capsStyles);
+    if (parsed.lines.length > 0) footerParts.push(parsed);
+  }
+  const headerPhrases = headerParts.flatMap((hp) => hp.lines.map((l) => l.template.replaceAll(pageNumberPlaceholder, '#')));
+  const footerPhrases = footerParts.flatMap((fp) => fp.lines.map((l) => l.template.replaceAll(pageNumberPlaceholder, '#')));
+
+  return {
+    filledDocxSha256: sha256HexBytes(filledDocxBytes),
+    pageWidthPt,
+    pageHeightPt,
+    marginsPt,
+    headerParts,
+    footerParts,
+    headerPhrases,
+    footerPhrases,
+    forbiddenTokens,
+    blocks,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -816,12 +1347,98 @@ function isFiniteRect(rect: unknown): rect is PdfRect {
     && r.x0 <= r.x1 + 0.01 && r.y0 <= r.y1 + 0.01;
 }
 
+type EvidenceValidationCounters = {
+  totalSpans: number;
+  totalRejectedSpans: number;
+  totalChars: number;
+  totalTokens: number;
+};
+
+function validateEvidenceSpan(
+  span: unknown,
+  capabilities: RenderedPdfTextEvidence['capabilities'],
+  pageIdx: number,
+  counters: EvidenceValidationCounters,
+): asserts span is PdfEvidenceSpan {
+  if (!span || typeof span !== 'object') {
+    fail('unsupported_extraction_evidence', 'malformed_evidence_span', `Evidence on page ${pageIdx + 1} contains a non-object span.`, { page: pageIdx + 1 });
+  }
+  const s = span as Record<string, unknown>;
+  if (typeof s.text !== 'string') {
+    fail('unsupported_extraction_evidence', 'malformed_evidence_span', `Evidence span on page ${pageIdx + 1} is missing string text.`, { page: pageIdx + 1 });
+  }
+  if (s.text.length > maxEvidenceSpanTextLength) {
+    fail('unsupported_extraction_evidence', 'evidence_bounds_exceeded', `Evidence span text length on page ${pageIdx + 1} exceeds ${maxEvidenceSpanTextLength} characters.`, { page: pageIdx + 1, length: s.text.length });
+  }
+  counters.totalChars += s.text.length;
+  if (counters.totalChars > maxEvidenceTotalChars) {
+    fail('unsupported_extraction_evidence', 'evidence_bounds_exceeded', `Total evidence character count exceeds ${maxEvidenceTotalChars}.`, { page: pageIdx + 1, totalChars: counters.totalChars });
+  }
+  if (!isFiniteRect(s.bbox)) {
+    fail('unsupported_extraction_evidence', 'malformed_evidence_span', `Evidence span on page ${pageIdx + 1} has invalid bbox.`, { page: pageIdx + 1 });
+  }
+  if (typeof s.fontSizePt !== 'number' || !Number.isFinite(s.fontSizePt) || s.fontSizePt <= 0) {
+    fail('unsupported_extraction_evidence', 'malformed_evidence_span', `Evidence span on page ${pageIdx + 1} has invalid fontSizePt.`, { page: pageIdx + 1 });
+  }
+  // Explicit typed visibility fields required whenever visibilityAware: true (never filled optimistically).
+  if (typeof s.renderMode !== 'number' || !Number.isSafeInteger(s.renderMode) || s.renderMode < 0 || s.renderMode > 7) {
+    fail('unsupported_extraction_evidence', 'malformed_evidence_span', `Evidence span on page ${pageIdx + 1} is missing integer renderMode (0..7) required for visibilityAware evidence.`, { page: pageIdx + 1, missingOrInvalidField: 'renderMode' });
+  }
+  if (typeof s.opacity !== 'number' || !Number.isFinite(s.opacity) || s.opacity < 0 || s.opacity > 1) {
+    fail('unsupported_extraction_evidence', 'malformed_evidence_span', `Evidence span on page ${pageIdx + 1} is missing numeric opacity [0..1] required for visibilityAware evidence.`, { page: pageIdx + 1, missingOrInvalidField: 'opacity' });
+  }
+  if (typeof s.colorLuminance !== 'number' || !Number.isFinite(s.colorLuminance) || s.colorLuminance < 0 || s.colorLuminance > 1) {
+    fail('unsupported_extraction_evidence', 'malformed_evidence_span', `Evidence span on page ${pageIdx + 1} is missing numeric colorLuminance [0..1] required for visibilityAware evidence.`, { page: pageIdx + 1, missingOrInvalidField: 'colorLuminance' });
+  }
+  if (s.hasDarkBackground !== undefined && typeof s.hasDarkBackground !== 'boolean') {
+    fail('unsupported_extraction_evidence', 'malformed_evidence_span', `Evidence span on page ${pageIdx + 1} has non-boolean hasDarkBackground.`, { page: pageIdx + 1, missingOrInvalidField: 'hasDarkBackground' });
+  }
+  // Explicit typed clip verdict required whenever clipAware: true.
+  if (typeof s.clipped !== 'boolean') {
+    fail('unsupported_extraction_evidence', 'malformed_evidence_span', `Evidence span on page ${pageIdx + 1} is missing boolean clipped required for clipAware evidence.`, { page: pageIdx + 1, missingOrInvalidField: 'clipped' });
+  }
+  if (s.clipBox !== undefined && !isFiniteRect(s.clipBox)) {
+    fail('unsupported_extraction_evidence', 'malformed_evidence_span', `Evidence span on page ${pageIdx + 1} has invalid clipBox.`, { page: pageIdx + 1, missingOrInvalidField: 'clipBox' });
+  }
+  // Explicit typed rasterVisible boolean required on every span whenever rasterVisibilityVerified: true.
+  if (capabilities.rasterVisibilityVerified === true) {
+    if (typeof s.rasterVisible !== 'boolean') {
+      fail('unsupported_extraction_evidence', 'malformed_evidence_span', `Evidence span on page ${pageIdx + 1} is missing boolean rasterVisible required when rasterVisibilityVerified is true.`, { page: pageIdx + 1, missingOrInvalidField: 'rasterVisible' });
+    }
+  } else if (s.rasterVisible !== undefined && typeof s.rasterVisible !== 'boolean') {
+    fail('unsupported_extraction_evidence', 'malformed_evidence_span', `Evidence span on page ${pageIdx + 1} has non-boolean rasterVisible.`, { page: pageIdx + 1, missingOrInvalidField: 'rasterVisible' });
+  }
+  if (s.artifactRole !== undefined && s.artifactRole !== 'header' && s.artifactRole !== 'footer' && s.artifactRole !== 'other') {
+    fail('unsupported_extraction_evidence', 'malformed_evidence_span', `Evidence span on page ${pageIdx + 1} has invalid artifactRole.`, { page: pageIdx + 1, missingOrInvalidField: 'artifactRole' });
+  }
+  if (s.words !== undefined) {
+    if (!Array.isArray(s.words)) {
+      fail('unsupported_extraction_evidence', 'malformed_evidence_span', `Evidence span on page ${pageIdx + 1} has non-array words.`, { page: pageIdx + 1 });
+    }
+    if (s.words.length > maxEvidenceWordsPerSpan) {
+      fail('unsupported_extraction_evidence', 'evidence_bounds_exceeded', `Evidence span word count on page ${pageIdx + 1} exceeds ${maxEvidenceWordsPerSpan}.`, { page: pageIdx + 1, wordCount: s.words.length });
+    }
+    for (const w of s.words) {
+      if (!w || typeof w !== 'object' || typeof (w as Record<string, unknown>).text !== 'string' || !isFiniteRect((w as Record<string, unknown>).bbox)) {
+        fail('unsupported_extraction_evidence', 'malformed_evidence_span', `Evidence span on page ${pageIdx + 1} contains a malformed word entry.`, { page: pageIdx + 1 });
+      }
+      const wt = (w as { text: string }).text;
+      if (wt.length > maxEvidenceSpanTextLength) {
+        fail('unsupported_extraction_evidence', 'evidence_bounds_exceeded', `Evidence word text length on page ${pageIdx + 1} exceeds ${maxEvidenceSpanTextLength}.`, { page: pageIdx + 1, length: wt.length });
+      }
+      counters.totalChars += wt.length;
+      if (counters.totalChars > maxEvidenceTotalChars) {
+        fail('unsupported_extraction_evidence', 'evidence_bounds_exceeded', `Total evidence character count exceeds ${maxEvidenceTotalChars}.`, { page: pageIdx + 1, totalChars: counters.totalChars });
+      }
+    }
+  }
+}
+
 function spanRejectionReason(span: PdfEvidenceSpan, pageW: number, pageH: number, printableBottomPt: number): PdfSpanRejectionReason | null {
-  const mode = span.renderMode ?? 0;
-  if (mode === 3 || mode === 7) return 'invisible_render_mode';
-  if ((span.opacity ?? 1) <= minOpacity) return 'transparent';
+  if (span.renderMode === 3 || span.renderMode === 7) return 'invisible_render_mode';
+  if (span.opacity <= minOpacity) return 'transparent';
   if (span.fontSizePt < minFontSizePt) return 'microscopic';
-  if (span.clipped === true) return 'clipped';
+  if (span.clipped) return 'clipped';
   if (span.clipBox) {
     const { bbox: b, clipBox: c } = span;
     if (b.x0 < c.x0 - clipProtrudeTolPt || b.y0 < c.y0 - clipProtrudeTolPt || b.x1 > c.x1 + clipProtrudeTolPt || b.y1 > c.y1 + clipProtrudeTolPt) {
@@ -830,7 +1447,7 @@ function spanRejectionReason(span: PdfEvidenceSpan, pageW: number, pageH: number
   }
   if (span.bbox.x0 < -0.5 || span.bbox.y0 < -0.5 || span.bbox.x1 > pageW + 0.5 || span.bbox.y1 > pageH + 0.5) return 'off_page';
   if (span.rasterVisible === false) return 'hidden_in_raster';
-  if (span.colorLuminance !== undefined && span.colorLuminance > maxWhiteLum && span.hasDarkBackground !== true && span.rasterVisible !== true) {
+  if (span.colorLuminance > maxWhiteLum && span.hasDarkBackground !== true && span.rasterVisible !== true) {
     return 'white_on_white';
   }
   if (span.artifactRole !== 'footer' && span.bbox.y1 > printableBottomPt) return 'below_printable_body';
@@ -841,14 +1458,22 @@ function spanToWordBoxes(span: PdfEvidenceSpan): PdfEvidenceWordBox[] {
   if (Array.isArray(span.words) && span.words.length > 0) {
     const out: PdfEvidenceWordBox[] = [];
     for (const w of span.words) {
-      if (!isFiniteRect(w.bbox)) fail('unsupported_extraction_evidence', 'malformed_evidence_span', 'Extractor word entry has invalid coordinates.');
       const norm = normalizeLegalText(w.text);
       if (!norm) continue;
-      for (const piece of norm.split(' ')) if (piece) out.push({ text: piece, bbox: w.bbox });
+      for (const piece of norm.split(' ')) {
+        if (!piece) continue;
+        if (out.length >= maxEvidenceWordsPerSpan) {
+          fail('unsupported_extraction_evidence', 'evidence_bounds_exceeded', `Tokenized word count for a single span exceeds ${maxEvidenceWordsPerSpan}.`);
+        }
+        out.push({ text: piece, bbox: w.bbox });
+      }
     }
     return out;
   }
   const words = normalizeLegalText(span.text).split(' ').filter(Boolean);
+  if (words.length > maxEvidenceWordsPerSpan) {
+    fail('unsupported_extraction_evidence', 'evidence_bounds_exceeded', `Tokenized word count for a single span exceeds ${maxEvidenceWordsPerSpan}.`, { wordCount: words.length });
+  }
   if (words.length <= 1) return words.length === 1 ? [{ text: words[0]!, bbox: span.bbox }] : [];
   const totalChars = words.reduce((s, w) => s + w.length, 0) + (words.length - 1);
   const width = Math.max(0, span.bbox.x1 - span.bbox.x0);
@@ -865,11 +1490,76 @@ function spanToWordBoxes(span: PdfEvidenceSpan): PdfEvidenceWordBox[] {
   });
 }
 
+/** Deterministic, strictly transitive reading-order sort via visual-line sweep clustering. */
 function sortReadingOrder(tokens: readonly PdfToken[]): PdfToken[] {
-  return [...tokens].sort((a, b) =>
-    a.pageIndex - b.pageIndex
-    || (Math.abs(a.bbox.y0 - b.bbox.y0) > lineMergeTolPt ? a.bbox.y0 - b.bbox.y0 : a.bbox.x0 - b.bbox.x0),
-  );
+  const byY = [...tokens].sort((a, b) => a.pageIndex - b.pageIndex || a.bbox.y0 - b.bbox.y0 || a.bbox.x0 - b.bbox.x0 || a.id - b.id);
+  const ordered: PdfToken[] = [];
+  let line: PdfToken[] = [];
+  let linePage = -1;
+  let lineAnchorY = -Infinity;
+  const flush = () => {
+    if (line.length === 0) return;
+    line.sort((a, b) => a.bbox.x0 - b.bbox.x0 || a.bbox.y0 - b.bbox.y0 || a.id - b.id);
+    ordered.push(...line);
+    line = [];
+  };
+  for (const tok of byY) {
+    if (line.length === 0 || tok.pageIndex !== linePage || tok.bbox.y0 - lineAnchorY > lineMergeTolPt) {
+      flush();
+      linePage = tok.pageIndex;
+      lineAnchorY = tok.bbox.y0;
+    }
+    line.push(tok);
+  }
+  flush();
+  return ordered;
+}
+
+function matchesHeaderFooterPattern(
+  pattern: ExpectedHeaderFooterLinePattern,
+  candidateText: string,
+  maxExpectedPageNum: number,
+): boolean {
+  if (!pattern.hasPageNumberField) return candidateText === pattern.template;
+  const literalParts = pattern.template.split(pageNumberPlaceholder);
+  const escaped = literalParts.map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  const re = new RegExp(`^${escaped.join('(\\d+)')}$`);
+  const match = re.exec(candidateText);
+  if (!match) return false;
+  for (let i = 1; i < match.length; i += 1) {
+    const n = Number(match[i]);
+    if (!Number.isSafeInteger(n) || n < 1 || n > maxExpectedPageNum) return false;
+  }
+  return true;
+}
+
+type VisualLine = { pageIndex: number; y0: number; y1: number; text: string; tokens: PdfToken[] };
+
+function matchPartToZoneLines(
+  part: ExpectedHeaderFooterPart,
+  zoneLines: readonly VisualLine[],
+  maxExpectedPageNum: number,
+): Set<number> {
+  const matched = new Set<number>();
+  let cursor = 0;
+  for (const pat of part.lines) {
+    let found = false;
+    for (let i = cursor; i < zoneLines.length; i += 1) {
+      let combined = '';
+      const maxWrapLines = Math.min(4, zoneLines.length - i);
+      for (let spanLen = 0; spanLen < maxWrapLines; spanLen += 1) {
+        combined = spanLen === 0 ? zoneLines[i]!.text : `${combined} ${zoneLines[i + spanLen]!.text}`;
+        if (matchesHeaderFooterPattern(pat, combined, maxExpectedPageNum)) {
+          for (let k = i; k <= i + spanLen; k += 1) matched.add(k);
+          cursor = i + spanLen + 1;
+          found = true;
+          break;
+        }
+      }
+      if (found) break;
+    }
+  }
+  return matched;
 }
 
 function isolateHeadersFooters(
@@ -877,66 +1567,88 @@ function isolateHeadersFooters(
   plan: DocxVerificationPlan,
   pageHeights: readonly number[],
 ): { bodyTokens: PdfToken[]; headerFooterTokens: PdfToken[]; isolatedLineCount: number } {
-  type VLine = { pageIndex: number; y0: number; y1: number; text: string; tokens: PdfToken[]; artifactRole?: PdfToken['artifactRole'] };
-  const linesByPage: VLine[][] = pagesTokens.map((tokens) => {
-    const lines: VLine[] = [];
+  const linesByPage: VisualLine[][] = pagesTokens.map((tokens) => {
+    const lines: VisualLine[] = [];
     for (const tok of sortReadingOrder(tokens)) {
-      const line = lines.find((l) => Math.abs(l.y0 - tok.bbox.y0) <= lineMergeTolPt && l.artifactRole === tok.artifactRole);
+      const line = lines.find((l) => Math.abs(l.y0 - tok.bbox.y0) <= lineMergeTolPt);
       if (line) {
         line.tokens.push(tok);
         line.y0 = Math.min(line.y0, tok.bbox.y0);
         line.y1 = Math.max(line.y1, tok.bbox.y1);
       } else {
-        lines.push({ pageIndex: tok.pageIndex, y0: tok.bbox.y0, y1: tok.bbox.y1, text: '', tokens: [tok], ...(tok.artifactRole ? { artifactRole: tok.artifactRole } : {}) });
+        lines.push({ pageIndex: tok.pageIndex, y0: tok.bbox.y0, y1: tok.bbox.y1, text: '', tokens: [tok] });
       }
     }
     for (const l of lines) {
-      l.tokens.sort((a, b) => a.bbox.x0 - b.bbox.x0);
+      l.tokens.sort((a, b) => a.bbox.x0 - b.bbox.x0 || a.id - b.id);
       l.text = l.tokens.map((t) => t.text).join(' ');
     }
+    lines.sort((a, b) => a.y0 - b.y0);
     return lines;
   });
 
-  const hdrPhrases = plan.headerPhrases.map(normalizeLegalText).filter(Boolean);
-  const ftrPhrases = plan.footerPhrases.map(normalizeLegalText).filter(Boolean);
-  const topZonePt = Math.max(54, plan.marginsPt.top - 4) + 8;
-  const botZoneOffsetPt = Math.max(54, plan.marginsPt.bottom - 4) + 8;
-
-  const topRepeats = new Map<string, Set<number>>();
-  const botRepeats = new Map<string, Set<number>>();
-  linesByPage.forEach((lines, p) => {
-    const h = pageHeights[p] ?? plan.pageHeightPt;
-    for (const l of lines) {
-      if (l.y1 <= topZonePt) {
-        const k = `${Math.round(l.y0 / 4)}:${l.text}`;
-        (topRepeats.get(k) ?? topRepeats.set(k, new Set()).get(k)!).add(p);
-      }
-      if (l.y0 >= h - botZoneOffsetPt) {
-        const k = `${Math.round(l.y0 / 4)}:${l.text.replace(/\d+/g, '#')}`;
-        (botRepeats.get(k) ?? botRepeats.set(k, new Set()).get(k)!).add(p);
-      }
-    }
-  });
-
+  // Positive-only running furniture isolation:
+  // A line is isolated ONLY if it lies strictly inside the DOCX header/footer margin zone AND
+  // matches a referenced DOCX header/footer part pattern 1-to-1 (never guessed by repetition or substring).
+  const headerZoneMaxY = plan.marginsPt.top + 4;
+  const maxExpectedPageNum = Math.max(1, pagesTokens.length);
   const bodyTokens: PdfToken[] = [];
   const headerFooterTokens: PdfToken[] = [];
   let isolatedLineCount = 0;
 
   linesByPage.forEach((lines, p) => {
     const h = pageHeights[p] ?? plan.pageHeightPt;
-    for (const l of lines) {
-      const inTop = l.y1 <= topZonePt;
-      const inBot = l.y0 >= h - botZoneOffsetPt;
-      const isHdr = inTop && (hdrPhrases.some((ph) => l.text === ph || l.text.includes(ph) || ph.includes(l.text)) || (topRepeats.get(`${Math.round(l.y0 / 4)}:${l.text}`)?.size ?? 0) >= 2);
-      const isFtr = inBot && (/^(?:page\s+)?\d+(?:\s*(?:of|\/)\s*\d+)?$/i.test(l.text) || ftrPhrases.some((ph) => l.text === ph || l.text.includes(ph) || ph.includes(l.text)) || (botRepeats.get(`${Math.round(l.y0 / 4)}:${l.text.replace(/\d+/g, '#')}`)?.size ?? 0) >= 2);
-      if (l.artifactRole === 'header' || l.artifactRole === 'footer' || isHdr || isFtr) {
+    const footerZoneMinY = h - plan.marginsPt.bottom - 4;
+    const isolatedIndices = new Set<number>();
+
+    if (plan.headerParts.length > 0) {
+      const topIndices: number[] = [];
+      const topLines: VisualLine[] = [];
+      lines.forEach((l, idx) => {
+        if (l.y1 <= headerZoneMaxY) {
+          topIndices.push(idx);
+          topLines.push(l);
+        }
+      });
+      if (topLines.length > 0) {
+        let best = new Set<number>();
+        for (const part of plan.headerParts) {
+          const hit = matchPartToZoneLines(part, topLines, maxExpectedPageNum);
+          if (hit.size > best.size) best = hit;
+        }
+        for (const localIdx of best) isolatedIndices.add(topIndices[localIdx]!);
+      }
+    }
+
+    if (plan.footerParts.length > 0) {
+      const botIndices: number[] = [];
+      const botLines: VisualLine[] = [];
+      lines.forEach((l, idx) => {
+        if (!isolatedIndices.has(idx) && l.y0 >= footerZoneMinY) {
+          botIndices.push(idx);
+          botLines.push(l);
+        }
+      });
+      if (botLines.length > 0) {
+        let best = new Set<number>();
+        for (const part of plan.footerParts) {
+          const hit = matchPartToZoneLines(part, botLines, maxExpectedPageNum);
+          if (hit.size > best.size) best = hit;
+        }
+        for (const localIdx of best) isolatedIndices.add(botIndices[localIdx]!);
+      }
+    }
+
+    lines.forEach((l, idx) => {
+      if (isolatedIndices.has(idx)) {
         headerFooterTokens.push(...l.tokens);
         isolatedLineCount += 1;
       } else {
         bodyTokens.push(...l.tokens);
       }
-    }
+    });
   });
+
   return { bodyTokens: sortReadingOrder(bodyTokens), headerFooterTokens, isolatedLineCount };
 }
 
@@ -1113,8 +1825,7 @@ function matchOrderedLines(
   bounds: SearchBounds,
   ctx: { label: string; fields: readonly ExpectedFieldMeta[]; rejected: readonly RejectedDiag[]; tableIndex?: number; rowIndex?: number; cellIndex?: number },
 ): MatchedRange {
-  const localConsumed = new Set(consumed);
-  const allIds: number[] = [];
+  const added: number[] = [];
   let lineMinPos = bounds.minPos;
   let firstRange: MatchedRange | null = null;
   let lastRange: MatchedRange | null = null;
@@ -1122,70 +1833,172 @@ function matchOrderedLines(
   let maxX1 = -Infinity;
   const tableLocDetails = ctx.tableIndex !== undefined ? { tableIndex: ctx.tableIndex, rowIndex: ctx.rowIndex, cellIndex: ctx.cellIndex } : {};
 
-  for (const line of lines) {
-    const hit = matchLogicalLine(line.normalized, candidates, localConsumed, { ...bounds, minPos: lineMinPos });
-    if (!hit) {
-      if (line.hardBreakBefore && lastRange) {
-        const collapsed = matchLogicalLine(line.normalized, candidates, localConsumed, { ...bounds, minPos: { pageIndex: lastRange.endPage, y: lastRange.endY0 - lineMergeTolPt } });
-        if (collapsed && collapsed.startPage === lastRange.endPage && collapsed.startY0 < lastRange.endY0 + hardBreakStepPt) {
-          fail('rendered_agreement_pdf_incomplete', 'hard_line_break_collapsed', `Hard line break before line ${line.lineNumber} of ${line.totalLines} in ${ctx.label} collapsed onto the prior visual line on page ${collapsed.startPage + 1}.`, { ...fieldDetails(ctx.fields), ...tableLocDetails, lineNumber: line.lineNumber, totalLines: line.totalLines, page: collapsed.startPage + 1, expectedSnippet: line.normalized.slice(0, 80) });
+  try {
+    for (const line of lines) {
+      const hit = matchLogicalLine(line.normalized, candidates, consumed, { ...bounds, minPos: lineMinPos });
+      if (!hit) {
+        if (line.hardBreakBefore && lastRange) {
+          const collapsed = matchLogicalLine(line.normalized, candidates, consumed, { ...bounds, minPos: { pageIndex: lastRange.endPage, y: lastRange.endY0 - lineMergeTolPt } });
+          if (collapsed && collapsed.startPage === lastRange.endPage && collapsed.startY0 < lastRange.endY0 + hardBreakStepPt) {
+            fail('rendered_agreement_pdf_incomplete', 'hard_line_break_collapsed', `Hard line break before line ${line.lineNumber} of ${line.totalLines} in ${ctx.label} collapsed onto the prior visual line on page ${collapsed.startPage + 1}.`, { ...fieldDetails(ctx.fields), ...tableLocDetails, lineNumber: line.lineNumber, totalLines: line.totalLines, page: collapsed.startPage + 1, expectedSnippet: line.normalized.slice(0, 80) });
+          }
         }
+        const rej = findRejectedHit(line.normalized, ctx.rejected);
+        if (rej) {
+          fail('rendered_agreement_pdf_incomplete', rej.reason, `Expected text in ${ctx.label} (line ${line.lineNumber} of ${line.totalLines}) was not visibly rendered (${rej.reason}) on page ${rej.pageIndex + 1}.`, { ...fieldDetails(ctx.fields), ...tableLocDetails, lineNumber: line.lineNumber, totalLines: line.totalLines, page: rej.pageIndex + 1, yTop: Math.round(rej.bbox.y0 * 10) / 10, expectedSnippet: line.normalized.slice(0, 80) });
+        }
+        fail('rendered_agreement_pdf_incomplete', 'content_omitted', `Expected text in ${ctx.label} (line ${line.lineNumber} of ${line.totalLines}) is missing or misplaced in the rendered PDF.`, { ...fieldDetails(ctx.fields), ...tableLocDetails, lineNumber: line.lineNumber, totalLines: line.totalLines, expectedSnippet: line.normalized.slice(0, 80) });
       }
-      const rej = findRejectedHit(line.normalized, ctx.rejected);
-      if (rej) {
-        fail('rendered_agreement_pdf_incomplete', rej.reason, `Expected text in ${ctx.label} (line ${line.lineNumber} of ${line.totalLines}) was not visibly rendered (${rej.reason}) on page ${rej.pageIndex + 1}.`, { ...fieldDetails(ctx.fields), ...tableLocDetails, lineNumber: line.lineNumber, totalLines: line.totalLines, page: rej.pageIndex + 1, yTop: Math.round(rej.bbox.y0 * 10) / 10, expectedSnippet: line.normalized.slice(0, 80) });
-      }
-      fail('rendered_agreement_pdf_incomplete', 'content_omitted', `Expected text in ${ctx.label} (line ${line.lineNumber} of ${line.totalLines}) is missing or misplaced in the rendered PDF.`, { ...fieldDetails(ctx.fields), ...tableLocDetails, lineNumber: line.lineNumber, totalLines: line.totalLines, expectedSnippet: line.normalized.slice(0, 80) });
+      for (const id of hit.tokenIds) { consumed.add(id); added.push(id); }
+      firstRange ??= hit;
+      lastRange = hit;
+      minX0 = Math.min(minX0, hit.minX0);
+      maxX1 = Math.max(maxX1, hit.maxX1);
+      lineMinPos = { pageIndex: hit.endPage, y: hit.endY0 + hardBreakStepPt };
     }
-    for (const id of hit.tokenIds) { localConsumed.add(id); allIds.push(id); }
-    firstRange ??= hit;
-    lastRange = hit;
-    minX0 = Math.min(minX0, hit.minX0);
-    maxX1 = Math.max(maxX1, hit.maxX1);
-    lineMinPos = { pageIndex: hit.endPage, y: hit.endY0 + hardBreakStepPt };
+  } catch (err) {
+    for (const id of added) consumed.delete(id);
+    throw err;
   }
 
-  for (const id of allIds) consumed.add(id);
-  return { tokenIds: allIds, startPage: firstRange!.startPage, endPage: lastRange!.endPage, startY0: firstRange!.startY0, endY0: lastRange!.endY0, endY1: lastRange!.endY1, minX0, maxX1 };
+  return { tokenIds: added, startPage: firstRange!.startPage, endPage: lastRange!.endPage, startY0: firstRange!.startY0, endY0: lastRange!.endY0, endY1: lastRange!.endY1, minX0, maxX1 };
 }
 
-function consumeContinuationHeaders(
+type CandidateContinuationHeader = {
+  tokenIds: number[];
+  startY0: number;
+  endY1: number;
+};
+
+/**
+ * Identify candidate repeated `<w:tblHeader/>` blocks sitting at the very top of later pages.
+ * Candidates are committed ONLY after the table finishes if the table actually continued body
+ * rows onto that page below the candidate header.
+ */
+function findCandidateContinuationHeaders(
   headerRows: readonly ExpectedDocxRow[],
-  startPage: number,
+  headerEndPage: number,
   maxPage: number,
   bodyTokens: readonly PdfToken[],
   consumed: Set<number>,
   colBands: ReadonlyMap<number, { minX: number; maxX: number }>,
   topMarginPt: number,
-): void {
-  for (let pageIdx = startPage + 1; pageIdx <= maxPage; pageIdx += 1) {
-    const tentative = new Set<number>();
+): Map<number, CandidateContinuationHeader> {
+  const candidates = new Map<number, CandidateContinuationHeader>();
+  for (let pageIdx = headerEndPage + 1; pageIdx <= maxPage; pageIdx += 1) {
+    let firstUnconsumedY = Infinity;
+    for (const t of bodyTokens) {
+      if (t.pageIndex === pageIdx && !consumed.has(t.id) && t.bbox.y0 < firstUnconsumedY) {
+        firstUnconsumedY = t.bbox.y0;
+      }
+    }
+    if (!Number.isFinite(firstUnconsumedY) || firstUnconsumedY > topMarginPt + 36) continue;
+
+    const added: number[] = [];
     let ok = true;
-    let prevEndX = -Infinity;
-    for (const hRow of headerRows) {
-      for (const cell of hRow.cells) {
-        if (cell.lines.length === 0) continue;
+    let rowMinY = Math.max(0, firstUnconsumedY - lineMergeTolPt);
+    let candStartY0 = Infinity;
+    let candEndY1 = -Infinity;
+
+    for (let rIdx = 0; rIdx < headerRows.length; rIdx += 1) {
+      const hRow = headerRows[rIdx]!;
+      const nonEmpty = hRow.cells.filter((c) => c.lines.length > 0);
+      if (nonEmpty.length === 0) continue;
+
+      const rowMatches: MatchedRange[] = [];
+      let prevEndX = -Infinity;
+
+      for (const cell of nonEmpty) {
         const band = cell.gridSpan === 1 ? colBands.get(cell.gridColStart) : undefined;
-        let lineCursor: CursorPos = { pageIndex: pageIdx, y: 0 };
+        let lineCursor: CursorPos = { pageIndex: pageIdx, y: rowMinY };
+        const cellIds: number[] = [];
+        let cellStartY0 = Infinity;
+        let cellEndY0 = -Infinity;
+        let cellEndY1 = -Infinity;
+        let cellMinX0 = Infinity;
+        let cellMaxX1 = -Infinity;
+
         for (const line of cell.lines) {
-          const hit = matchLogicalLine(line.normalized, bodyTokens, new Set([...consumed, ...tentative]), {
+          const hit = matchLogicalLine(line.normalized, bodyTokens, consumed, {
             minPos: lineCursor,
-            maxPos: { pageIndex: pageIdx, y: topMarginPt + 90 },
-            minX: band ? band.minX - 18 : prevEndX - colDisjointTolPt,
+            maxPos: { pageIndex: pageIdx, y: firstUnconsumedY + 90 },
+            minX: band ? Math.max(band.minX - 18, prevEndX - colDisjointTolPt) : prevEndX - colDisjointTolPt,
             ...(band ? { maxX: band.maxX + 18 } : {}),
             singleColumnMode: true,
           });
-          if (!hit) { ok = false; break; }
-          for (const id of hit.tokenIds) tentative.add(id);
-          prevEndX = Math.max(prevEndX, hit.maxX1);
+          if (!hit || hit.startPage !== pageIdx || hit.endPage !== pageIdx) { ok = false; break; }
+          for (const id of hit.tokenIds) { consumed.add(id); added.push(id); cellIds.push(id); }
+          cellStartY0 = Math.min(cellStartY0, hit.startY0);
+          cellEndY0 = Math.max(cellEndY0, hit.endY0);
+          cellEndY1 = Math.max(cellEndY1, hit.endY1);
+          cellMinX0 = Math.min(cellMinX0, hit.minX0);
+          cellMaxX1 = Math.max(cellMaxX1, hit.maxX1);
           lineCursor = { pageIndex: pageIdx, y: hit.endY0 + hardBreakStepPt };
         }
         if (!ok) break;
+        rowMatches.push({
+          tokenIds: cellIds,
+          startPage: pageIdx,
+          endPage: pageIdx,
+          startY0: cellStartY0,
+          endY0: cellEndY0,
+          endY1: cellEndY1,
+          minX0: cellMinX0,
+          maxX1: cellMaxX1,
+        });
+        prevEndX = Math.max(prevEndX, cellMaxX1);
       }
-      if (!ok) break;
+      if (!ok || rowMatches.length === 0) { ok = false; break; }
+
+      // Require the first repeated header row to begin at the very top of pageIdx's unconsumed body content,
+      // and enforce 2D intra-row vertical coherence across all sibling cells of the repeated header row.
+      let rowStartY0 = Infinity;
+      let rowMaxEndY1 = -Infinity;
+      for (const m of rowMatches) {
+        if (m.startY0 < rowStartY0) rowStartY0 = m.startY0;
+        if (m.endY1 > rowMaxEndY1) rowMaxEndY1 = m.endY1;
+      }
+      if (rIdx === 0 && rowStartY0 > firstUnconsumedY + lineMergeTolPt) { ok = false; break; }
+      if (rowMatches.length >= 2) {
+        for (const m of rowMatches) {
+          let otherMinStart = Infinity;
+          let otherMaxEnd = -Infinity;
+          for (const sib of rowMatches) {
+            if (sib === m) continue;
+            if (sib.startY0 < otherMinStart) otherMinStart = sib.startY0;
+            if (sib.endY1 > otherMaxEnd) otherMaxEnd = sib.endY1;
+          }
+          const allowedMaxStartY = Math.max(otherMinStart + 3.5, otherMaxEnd - 1.5);
+          if (m.startY0 > allowedMaxStartY) { ok = false; break; }
+        }
+        if (!ok) break;
+      }
+
+      candStartY0 = Math.min(candStartY0, rowStartY0);
+      candEndY1 = Math.max(candEndY1, rowMaxEndY1);
+      rowMinY = Math.max(0, rowMaxEndY1 - 3);
     }
-    if (ok && tentative.size > 0) for (const id of tentative) consumed.add(id);
+
+    // Roll back before returning; caller tentatively activates candidates during this table and commits only used pages.
+    for (const id of added) consumed.delete(id);
+    if (ok && added.length > 0) {
+      candidates.set(pageIdx, { tokenIds: added, startY0: candStartY0, endY1: candEndY1 });
+    }
   }
+  return candidates;
+}
+
+function matchesAllowedExtractors(
+  extractor: { name: string; version: string },
+  allowlist: readonly TrustedExtractorAllowlistEntry[],
+): boolean {
+  if (allowlist.length === 0) return false;
+  return allowlist.some((entry) => {
+    if (entry.name !== extractor.name) return false;
+    if (entry.exactVersion !== undefined && extractor.version !== entry.exactVersion) return false;
+    if (entry.versionPrefix !== undefined && !extractor.version.startsWith(entry.versionPrefix)) return false;
+    return true;
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1193,28 +2006,69 @@ function consumeContinuationHeaders(
 // ---------------------------------------------------------------------------
 
 /**
- * Verify that `renderedPdfBytes` (with its trusted clip-aware/visibility-aware `evidence`)
+ * Verify that `renderedPdfBytes` (with its server-owned clip-aware/visibility-aware `evidence`)
  * visibly renders every required agreement paragraph, line break, table row, and cell amount
- * from `filledDocxBytes` in source order and in the right 2D row/column position.
+ * from `filledDocxBytes` in source order and in the right 2D row/column position, with one-to-one
+ * visible body reconciliation (no unexpected extra or duplicated body content).
  */
 export function verifyRenderedContractCompleteness(input: VerifyRenderedContractInput): RenderedContractCompletenessReceipt {
   const { filledDocxBytes, pin, report, renderedPdfBytes, evidence, codecs, binding, bindingDigest, expectedFilledDocxSha256, options } = input;
 
-  // 1. Validate DOCX readiness and exact byte/binding identity.
-  if (!report.customerReady) fail('docx_digest_mismatch', 'template_fill_incomplete', 'Cannot verify rendered PDF while template readiness has unresolved issues.', { issues: report.issues });
-  const actualDocxSha256 = sha256HexBytes(filledDocxBytes);
-  if (expectedFilledDocxSha256 !== undefined && expectedFilledDocxSha256 !== actualDocxSha256) {
-    fail('docx_digest_mismatch', 'docx_digest_mismatch', 'Filled DOCX bytes do not match expectedFilledDocxSha256.', { expectedFilledDocxSha256, actualFilledDocxSha256: actualDocxSha256 });
+  // 1. Validate server-produced binding, exact DOCX SHA, pinDigest, proofOptions, and recomputed bindingDigest
+  //    BEFORE trusting the verification plan, extraction evidence, or receipt.
+  if (!report.customerReady) {
+    fail('docx_digest_mismatch', 'template_fill_incomplete', 'Cannot verify rendered PDF while template readiness has unresolved issues.', { issues: report.issues });
   }
-  if (binding) {
-    if (binding.filledDocxSha256 !== actualDocxSha256 || binding.templateSha256 !== pin.templateSha256 || canonicalJson(binding.resolvedValues) !== canonicalJson(report.resolvedValues)) {
-      fail('docx_digest_mismatch', 'binding_mismatch', 'Filled DOCX, template digest, or resolvedValues do not match the server-owned binding identity.', { expectedFilledDocxSha256: binding.filledDocxSha256, actualFilledDocxSha256: actualDocxSha256 });
+  if (!filledDocxBytes || filledDocxBytes.byteLength === 0 || filledDocxBytes.byteLength > maxFilledDocxBytes) {
+    fail('docx_digest_mismatch', 'template_fill_incomplete', `Filled DOCX size (${filledDocxBytes?.byteLength ?? 0} bytes) is outside allowed bounds.`, { byteLength: filledDocxBytes?.byteLength ?? 0 });
+  }
+  if (!binding || typeof binding !== 'object') {
+    fail('docx_digest_mismatch', 'binding_required', 'Server-produced original template binding identity is required.');
+  }
+  if (
+    binding.schema !== originalContractBindingSchema
+    || !hex64.test(binding.filledDocxSha256)
+    || !hex64.test(binding.templateSha256)
+    || !hex64.test(binding.pinDigest)
+    || !binding.proofOptions
+    || typeof binding.proofOptions !== 'object'
+  ) {
+    fail('docx_digest_mismatch', 'binding_mismatch', 'Server-produced binding identity is malformed or missing required cryptographic digests.');
+  }
+  const actualDocxSha256 = sha256HexBytes(filledDocxBytes);
+  if (expectedFilledDocxSha256 !== undefined) {
+    if (!hex64.test(expectedFilledDocxSha256) || expectedFilledDocxSha256 !== actualDocxSha256 || expectedFilledDocxSha256 !== binding.filledDocxSha256) {
+      fail('docx_digest_mismatch', 'docx_digest_mismatch', 'Filled DOCX bytes do not match expectedFilledDocxSha256 and binding.filledDocxSha256.', { expectedFilledDocxSha256, bindingFilledDocxSha256: binding.filledDocxSha256, actualFilledDocxSha256: actualDocxSha256 });
     }
+  }
+  if (binding.filledDocxSha256 !== actualDocxSha256) {
+    fail('docx_digest_mismatch', 'docx_digest_mismatch', 'Filled DOCX bytes do not match binding.filledDocxSha256.', { expectedFilledDocxSha256: binding.filledDocxSha256, actualFilledDocxSha256: actualDocxSha256 });
+  }
+  const actualPinDigest = originalTemplatePinDigest(pin);
+  if (
+    binding.pinDigest !== actualPinDigest
+    || binding.templateSha256 !== pin.templateSha256
+    || (pin.templateId !== undefined && binding.templateId !== pin.templateId)
+  ) {
+    fail('docx_digest_mismatch', 'pin_digest_mismatch', 'Template pin digest or template identity does not match binding.', { expectedPinDigest: binding.pinDigest, actualPinDigest });
+  }
+  if (canonicalJson(binding.proofOptions) !== canonicalJson(report.proofOptions)) {
+    fail('docx_digest_mismatch', 'proof_options_mismatch', 'Template readiness report proofOptions do not match binding.proofOptions.');
+  }
+  if (canonicalJson(binding.resolvedValues) !== canonicalJson(report.resolvedValues)) {
+    fail('docx_digest_mismatch', 'binding_mismatch', 'Template readiness report resolvedValues do not match binding.resolvedValues.');
+  }
+  if (typeof bindingDigest !== 'string' || !bindingDigest.trim()) {
+    fail('docx_digest_mismatch', 'binding_required', 'Server-produced bindingDigest is required.');
+  }
+  const recomputedBindingDigest = originalTemplateBindingDigest(binding);
+  if (!hex64.test(bindingDigest) || bindingDigest !== recomputedBindingDigest) {
+    fail('docx_digest_mismatch', 'binding_digest_mismatch', 'Supplied bindingDigest does not match the recomputed digest of binding.', { expectedBindingDigest: recomputedBindingDigest, suppliedBindingDigest: bindingDigest });
   }
 
   // 2. Validate rendered PDF bytes and upright US Letter structure via existing importPdfDocument.
-  if (renderedPdfBytes.byteLength === 0 || renderedPdfBytes.byteLength > maxRenderedContractPdfBytes) {
-    fail('rendered_agreement_pdf_invalid', 'pdf_invalid', `Rendered agreement PDF size (${renderedPdfBytes.byteLength} bytes) is outside allowed bounds.`, { byteLength: renderedPdfBytes.byteLength });
+  if (!renderedPdfBytes || renderedPdfBytes.byteLength === 0 || renderedPdfBytes.byteLength > maxRenderedContractPdfBytes) {
+    fail('rendered_agreement_pdf_invalid', 'pdf_invalid', `Rendered agreement PDF size (${renderedPdfBytes?.byteLength ?? 0} bytes) is outside allowed bounds.`, { byteLength: renderedPdfBytes?.byteLength ?? 0 });
   }
   const actualPdfSha256 = sha256HexBytes(renderedPdfBytes);
   let importedPdf;
@@ -1230,21 +2084,61 @@ export function verifyRenderedContractCompleteness(input: VerifyRenderedContract
     }
   }
 
-  // 3. Validate trusted extractor contract and exact PDF SHA-256 / page-geometry correspondence.
-  if (!evidence || typeof evidence !== 'object' || evidence.schema !== renderedPdfTextEvidenceSchema) {
+  // 3. Validate server-owned adapter provenance, extractor contract, capability flags, and PDF SHA-256.
+  if (!evidence || typeof evidence !== 'object') {
+    fail('unsupported_extraction_evidence', 'untrusted_extractor', 'Extraction evidence must be produced by a server-owned PDF extractor adapter.');
+  }
+  const seal = (evidence as Partial<ServerOwnedPdfTextEvidence>)[serverOwnedEvidenceSeal];
+  if (!seal || typeof seal !== 'object') {
+    fail('unsupported_extraction_evidence', 'untrusted_extractor', 'Extraction evidence lacks a server-owned adapter provenance seal; user-supplied or caller-declared evidence is refused.');
+  }
+  if (evidence.schema !== renderedPdfTextEvidenceSchema) {
     fail('unsupported_extraction_evidence', 'unsupported_schema', `Unsupported PDF extraction evidence schema (expected ${renderedPdfTextEvidenceSchema}).`);
   }
   if (!hex64.test(evidence.renderedPdfSha256) || evidence.renderedPdfSha256 !== actualPdfSha256) {
     fail('pdf_digest_mismatch', 'pdf_digest_mismatch', 'Extraction evidence renderedPdfSha256 does not match renderedPdfBytes.', { evidencePdfSha256: evidence.renderedPdfSha256, actualPdfSha256 });
   }
-  if (!evidence.extractor?.name?.trim() || !evidence.extractor?.version?.trim()) {
+  if (
+    !evidence.extractor
+    || typeof evidence.extractor !== 'object'
+    || typeof evidence.extractor.name !== 'string'
+    || typeof evidence.extractor.version !== 'string'
+  ) {
     fail('unsupported_extraction_evidence', 'untrusted_extractor', 'Extraction evidence must identify a named, versioned PDF extractor.');
   }
-  if (evidence.capabilities?.clipAware !== true) {
+  const extName = evidence.extractor.name.trim();
+  const extVersion = evidence.extractor.version.trim();
+  if (
+    !extName
+    || !extVersion
+    || extName !== evidence.extractor.name
+    || extVersion !== evidence.extractor.version
+    || extName.length > maxEvidenceExtractorFieldLength
+    || extVersion.length > maxEvidenceExtractorFieldLength
+    || !extractorNameRe.test(extName)
+    || extName !== seal.adapterName
+    || extVersion !== seal.adapterVersion
+    || evidence.renderedPdfSha256 !== seal.renderedPdfSha256
+  ) {
+    fail('unsupported_extraction_evidence', 'untrusted_extractor', 'Extraction evidence extractor identity does not match the server-owned adapter provenance.');
+  }
+  if (options?.allowedExtractors !== undefined && !matchesAllowedExtractors(evidence.extractor, options.allowedExtractors)) {
+    fail('unsupported_extraction_evidence', 'untrusted_extractor', `PDF extractor "${extName}@${extVersion}" is not permitted by the server allowlist.`, { extractor: evidence.extractor });
+  }
+  if (!evidence.capabilities || typeof evidence.capabilities !== 'object') {
+    fail('unsupported_extraction_evidence', 'malformed_evidence_span', 'Extraction evidence is missing capabilities metadata.');
+  }
+  if (evidence.capabilities.clipAware !== true) {
     fail('unsupported_extraction_evidence', 'clip_unaware_extractor', 'Extraction evidence must come from a clip-aware PDF extractor.', { extractor: evidence.extractor });
   }
-  if (evidence.capabilities?.visibilityAware !== true) {
+  if (evidence.capabilities.visibilityAware !== true) {
     fail('unsupported_extraction_evidence', 'visibility_unaware_extractor', 'Extraction evidence must come from a visibility-aware PDF extractor.', { extractor: evidence.extractor });
+  }
+  if (evidence.capabilities.rasterVisibilityVerified !== undefined && typeof evidence.capabilities.rasterVisibilityVerified !== 'boolean') {
+    fail('unsupported_extraction_evidence', 'malformed_evidence_span', 'Extraction evidence capability rasterVisibilityVerified must be boolean when present.');
+  }
+  if (evidence.capabilities.clipGeometryVerified !== undefined && typeof evidence.capabilities.clipGeometryVerified !== 'boolean') {
+    fail('unsupported_extraction_evidence', 'malformed_evidence_span', 'Extraction evidence capability clipGeometryVerified must be boolean when present.');
   }
   if (options?.requireRasterVisibility && evidence.capabilities.rasterVisibilityVerified !== true) {
     fail('unsupported_extraction_evidence', 'raster_verification_required', 'Independent raster visibility verification was required but not provided.', { extractor: evidence.extractor });
@@ -1253,37 +2147,70 @@ export function verifyRenderedContractCompleteness(input: VerifyRenderedContract
     fail('unsupported_extraction_evidence', 'page_count_mismatch', `Extraction evidence reports ${Array.isArray(evidence.pages) ? evidence.pages.length : 0} pages, but PDF has ${importedPdf.pages.length}.`);
   }
 
-  // 4. Extract expected DOCX spine and validate/filter positioned evidence spans.
+  // 4. Extract expected DOCX spine (strict OOXML allowlist) and validate/filter positioned evidence spans with strict bounds.
   const plan = extractDocxVerificationPlan(filledDocxBytes, pin, report, codecs, options?.docxLimits);
+  const planSha256 = sha256Hex(canonicalJson(plan));
 
   let nextTokenId = 1;
-  let totalSpans = 0;
   let totalUnmapped = 0;
+  const counters: EvidenceValidationCounters = { totalSpans: 0, totalRejectedSpans: 0, totalChars: 0, totalTokens: 0 };
   const allTokensByPage: PdfToken[][] = [];
   const rejectedDiagnostics: RejectedDiag[] = [];
   const pageHeights: number[] = [];
 
   for (let i = 0; i < evidence.pages.length; i += 1) {
-    const evPage = evidence.pages[i]!;
+    const evPage = evidence.pages[i];
+    if (!evPage || typeof evPage !== 'object') {
+      fail('unsupported_extraction_evidence', 'malformed_evidence_span', `Evidence page ${i + 1} is malformed.`, { page: i + 1 });
+    }
     const [, , pdfW, pdfH] = importedPdf.pages[i]!.box;
     if (evPage.pageIndex !== i || !Number.isFinite(evPage.width) || !Number.isFinite(evPage.height) || Math.abs(evPage.width - pdfW) > pageBoxTolPt || Math.abs(evPage.height - pdfH) > pageBoxTolPt) {
       fail('unsupported_extraction_evidence', 'page_box_mismatch', `Evidence page ${i + 1} box (${evPage.width}x${evPage.height}) does not match PDF box (${pdfW}x${pdfH}).`, { page: i + 1 });
     }
-    if (Array.isArray(evPage.unsupportedFeatures) && evPage.unsupportedFeatures.length > 0) {
-      fail('rendered_agreement_pdf_unverifiable', 'unsupported_pdf_feature', `Rendered PDF page ${i + 1} uses unsupported features: ${evPage.unsupportedFeatures.join(', ')}.`, { page: i + 1, unsupportedFeatures: evPage.unsupportedFeatures });
+    if (evPage.unsupportedFeatures !== undefined) {
+      if (!Array.isArray(evPage.unsupportedFeatures)) {
+        fail('unsupported_extraction_evidence', 'malformed_evidence_span', `Evidence page ${i + 1} has non-array unsupportedFeatures.`, { page: i + 1 });
+      }
+      if (evPage.unsupportedFeatures.length > maxEvidenceUnsupportedFeaturesPerPage) {
+        fail('unsupported_extraction_evidence', 'evidence_bounds_exceeded', `Evidence page ${i + 1} unsupportedFeatures count exceeds ${maxEvidenceUnsupportedFeaturesPerPage}.`, { page: i + 1 });
+      }
+      for (const feat of evPage.unsupportedFeatures) {
+        if (typeof feat !== 'string' || !feat.trim() || feat.length > maxEvidenceExtractorFieldLength) {
+          fail('unsupported_extraction_evidence', 'malformed_evidence_span', `Evidence page ${i + 1} contains a malformed unsupportedFeatures entry.`, { page: i + 1 });
+        }
+      }
+      if (evPage.unsupportedFeatures.length > 0) {
+        fail('rendered_agreement_pdf_unverifiable', 'unsupported_pdf_feature', `Rendered PDF page ${i + 1} uses unsupported features: ${evPage.unsupportedFeatures.join(', ')}.`, { page: i + 1, unsupportedFeatures: evPage.unsupportedFeatures });
+      }
     }
     if (!Number.isSafeInteger(evPage.unmappedGlyphCount) || evPage.unmappedGlyphCount < 0) {
       fail('unsupported_extraction_evidence', 'malformed_evidence_span', `Evidence page ${i + 1} has invalid unmappedGlyphCount.`, { page: i + 1 });
     }
     totalUnmapped += evPage.unmappedGlyphCount;
-    if (!Array.isArray(evPage.spans) || evPage.spans.length > maxEvidenceSpansPerPage || (totalSpans += evPage.spans.length) > maxEvidenceTotalSpans) {
-      fail('unsupported_extraction_evidence', 'malformed_evidence_span', `Evidence span count on page ${i + 1} is invalid or exceeds caps.`, { page: i + 1 });
+    if (!Array.isArray(evPage.spans)) {
+      fail('unsupported_extraction_evidence', 'malformed_evidence_span', `Evidence page ${i + 1} has non-array spans.`, { page: i + 1 });
+    }
+    if (evPage.spans.length > maxEvidenceSpansPerPage || (counters.totalSpans += evPage.spans.length) > maxEvidenceTotalSpans) {
+      fail('unsupported_extraction_evidence', 'evidence_bounds_exceeded', `Evidence span count on page ${i + 1} exceeds allowed caps.`, { page: i + 1, pageSpans: evPage.spans.length, totalSpans: counters.totalSpans });
     }
 
     pageHeights.push(evPage.height);
     const printableBottomPt = evPage.height - Math.max(18, Math.min(plan.marginsPt.bottom, plan.marginsPt.footer) * 0.5);
-    for (const rej of evPage.rejectedSpans ?? []) {
-      if (rej && typeof rej.text === 'string' && isFiniteRect(rej.bbox)) {
+
+    if (evPage.rejectedSpans !== undefined) {
+      if (!Array.isArray(evPage.rejectedSpans)) {
+        fail('unsupported_extraction_evidence', 'malformed_evidence_span', `Evidence page ${i + 1} has non-array rejectedSpans.`, { page: i + 1 });
+      }
+      if (evPage.rejectedSpans.length > maxEvidenceRejectedSpansPerPage || (counters.totalRejectedSpans += evPage.rejectedSpans.length) > maxEvidenceTotalRejectedSpans) {
+        fail('unsupported_extraction_evidence', 'evidence_bounds_exceeded', `Evidence rejectedSpans count on page ${i + 1} exceeds allowed caps.`, { page: i + 1 });
+      }
+      for (const rej of evPage.rejectedSpans) {
+        if (!rej || typeof rej !== 'object' || typeof rej.text !== 'string' || !isFiniteRect(rej.bbox) || !validSpanRejectionReasons.has(rej.reason)) {
+          fail('unsupported_extraction_evidence', 'malformed_evidence_span', `Evidence page ${i + 1} contains a malformed rejectedSpans entry.`, { page: i + 1 });
+        }
+        if (rej.text.length > maxEvidenceSpanTextLength || (counters.totalChars += rej.text.length) > maxEvidenceTotalChars) {
+          fail('unsupported_extraction_evidence', 'evidence_bounds_exceeded', `Evidence rejectedSpans text length on page ${i + 1} exceeds allowed caps.`, { page: i + 1 });
+        }
         const norm = normalizeLegalText(rej.text);
         if (norm) rejectedDiagnostics.push({ pageIndex: i, normalized: norm, bbox: rej.bbox, reason: rej.reason });
       }
@@ -1291,9 +2218,7 @@ export function verifyRenderedContractCompleteness(input: VerifyRenderedContract
 
     const pageTokens: PdfToken[] = [];
     for (const span of evPage.spans) {
-      if (!span || typeof span.text !== 'string' || !isFiniteRect(span.bbox) || typeof span.fontSizePt !== 'number' || !Number.isFinite(span.fontSizePt) || span.fontSizePt <= 0 || (span.opacity !== undefined && (!Number.isFinite(span.opacity) || span.opacity < 0 || span.opacity > 1)) || (span.clipBox !== undefined && !isFiniteRect(span.clipBox))) {
-        fail('unsupported_extraction_evidence', 'malformed_evidence_span', `Evidence on page ${i + 1} contains a malformed span.`, { page: i + 1 });
-      }
+      validateEvidenceSpan(span, evidence.capabilities, i, counters);
       const norm = normalizeLegalText(span.text);
       if (!norm) continue;
       const rejection = spanRejectionReason(span, evPage.width, evPage.height, printableBottomPt);
@@ -1302,16 +2227,33 @@ export function verifyRenderedContractCompleteness(input: VerifyRenderedContract
         continue;
       }
       for (const wb of spanToWordBoxes(span)) {
+        counters.totalTokens += 1;
+        if (counters.totalTokens > maxEvidenceTotalTokens) {
+          fail('unsupported_extraction_evidence', 'evidence_bounds_exceeded', `Total extracted evidence token count exceeds ${maxEvidenceTotalTokens}.`, { page: i + 1, totalTokens: counters.totalTokens });
+        }
         pageTokens.push({ id: nextTokenId++, pageIndex: i, text: wb.text, bbox: wb.bbox, ...(span.artifactRole ? { artifactRole: span.artifactRole } : {}) });
       }
     }
     allTokensByPage.push(pageTokens);
   }
 
+  // Recompute canonical evidence SHA-256 after all bounds are verified and confirm the sealed payload was not mutated in place.
+  const canonicalEvidence: RenderedPdfTextEvidence = {
+    schema: evidence.schema,
+    renderedPdfSha256: evidence.renderedPdfSha256,
+    extractor: evidence.extractor,
+    capabilities: evidence.capabilities,
+    pages: evidence.pages,
+  };
+  const evidenceSha256 = sha256Hex(canonicalJson(canonicalEvidence));
+  if (evidenceSha256 !== seal.canonicalEvidenceSha256) {
+    fail('unsupported_extraction_evidence', 'untrusted_extractor', 'Extraction evidence payload was mutated after being produced by the server-owned adapter.');
+  }
+
   if (totalUnmapped > 0) fail('rendered_agreement_pdf_unverifiable', 'unmapped_font_glyphs', `Rendered PDF contains ${totalUnmapped} unmapped font glyph(s) without valid Unicode mappings.`, { unmappedGlyphCount: totalUnmapped });
   if (allTokensByPage.every((list) => list.length === 0)) fail('rendered_agreement_pdf_unverifiable', 'no_extractable_text', 'Rendered PDF contains zero extractable visible text (rasterized or outlined output).');
 
-  // 5. Isolate running headers/footers and verify zero unreplaced template tokens remain.
+  // 5. Isolate positively identified running headers/footers and verify zero unreplaced template tokens remain.
   const { bodyTokens, headerFooterTokens, isolatedLineCount } = isolateHeadersFooters(allTokensByPage, plan, pageHeights);
   if (plan.forbiddenTokens.length > 0) {
     for (const tok of [...bodyTokens, ...headerFooterTokens]) {
@@ -1324,6 +2266,7 @@ export function verifyRenderedContractCompleteness(input: VerifyRenderedContract
   }
 
   // 6. Walk expected DOCX spine in strict source order with 2D table row/column anti-decoy invariants.
+  const tokenById = new Map<number, PdfToken>(bodyTokens.map((t) => [t.id, t]));
   const consumed = new Set<number>();
   let docCursor: CursorPos = { pageIndex: 0, y: 0 };
   let paragraphsVerified = 0;
@@ -1341,18 +2284,28 @@ export function verifyRenderedContractCompleteness(input: VerifyRenderedContract
       continue;
     }
 
-    const tableStartPage = docCursor.pageIndex;
     let tableRowMinPos: CursorPos = { pageIndex: docCursor.pageIndex, y: Math.max(0, docCursor.y - 2) };
     const colBands = new Map<number, { minX: number; maxX: number }>();
-    const headerRows = block.rows.filter((r) => r.isHeaderRow);
-    let contHeadersConsumed = false;
+    let leadingHeaderCount = 0;
+    while (leadingHeaderCount < block.rows.length && block.rows[leadingHeaderCount]!.isHeaderRow) leadingHeaderCount += 1;
+    const headerRows = block.rows.slice(0, leadingHeaderCount);
+    let headerEndPage = docCursor.pageIndex;
+    let candidateContHeaders = new Map<number, CandidateContinuationHeader>();
+    let contHeadersPrepared = false;
+    const bodyRowMinYByPage = new Map<number, number>();
 
-    for (const row of block.rows) {
+    for (let rowPos = 0; rowPos < block.rows.length; rowPos += 1) {
+      const row = block.rows[rowPos]!;
+      const isLeadingHeader = rowPos < leadingHeaderCount;
       const nonEmpty = row.cells.filter((c) => c.lines.length > 0);
       if (nonEmpty.length === 0) continue;
-      if (!row.isHeaderRow && headerRows.length > 0 && !contHeadersConsumed) {
-        consumeContinuationHeaders(headerRows, tableStartPage, evidence.pages.length - 1, bodyTokens, consumed, colBands, plan.marginsPt.top);
-        contHeadersConsumed = true;
+
+      if (!isLeadingHeader && headerRows.length > 0 && !contHeadersPrepared) {
+        candidateContHeaders = findCandidateContinuationHeaders(headerRows, headerEndPage, evidence.pages.length - 1, bodyTokens, consumed, colBands, plan.marginsPt.top);
+        for (const cand of candidateContHeaders.values()) {
+          for (const id of cand.tokenIds) consumed.add(id);
+        }
+        contHeadersPrepared = true;
       }
 
       const cellMatches: { cell: ExpectedDocxCell; match: MatchedRange; minAllowedX: number; maxAllowedX?: number }[] = [];
@@ -1378,7 +2331,7 @@ export function verifyRenderedContractCompleteness(input: VerifyRenderedContract
         } catch (err) {
           if (err instanceof RenderedContractCompletenessError && err.reason === 'content_omitted' && (minAllowedX > 0 || maxAllowedX !== undefined)) {
             const firstLine = cell.lines[0]!;
-            const wrongCol = matchLogicalLine(firstLine.normalized, bodyTokens, new Set(consumed), { minPos: tableRowMinPos });
+            const wrongCol = matchLogicalLine(firstLine.normalized, bodyTokens, consumed, { minPos: tableRowMinPos });
             if (wrongCol && (wrongCol.minX0 < minAllowedX || (maxAllowedX !== undefined && wrongCol.maxX1 > maxAllowedX))) {
               fail('rendered_agreement_pdf_incomplete', 'column_displaced', `Cell T${block.tableIndex}.r${row.rowIndex}.c${cell.cellIndex} appeared outside column ${cell.gridColStart} bounds on page ${wrongCol.startPage + 1}.`, { ...fieldDetails(cell.fields), tableIndex: block.tableIndex, rowIndex: row.rowIndex, cellIndex: cell.cellIndex, page: wrongCol.startPage + 1, foundX0: Math.round(wrongCol.minX0 * 10) / 10, minAllowedX: Math.round(minAllowedX * 10) / 10, ...(maxAllowedX !== undefined ? { maxAllowedX: Math.round(maxAllowedX * 10) / 10 } : {}), expectedSnippet: firstLine.normalized.slice(0, 80) });
             }
@@ -1409,7 +2362,6 @@ export function verifyRenderedContractCompleteness(input: VerifyRenderedContract
           const allowedMaxStartY = Math.max(Number.isFinite(otherMinStartSamePage) ? otherMinStartSamePage + 3.5 : -Infinity, otherMaxEnd.y - 1.5);
           const verticallyDisplaced = match.startPage > otherMaxEnd.pageIndex || (match.startPage === otherMaxEnd.pageIndex && match.startY0 > allowedMaxStartY);
           if (verticallyDisplaced) {
-            // If a rejected (clipped/hidden/white-on-white/transparent/Tr=3) span exists inside this row's own band & column, report that exact root cause.
             const rootCause = findRejectedHit(cell.lines[0]!.normalized, rejectedDiagnostics, (d) =>
               d.pageIndex >= otherMinStart.pageIndex && d.pageIndex <= otherMaxEnd.pageIndex
               && d.bbox.x0 >= minAllowedX - 4 && (maxAllowedX === undefined || d.bbox.x1 <= maxAllowedX + 4)
@@ -1436,6 +2388,17 @@ export function verifyRenderedContractCompleteness(input: VerifyRenderedContract
         if (match.startPage < rowMinPage) rowMinPage = match.startPage;
         const end: CursorPos = { pageIndex: match.endPage, y: match.endY1 };
         if (cmpPos(end, rowMaxEnd) > 0) rowMaxEnd = end;
+        if (!isLeadingHeader) {
+          for (const id of match.tokenIds) {
+            const tok = tokenById.get(id);
+            if (!tok) continue;
+            const prevMin = bodyRowMinYByPage.get(tok.pageIndex);
+            if (prevMin === undefined || tok.bbox.y0 < prevMin) bodyRowMinYByPage.set(tok.pageIndex, tok.bbox.y0);
+          }
+        }
+      }
+      if (isLeadingHeader) {
+        headerEndPage = Math.max(headerEndPage, rowMaxEnd.pageIndex);
       }
       if (row.cantSplit && rowMaxEnd.pageIndex > rowMinPage) {
         splitCantSplitRows.push({ tableIndex: block.tableIndex, rowIndex: row.rowIndex, startPage: rowMinPage + 1, endPage: rowMaxEnd.pageIndex + 1 });
@@ -1446,8 +2409,40 @@ export function verifyRenderedContractCompleteness(input: VerifyRenderedContract
       tableRowMinPos = { pageIndex: rowMaxEnd.pageIndex, y: Math.max(0, rowMaxEnd.y - 3) };
       rowsVerified += 1;
     }
+
+    // Release any candidate continuation headers on pages where this table did NOT actually continue body content.
+    for (const [pageIdx, cand] of candidateContHeaders) {
+      const bodyMinY = bodyRowMinYByPage.get(pageIdx);
+      const tableActuallyContinuedHere = bodyMinY !== undefined && bodyMinY >= cand.endY1 - 3;
+      if (!tableActuallyContinuedHere) {
+        for (const id of cand.tokenIds) consumed.delete(id);
+      }
+    }
+
     docCursor = tableRowMinPos;
     tablesVerified += 1;
+  }
+
+  // 7. One-to-one visible body content reconciliation: fail closed on any unconsumed visible body token.
+  const unconsumedBodyTokens = bodyTokens.filter((t) => !consumed.has(t.id));
+  if (unconsumedBodyTokens.length > 0) {
+    const first = unconsumedBodyTokens[0]!;
+    const sameLineTokens = unconsumedBodyTokens.filter(
+      (t) => t.pageIndex === first.pageIndex && Math.abs(t.bbox.y0 - first.bbox.y0) <= lineMergeTolPt,
+    );
+    const unexpectedSnippet = sameLineTokens.map((t) => t.text).join(' ').slice(0, 120);
+    fail(
+      'rendered_agreement_pdf_incomplete',
+      'unexpected_visible_content',
+      `Rendered PDF contains ${unconsumedBodyTokens.length} unexpected visible body token(s) not present in the filled DOCX, starting on page ${first.pageIndex + 1}: "${unexpectedSnippet}".`,
+      {
+        unconsumedTokenCount: unconsumedBodyTokens.length,
+        page: first.pageIndex + 1,
+        yTop: Math.round(first.bbox.y0 * 10) / 10,
+        x0: Math.round(first.bbox.x0 * 10) / 10,
+        unexpectedSnippet,
+      },
+    );
   }
 
   const receiptBody = {
@@ -1455,7 +2450,9 @@ export function verifyRenderedContractCompleteness(input: VerifyRenderedContract
     templateSha256: pin.templateSha256,
     filledDocxSha256: plan.filledDocxSha256,
     renderedPdfSha256: actualPdfSha256,
-    bindingDigest: bindingDigest ?? null,
+    bindingDigest: recomputedBindingDigest,
+    planSha256,
+    evidenceSha256,
     extractor: {
       name: evidence.extractor.name,
       version: evidence.extractor.version,

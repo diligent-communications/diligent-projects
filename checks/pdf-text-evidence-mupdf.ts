@@ -1,8 +1,12 @@
 /**
- * Local reviewed-extractor adapter built on PyMuPDF (MuPDF C engine).
+ * Local qualification-only PDF text evidence adapter built on PyMuPDF (MuPDF C engine).
  *
- * Produces `RenderedPdfTextEvidence` (`rendered-pdf-text-evidence/v1`) bound to exact PDF bytes
- * using four independent signals from MuPDF:
+ * IMPORTANT: PyMuPDF is licensed under AGPL-3.0 (or a commercial Artifex license) and shells out
+ * to a local Python runtime. It is confined strictly to `checks/` as a local qualification control
+ * and is NOT a production or hosted extractor choice.
+ *
+ * Produces a sealed `ServerOwnedPdfTextEvidence` (`rendered-pdf-text-evidence/v1`) bound to exact
+ * PDF bytes via `createTrustedPdfEvidenceAdapter` using four independent signals from MuPDF:
  * 1. Clip-aware text & exact per-character/word bounding boxes (`get_text("rawdict")` with `TEXT_MEDIABOX_CLIP`).
  * 2. Graphics-state & glyph-mapping trace (`get_texttrace()` for `3 Tr` invisible text, opacity, and `0xFFFD` unmapped glyphs)
  *    plus explicit font-dictionary `/ToUnicode` check for `/Type0` `/Identity-H`/`/Identity-V` fonts.
@@ -13,10 +17,10 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import {
-  renderedPdfTextEvidenceSchema,
-  type RenderedPdfTextEvidence,
+  createTrustedPdfEvidenceAdapter,
+  type PdfEvidencePage,
+  type ServerOwnedPdfTextEvidence,
 } from '../src/documents/rendered-contract-completeness.ts';
 
 const pythonExtractorScript = String.raw`
@@ -248,11 +252,11 @@ for page_index, page in enumerate(doc):
                     "text": text,
                     "bbox": rect_obj(sb),
                     "fontSizePt": round(float(sp.get("size", 0.0)), 3),
-                    "renderMode": render_mode,
-                    "opacity": round(opacity, 4),
-                    "colorLuminance": round(lum, 4),
-                    "clipped": clipped_partial,
-                    "rasterVisible": raster_vis,
+                    "renderMode": max(0, min(7, int(render_mode))),
+                    "opacity": round(max(0.0, min(1.0, float(opacity))), 4),
+                    "colorLuminance": round(max(0.0, min(1.0, float(lum))), 4),
+                    "clipped": bool(clipped_partial),
+                    "rasterVisible": bool(raster_vis),
                 }
                 if enclosing_clip is not None:
                     entry["clipBox"] = rect_obj(enclosing_clip)
@@ -311,53 +315,54 @@ print(json.dumps({
 }))
 `;
 
+const muPdfQualificationAdapter = createTrustedPdfEvidenceAdapter<{ pythonCommand?: string; timeoutMs?: number }>({
+  name: 'pymupdf',
+  extractRaw(pdfBytes, options) {
+    const pythonCommand = options?.pythonCommand ?? 'python';
+    const result = spawnSync(pythonCommand, ['-c', pythonExtractorScript], {
+      input: Buffer.from(pdfBytes),
+      maxBuffer: 32 * 1024 * 1024,
+      timeout: options?.timeoutMs ?? 30_000,
+    });
+
+    if (result.error) {
+      throw new Error(`MuPDF extractor failed to launch (${pythonCommand}): ${result.error.message}`);
+    }
+    const stdout = result.stdout.toString('utf8').trim();
+    const stderr = result.stderr.toString('utf8').trim();
+    if (result.status !== 0) {
+      throw new Error(`MuPDF extractor exited with code ${result.status}: ${stdout || stderr || 'no output'}`);
+    }
+
+    const parsed = JSON.parse(stdout) as {
+      version?: string;
+      pages?: PdfEvidencePage[];
+      error?: string;
+    };
+    if (parsed.error || !parsed.version || !Array.isArray(parsed.pages)) {
+      throw new Error(`MuPDF extractor returned invalid payload: ${parsed.error ?? stdout.slice(0, 200)}`);
+    }
+
+    return {
+      version: parsed.version,
+      capabilities: {
+        clipAware: true,
+        visibilityAware: true,
+        rasterVisibilityVerified: true,
+        clipGeometryVerified: true,
+      },
+      pages: parsed.pages,
+    };
+  },
+});
+
 /**
  * Extract clip-aware, visibility-aware, raster-verified positioned text evidence from `pdfBytes`
- * using the local PyMuPDF (MuPDF) engine. Fails closed if Python/PyMuPDF is unavailable or fails.
+ * using the local PyMuPDF (MuPDF) qualification adapter. Fails closed if Python/PyMuPDF is unavailable or fails.
  */
 export function extractPdfTextEvidenceWithMuPdf(
   pdfBytes: Uint8Array,
   options?: { pythonCommand?: string; timeoutMs?: number },
-): RenderedPdfTextEvidence {
-  const pythonCommand = options?.pythonCommand ?? 'python';
-  const result = spawnSync(pythonCommand, ['-c', pythonExtractorScript], {
-    input: Buffer.from(pdfBytes),
-    maxBuffer: 32 * 1024 * 1024,
-    timeout: options?.timeoutMs ?? 30_000,
-  });
-
-  if (result.error) {
-    throw new Error(`MuPDF extractor failed to launch (${pythonCommand}): ${result.error.message}`);
-  }
-  const stdout = result.stdout.toString('utf8').trim();
-  const stderr = result.stderr.toString('utf8').trim();
-  if (result.status !== 0) {
-    throw new Error(`MuPDF extractor exited with code ${result.status}: ${stdout || stderr || 'no output'}`);
-  }
-
-  const parsed = JSON.parse(stdout) as {
-    version?: string;
-    pages?: RenderedPdfTextEvidence['pages'];
-    error?: string;
-  };
-  if (parsed.error || !parsed.version || !Array.isArray(parsed.pages)) {
-    throw new Error(`MuPDF extractor returned invalid payload: ${parsed.error ?? stdout.slice(0, 200)}`);
-  }
-
-  const renderedPdfSha256 = createHash('sha256').update(pdfBytes).digest('hex');
-  return {
-    schema: renderedPdfTextEvidenceSchema,
-    renderedPdfSha256,
-    extractor: {
-      name: 'pymupdf',
-      version: parsed.version,
-    },
-    capabilities: {
-      clipAware: true,
-      visibilityAware: true,
-      rasterVisibilityVerified: true,
-      clipGeometryVerified: true,
-    },
-    pages: parsed.pages,
-  };
+): ServerOwnedPdfTextEvidence {
+  return muPdfQualificationAdapter.extract(pdfBytes, options);
 }

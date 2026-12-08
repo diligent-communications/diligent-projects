@@ -23,14 +23,20 @@ import {
   fillOriginalContractDocx,
   originalContractBindingSchema,
   originalTemplateBindingDigest,
+  originalTemplatePinDigest,
   resolveOriginalTemplatePlaces,
   type OriginalContractTemplatePin,
   type OriginalTemplateBindingIdentity,
 } from '../src/documents/original-contract-template.ts';
 import { proposalPaper } from '../src/documents/proposal-paper.ts';
 import {
+  createTrustedPdfEvidenceAdapter,
   RenderedContractCompletenessError,
   verifyRenderedContractCompleteness,
+  type PdfEvidencePage,
+  type PdfEvidenceSpan,
+  type RenderedPdfTextEvidence,
+  type ServerOwnedPdfTextEvidence,
 } from '../src/documents/rendered-contract-completeness.ts';
 import { deriveDraft, readEstimateDraft, type EstimateTemplate } from '../src/estimate/model.ts';
 import { buildPacket, estimatePacketDigest } from '../src/jobs/packet.ts';
@@ -114,7 +120,7 @@ function buildEstimateAndProposal() {
     customerName: 'Jordan & Casey Sample',
     customerEmail: 'sample@example.invalid',
     customerPhone: '555-0199',
-    siteLabel: '742 Evergreen Way, Olympia, WA',
+    siteLabel: '100 Example Lane, Sampletown',
     templateId: template.id,
     draft,
     documents: [],
@@ -147,6 +153,7 @@ function buildEstimateAndProposal() {
 
 function buildTemplateVariant(opts: {
   withHeaderDecoy?: boolean;
+  withStandardPageFooter?: boolean;
   cantSplit?: boolean;
   exactRowHeight?: boolean;
   darkHeader?: boolean;
@@ -211,11 +218,14 @@ function buildTemplateVariant(opts: {
     });
   }
 
+  const standardFooterXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t xml:space="preserve">Page </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t xml:space="preserve"> of </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> NUMPAGES </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></w:ftr>`;
+
   for (const p of parts) {
     if (p.name === 'word/document.xml') entries.push({ name: p.name, content: docXml });
     else if (p.name === 'word/styles.xml') entries.push({ name: p.name, content: stylesXml });
     else if (p.name === '[Content_Types].xml') entries.push({ name: p.name, content: ctXml });
     else if (p.name === 'word/_rels/document.xml.rels') entries.push({ name: p.name, content: relsXml });
+    else if (p.name === 'word/footer1.xml' && opts.withStandardPageFooter) entries.push({ name: p.name, content: standardFooterXml });
     else entries.push({ name: p.name, content: extractZipPart(p, codecs) });
   }
   const docxBytes = createDocxZip(entries, codecs);
@@ -340,6 +350,19 @@ for page in doc_tu:
 assert stripped > 0, "Expected at least one embedded font with /ToUnicode"
 doc_tu.save(os.path.join(work_dir, "mut-stripped-tounicode.pdf"))
 doc_tu.close()
+
+# 10. H1: Inject an extra visible clause with a decoy dollar amount into clean.pdf without removing any expected content
+def mut_extra_visible_clause(doc):
+    p = doc[0]
+    p.insert_text((54, 650), "Owner shall instead pay $5,000.00.", fontsize=10.5, fontname="helv", color=(0, 0, 0))
+save_mut("mut-extra-visible-clause.pdf", mut_extra_visible_clause)
+
+# 11. H1: Inject an extra visible row amount below Table T3 on page 2 without removing any expected content
+def mut_extra_visible_row(doc):
+    p = doc[1]
+    p.insert_text((54, 620), "Extra Allowance", fontsize=10.5, fontname="helv", color=(0, 0, 0))
+    p.insert_text((454, 620), "$9,999.00", fontsize=10.5, fontname="helv", color=(0, 0, 0))
+save_mut("mut-extra-visible-row.pdf", mut_extra_visible_row)
 `;
   const res = spawnSync('python', ['-c', py, workDir, cleanPdfPath], { encoding: 'utf8' });
   if (res.status !== 0) {
@@ -359,6 +382,7 @@ async function main() {
       ...syntheticExplicitInputs(),
       'client.name': 'Jordan & Casey Sample',
       'contractor.legalName': syntheticContractBusiness.name,
+      'site.location': '100 Example Lane, Sampletown',
       'allowances.row1.item': '200.1 Flooring Package',
       'allowances.row1.scope': 'Install engineered oak finish flooring across main living area and hallways, including underlayment, transitions, and trim.',
       'allowances.row1.markup': '15%',
@@ -392,7 +416,7 @@ async function main() {
         proposalPaper: { sha256: 'a'.repeat(64), previewSha256: 'b'.repeat(64) },
         templateId: variant.pin.templateId ?? 'sample-remodel-contract-v1',
         templateSha256: variant.pin.templateSha256,
-        pinDigest: 'c'.repeat(64),
+        pinDigest: originalTemplatePinDigest(variant.pin),
         filledDocxSha256: filled.sha256,
         projectName: packet.siteLabel,
         resolvedValues: report.resolvedValues,
@@ -404,11 +428,11 @@ async function main() {
       return { name, pin: variant.pin, report, filled, binding, bindingDigest: originalTemplateBindingDigest(binding) };
     };
 
-    const cleanTpl = buildTemplateVariant({ withHeaderDecoy: true, cantSplit: true });
-    const exactClipTpl = buildTemplateVariant({ withHeaderDecoy: true, cantSplit: true, exactRowHeight: true });
-    const darkSerifTpl = buildTemplateVariant({ darkHeader: true, fontFamily: 'Caladea' });
-    const whiteAmtTpl = buildTemplateVariant({ withHeaderDecoy: true, whiteRow1Amount: true });
-    const bottomAlignTpl = buildTemplateVariant({ vAlign: 'bottom' });
+    const cleanTpl = buildTemplateVariant({ withHeaderDecoy: true, withStandardPageFooter: true, cantSplit: true });
+    const exactClipTpl = buildTemplateVariant({ withHeaderDecoy: true, withStandardPageFooter: true, cantSplit: true, exactRowHeight: true });
+    const darkSerifTpl = buildTemplateVariant({ darkHeader: true, withStandardPageFooter: true, fontFamily: 'Caladea' });
+    const whiteAmtTpl = buildTemplateVariant({ withHeaderDecoy: true, withStandardPageFooter: true, whiteRow1Amount: true });
+    const bottomAlignTpl = buildTemplateVariant({ vAlign: 'bottom', withStandardPageFooter: true });
 
     const tallLines = Array.from({ length: 65 }, (_, i) => `Spec line ${String(i + 1).padStart(2, '0')} — finish flooring detail`).join('\n');
     const cClean = prepareDocx('lo-clean', cleanTpl);
@@ -438,6 +462,18 @@ async function main() {
     // Mutate the real LibreOffice lo-clean.pdf for adversarial real-PDF regression checks.
     generateRealPdfMutations(workDir, join(workDir, 'lo-clean.pdf'));
 
+    const qualOverrideAdapter = createTrustedPdfEvidenceAdapter<{
+      version: string;
+      capabilities: RenderedPdfTextEvidence['capabilities'];
+      pages: readonly PdfEvidencePage[];
+      renderedPdfSha256?: string;
+    }>({
+      name: 'pymupdf',
+      extractRaw(_bytes, o) {
+        return o!;
+      },
+    });
+
     const runCase = (
       id: string,
       expected: 'PASS' | 'FAIL',
@@ -447,25 +483,28 @@ async function main() {
         expectedCode?: string;
         expectedReasons?: readonly string[];
         rejectSplitCantSplitRows?: boolean;
-        overrideEvidence?: (ev: ReturnType<typeof extractPdfTextEvidenceWithMuPdf>) => ReturnType<typeof extractPdfTextEvidenceWithMuPdf>;
+        overrideBindingDigest?: string;
+        overrideDocxBytes?: Uint8Array;
+        overrideEvidence?: (ev: ServerOwnedPdfTextEvidence, pdfBytes: Uint8Array) => ServerOwnedPdfTextEvidence;
       },
     ) => {
       const pdfBytes = new Uint8Array(readFileSync(pdfPath));
       const baseEv = extractPdfTextEvidenceWithMuPdf(pdfBytes);
-      const evidence = opts?.overrideEvidence ? opts.overrideEvidence(baseEv) : baseEv;
+      const evidence = opts?.overrideEvidence ? opts.overrideEvidence(baseEv, pdfBytes) : baseEv;
       const t0 = performance.now();
       try {
         const receipt = verifyRenderedContractCompleteness({
-          filledDocxBytes: ctx.filled.docxBytes,
+          filledDocxBytes: opts?.overrideDocxBytes ?? ctx.filled.docxBytes,
           pin: ctx.pin,
           report: ctx.report,
           renderedPdfBytes: pdfBytes,
           evidence,
           codecs,
           binding: ctx.binding,
-          bindingDigest: ctx.bindingDigest,
+          bindingDigest: opts?.overrideBindingDigest ?? ctx.bindingDigest,
           options: {
             requireRasterVisibility: true,
+            allowedExtractors: [{ name: 'pymupdf' }],
             ...(opts?.rejectSplitCantSplitRows ? { rejectSplitCantSplitRows: true } : {}),
           },
         });
@@ -558,12 +597,72 @@ async function main() {
     runCase('mut_fail_clip_unaware_evidence', 'FAIL', cClean, join(workDir, 'lo-clean.pdf'), {
       expectedCode: 'unsupported_extraction_evidence',
       expectedReasons: ['clip_unaware_extractor'],
-      overrideEvidence: (ev) => ({ ...ev, capabilities: { ...ev.capabilities, clipAware: false } }),
+      overrideEvidence: (ev, pdfBytes) => qualOverrideAdapter.extract(pdfBytes, {
+        version: ev.extractor.version,
+        capabilities: { ...ev.capabilities, clipAware: false },
+        pages: ev.pages,
+      }),
     });
     runCase('mut_fail_pdf_digest_mismatch', 'FAIL', cClean, join(workDir, 'lo-clean.pdf'), {
       expectedCode: 'pdf_digest_mismatch',
       expectedReasons: ['pdf_digest_mismatch'],
-      overrideEvidence: (ev) => ({ ...ev, renderedPdfSha256: '0'.repeat(64) }),
+      overrideEvidence: (ev, pdfBytes) => qualOverrideAdapter.extract(pdfBytes, {
+        version: ev.extractor.version,
+        capabilities: ev.capabilities,
+        pages: ev.pages,
+        renderedPdfSha256: '0'.repeat(64),
+      }),
+    });
+
+    // H1–H4 real-PDF qualification controls
+    runCase('mut_fail_h1_extra_visible_clause', 'FAIL', cClean, join(workDir, 'mut-extra-visible-clause.pdf'), {
+      expectedCode: 'rendered_agreement_pdf_incomplete',
+      expectedReasons: ['unexpected_visible_content'],
+    });
+    runCase('mut_fail_h1_extra_visible_row', 'FAIL', cClean, join(workDir, 'mut-extra-visible-row.pdf'), {
+      expectedCode: 'rendered_agreement_pdf_incomplete',
+      expectedReasons: ['unexpected_visible_content'],
+    });
+    const sdtCtx = (() => {
+      const baseParts = readDocxZip(cClean.filled.docxBytes);
+      const utf8 = new TextDecoder('utf-8');
+      const docXml = utf8.decode(extractZipPart(baseParts.find((p) => p.name === 'word/document.xml')!, codecs));
+      const p5Re = /<w:p>(?:(?!<\/w:p>)[^])*?General sample clause P5 for synthetic fixture testing\.(?:(?!<\/w:p>)[^])*?<\/w:p>/;
+      const mutatedXml = docXml.replace(p5Re, (m) => `<w:sdt><w:sdtContent>${m}</w:sdtContent></w:sdt>`);
+      const sdtBytes = createDocxZip(baseParts.map((p) => ({ name: p.name, content: p.name === 'word/document.xml' ? mutatedXml : extractZipPart(p, codecs) })), codecs);
+      const sdtBinding: OriginalTemplateBindingIdentity = { ...cClean.binding, filledDocxSha256: sha256(sdtBytes) };
+      return {
+        ...cClean,
+        filled: { ...cClean.filled, docxBytes: sdtBytes, sha256: sha256(sdtBytes) },
+        binding: sdtBinding,
+        bindingDigest: originalTemplateBindingDigest(sdtBinding),
+      };
+    })();
+    runCase('mut_fail_h2_body_sdt_structure', 'FAIL', sdtCtx, join(workDir, 'lo-clean.pdf'), {
+      expectedCode: 'rendered_agreement_pdf_unverifiable',
+      expectedReasons: ['unsupported_template_structure'],
+    });
+    runCase('mut_fail_h3_binding_digest_mismatch', 'FAIL', cClean, join(workDir, 'lo-clean.pdf'), {
+      expectedCode: 'docx_digest_mismatch',
+      expectedReasons: ['binding_digest_mismatch'],
+      overrideBindingDigest: 'e'.repeat(64),
+    });
+    runCase('mut_fail_h4_unsealed_caller_evidence', 'FAIL', cClean, join(workDir, 'lo-clean.pdf'), {
+      expectedCode: 'unsupported_extraction_evidence',
+      expectedReasons: ['untrusted_extractor'],
+      overrideEvidence: (ev) => JSON.parse(JSON.stringify(ev)) as ServerOwnedPdfTextEvidence,
+    });
+    runCase('mut_fail_h4_bare_spans_evidence', 'FAIL', cClean, join(workDir, 'lo-clean.pdf'), {
+      expectedCode: 'unsupported_extraction_evidence',
+      expectedReasons: ['malformed_evidence_span'],
+      overrideEvidence: (ev, pdfBytes) => qualOverrideAdapter.extract(pdfBytes, {
+        version: ev.extractor.version,
+        capabilities: ev.capabilities,
+        pages: ev.pages.map((p) => ({
+          ...p,
+          spans: p.spans.map((sp) => ({ text: sp.text, bbox: sp.bbox, fontSizePt: sp.fontSizePt }) as unknown as PdfEvidenceSpan),
+        })),
+      }),
     });
 
     // Direct server Keep refusal check with the real, 100%-complete LibreOffice PDF!
@@ -615,7 +714,7 @@ async function main() {
         docxBase64: Buffer.from(cleanTpl.docxBytes).toString('base64'),
       }));
       const jobId = 'QUAL-KEEP-REFUSAL';
-      ok(call('job.create', { jobId, customerName: 'Jordan & Casey Sample', siteLabel: '742 Evergreen Way, Olympia, WA' }));
+      ok(call('job.create', { jobId, customerName: 'Jordan & Casey Sample', siteLabel: '100 Example Lane, Sampletown' }));
       let rev = ok<{ revision: number }>(call('estimate.start', { jobId, baseRevision: 1, requestId: 'q-start' })).revision;
       rev = ok<{ revision: number }>(call('estimate.set_tax_rate', { jobId, baseRevision: rev, requestId: 'q-tax', taxRateBps: 850 })).revision;
       const estimate = ok<{ rows: Array<{ kind: string; lineId?: string }> }>(call('estimate.read', { jobId }));
@@ -624,7 +723,7 @@ async function main() {
       }
       const acc = ok<{ revision: number }>(call('estimate.accept', { jobId, estimateRevision: rev, requestId: 'q-acc' }));
       const lock = ok<{ packet: { digest: string } }>(call('estimate.lock_status', { jobId }));
-      const keepInputs = { ...baseInputs, 'site.location': '742 Evergreen Way, Olympia, WA', 'allowances.row1.item': 'None', 'allowances.row1.scope': 'N/A', 'allowances.row1.markup': 'N/A' };
+      const keepInputs = { ...baseInputs, 'site.location': '100 Example Lane, Sampletown', 'allowances.row1.item': 'None', 'allowances.row1.scope': 'N/A', 'allowances.row1.markup': 'N/A' };
       const prev = ok<{ originalTemplate: { bindingDigest: string; keepEligible: boolean; pdfVerification: string } }>(call('paper.contract', {
         jobId,
         preview: true,
