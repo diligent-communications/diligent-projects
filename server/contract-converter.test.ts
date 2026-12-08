@@ -2044,3 +2044,33 @@ test('the local converter fetcher reaches only its own route, once, and holds it
     assert.throws(() => createLocalContractConverter(target), /--contract-converter must be/, target);
   }
 });
+
+test('local listener with a container converter it cannot reach: starts, refuses only that preview once, and writes nothing', { timeout: 60_000 }, async (t) => {
+  const ctx = setupAcceptedJob(t, { loadNoticeForm: false });
+  const before = snapshotDataDir(ctx.directory);
+  // No such program exists, so nothing is run: this is the engine-or-CLI outage, through the real entry.
+  const docker = ['Q:', 'no-such-docker-desktop', 'resources', 'bin', 'docker.exe'].join(String.fromCharCode(92));
+  const flags = ['--contract-converter-docker', docker, '--contract-converter-container', 'a1'.repeat(32), '--contract-converter-image', `sha256:${'b2'.repeat(32)}`];
+  const port = await freeLoopbackPort();
+  const listener = launchListener(t, ['--port', String(port), '--data', ctx.directory, ...flags]);
+  assert.match((await listener.outcome as { ready: string }).ready, / contract-converter container$/);
+  const asked = (operation: string, body: Record<string, unknown>) =>
+    fetch(`http://127.0.0.1:${port}/api/operations/${operation}`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ actor, input: body }),
+    }).then(async (res) => ({ status: res.status, answer: (await res.json()) as OperationAnswer }));
+  const input = { jobId: ctx.jobId, preview: true, templateId: 'sample-remodel-contract-v1', templateInputs: ctx.explicitInputs, cancellationNoticeApplies: false };
+
+  const down = await asked('paper.contract', input);
+  assert.equal(down.status, 503);
+  const error = refused(down.answer, 'contract_converter_unavailable', 503);
+  assert.equal(error.details?.reason, 'docker_unavailable');
+  assert.doesNotMatch(JSON.stringify(down.answer), /no-such-docker|npipe|bytesBase64/);
+  assert.equal((await asked('paper.contract', { jobId: ctx.jobId, preview: true })).status, 200, 'Standard documents are unaffected');
+  assert.equal((await asked('job.read', { jobId: ctx.jobId })).status, 200);
+  assert.deepEqual(snapshotDataDir(ctx.directory), before);
+
+  const both = launchListener(t, ['--port', String(await freeLoopbackPort()), '--data', ctx.directory, ...flags, '--contract-converter', 'http://127.0.0.1:24700']);
+  const refusedStart = await both.exited;
+  assert.equal(refusedStart.code, 1);
+  assert.match(refusedStart.stderr, /Name one converter/);
+});
