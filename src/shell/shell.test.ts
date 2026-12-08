@@ -183,6 +183,27 @@ test("the estimate's save state is a footer item: saved, saving, waiting, two ve
   assert.match(unsaved.detail, /Not saved yet/);
 });
 
+test('a hosted estimate draft stored on the device waits for a connection instead of claiming to be saving', () => {
+  const pending = { opId: 'o', snapshot: record({}).snapshot, submitted: false };
+  const awaiting = (overrides: Partial<LocalRecord>) => estimateStatus(record(overrides), false, true, undefined, false, undefined, true);
+
+  const waiting = awaiting({ saveState: 'local', pending });
+  assert.deepEqual([waiting.short, waiting.tone, waiting.state], ['Waiting to send', 'attention', 'local']);
+  assert.equal(waiting.detail, 'Draft. Saved in this browser. Waiting for a connection to sync your changes.');
+  assert.doesNotMatch(waiting.detail, /workspace|local API/);
+
+  // A send that already failed reads the same way while the connection is still gone.
+  assert.equal(awaiting({ saveState: 'offline', syncError: 'unreachable', pending }).detail, waiting.detail);
+
+  assert.equal(awaiting({ saveState: 'local', pending, stored: false }).short, 'Saving', 'a write still reaching this device is saving');
+  assert.equal(awaiting({}).short, 'Saved', 'nothing unsent stays saved');
+  assert.equal(awaiting({ saveState: 'conflict', pending, conflict: { serverRevision: 7, serverSnapshot: record({}).snapshot } }).short, 'Two versions');
+  assert.equal(awaiting({ saveState: 'offline', syncError: 'auth_required', pending }).short, 'Sign in needed');
+  assert.equal(awaiting({ saveState: 'offline', syncError: 'forbidden', pending }).short, 'Access refused');
+  assert.equal(awaiting({ saveState: 'local', pending, browserSaveError: true }).short, 'Not saved');
+  assert.doesNotMatch(awaiting({ saveState: 'offline', syncError: 'rejected', pending }).detail, /Waiting for a connection/, 'a refused save is not a connection wait');
+});
+
 test("the schedule's save state is a footer item, with Check now while a save is not confirmed", () => {
   const base = { jobId, document: {} as LocalSchedule['document'], baseRevision: 2, pending: null, conflict: null, retryScheduled: false, refusal: null } as const;
   const words = (saveState: LocalSchedule['saveState']) => {

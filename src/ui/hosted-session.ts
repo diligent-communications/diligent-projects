@@ -686,6 +686,11 @@ export function isHostedOffline(status: HostedRuntimeStatus = runtimeStatus): bo
   return typeof navigator !== 'undefined' && navigator.onLine === false;
 }
 
+/** True while a hosted copy has no connection to send over: not yet verified, or the browser reports none. */
+export function isHostedAwaitingConnection(status: HostedRuntimeStatus = runtimeStatus): boolean {
+  return status.kind === 'active' && (status.mode === 'offline' || isHostedOffline(status));
+}
+
 export function isHostedAuthRequired(status: HostedRuntimeStatus = runtimeStatus): boolean {
   return status.kind === 'auth_required';
 }

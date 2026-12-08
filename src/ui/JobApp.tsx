@@ -39,7 +39,7 @@ import { areaTitle } from '../shell/nav';
 import { jobHref, routeFromHash, type JobRoute, type Route } from '../shell/routes';
 import { estimateStatus, removeStatusItem, setStatusItem } from '../shell/status';
 import { isHostedOffline, isHostedSyncPaused, subscribeHostedResume } from './hosted-session';
-import { useHostedRuntimeStatus, useHostedSessionActions } from './HostedAuthGate';
+import { useHostedAwaitingConnection, useHostedRuntimeStatus, useHostedSessionActions } from './HostedAuthGate';
 
 
 export function estimateLockFooterLabel(estimateLock: { locked: boolean; billingHeld?: boolean } | null | undefined): string {
@@ -288,9 +288,10 @@ export function JobApp() {
 
 function UnsentJobStatus({ record }: { record: LocalRecord }) {
   const key = `job-list:${record.snapshot.jobId}`;
+  const awaitingConnection = useHostedAwaitingConnection();
   useEffect(() => {
-    setStatusItem({ ...estimateStatus(record, false, false), key, name: record.snapshot.jobId });
-  }, [key, record]);
+    setStatusItem({ ...estimateStatus(record, false, false, undefined, false, undefined, awaitingConnection), key, name: record.snapshot.jobId });
+  }, [key, record, awaitingConnection]);
   useEffect(() => () => removeStatusItem(key), [key]);
   return null;
 }
@@ -311,6 +312,7 @@ function JobWorkspace({ jobId, route, jobCount, jobStage, jobContractStage, init
   const hostedRuntime = useHostedRuntimeStatus();
   const hostedActions = useHostedSessionActions();
   const hostedPaused = isHostedSyncPaused(hostedRuntime);
+  const awaitingConnection = useHostedAwaitingConnection();
   const [drawsStanding, setDrawsStanding] = useState<DrawsStanding | null>(null);
   const [drawsReads, setDrawsReads] = useState(0);
   const screen = route?.name;
@@ -822,7 +824,7 @@ function JobWorkspace({ jobId, route, jobCount, jobStage, jobContractStage, init
     const hostedAuthAction = hostedRuntime.kind === 'auth_required'
       ? { label: 'Sign in with Cloudflare Access', run: () => void hostedActions.reenter() }
       : undefined;
-    const status = estimateStatus(record, !jobPage && unsavedEdit, onEstimateScreen, retrySync, jobPage, hostedAuthAction);
+    const status = estimateStatus(record, !jobPage && unsavedEdit, onEstimateScreen, retrySync, jobPage, hostedAuthAction, awaitingConnection);
     setStatusItem(onEstimateScreen && hasEstimate
       ? { ...status, short: `${lockLabel} · ${status.short}`, detail: `${lockLabel}. ${status.detail}` }
       : status);
