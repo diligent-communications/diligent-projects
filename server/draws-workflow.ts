@@ -7,7 +7,14 @@
  */
 import type { BillingSettings } from '../src/billing/model.ts';
 import { wordingField } from '../src/billing/wording-fields.ts';
-import { proposalPaper, proposalPaperReadiness, type ProposalPaperDocument } from '../src/documents/proposal-paper.ts';
+import {
+  proposalAllowanceDisclosureFromWording,
+  proposalAllowanceDisclosurePaperId,
+  proposalPaper,
+  proposalPaperReadiness,
+  type ProposalAllowanceDisclosureInput,
+  type ProposalPaperDocument,
+} from '../src/documents/proposal-paper.ts';
 import { applyDrawCommand, drawCommandTypes, parseDrawCommand, type DrawCommand, type DrawCommandType } from '../src/draws/commands.ts';
 import { findChangeOrder } from '../src/draws/change-orders.ts';
 import {
@@ -766,6 +773,24 @@ export function checkAcceptWording(wording: WordingDatabaseView): void {
   }
 }
 
+/**
+ * Resolve versioned proposal allowance disclosure provenance for acceptance.
+ * Refuses sample `proposal.allowance_disclosure` wording when the accepted packet carries allowances;
+ * returns null when no allowances are present or no disclosure wording is loaded (preserving legacy v1 behavior
+ * and explicit unconfigured hosted defaults).
+ */
+export function checkAcceptAllowanceDisclosure(
+  wording: WordingDatabaseView,
+  hasAllowances: boolean,
+): ProposalAllowanceDisclosureInput | null {
+  if (!hasAllowances) return null;
+  const allowanceWording = wording.papers[proposalAllowanceDisclosurePaperId];
+  if (allowanceWording?.sample) {
+    throw new DrawsRefusal('wording_is_sample', undefined, { paper: proposalAllowanceDisclosurePaperId });
+  }
+  return proposalAllowanceDisclosureFromWording(allowanceWording);
+}
+
 export function freezeAcceptedEstimatePacket(
   job: StoredJob,
   book: DrawBook,
@@ -1197,7 +1222,8 @@ export function buildAcceptEstimatePlan(
   const book = existing && current ? mergeAcceptedBook({ ...existing, book: current }, effective, previousNames, prices, priorPrices) : effective;
   const acceptance = { kind: 'accepted' as const, estimateRevision: job.revision, actor: operationContext.actor, at: acceptedAt };
   const acceptedPackets = previousBook?.acceptedPackets ?? [];
-  checkAcceptWording(ports.settings.readWording(operationContext.store, acceptedAt));
+  const wording = ports.settings.readWording(operationContext.store, acceptedAt);
+  checkAcceptWording(wording);
   const settings = ports.settings.readSettings(operationContext.store, acceptedAt);
 
   let unchanged = previousPacket === null
@@ -1233,7 +1259,11 @@ export function buildAcceptEstimatePlan(
   const acceptedJob = existing ? ownerAcceptanceJob(operationContext.store, job, existing, ownerAdjustmentCount) : job;
   const frozenPacket = freezeAcceptedEstimatePacket(acceptedJob, book, settings, acceptedAt, datedSchedule, businessDate);
   const proposalSource: Packet = { ...frozenPacket, contract: null };
-  const readiness = proposalPaperReadiness({ packet: proposalSource });
+  const allowanceDisclosure = checkAcceptAllowanceDisclosure(wording, Boolean(frozenPacket.allowances?.length));
+  const readiness = proposalPaperReadiness({
+    packet: proposalSource,
+    ...(allowanceDisclosure ? { allowanceDisclosure } : {}),
+  });
   if (!readiness.acceptable) {
     const emptyRegularItems = frozenPacket.categories?.flatMap((category) =>
       category.items.filter((item) => !item.allowance && (item.incomplete || item.pricedTotalCents === null)),
@@ -1257,6 +1287,7 @@ export function buildAcceptEstimatePlan(
     date: businessDate(acceptedAt),
     mode: 'accepted',
     requireAcceptedReady: true,
+    ...(allowanceDisclosure ? { allowanceDisclosure } : {}),
   });
 
   return {

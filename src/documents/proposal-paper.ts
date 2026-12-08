@@ -1,12 +1,15 @@
 import { businessLetterhead, type Business, type BusinessLetterhead } from '../billing/model.ts';
+import { sampleWordingNotice, wordingField } from '../billing/wording-fields.ts';
 import { formatMoney } from '../draws/model.ts';
 import { sha256Hex } from '../draws/packet.ts';
 import type { jsPDF } from 'jspdf';
 import type { Packet, PacketAllowance } from '../jobs/packet.ts';
+import { canonicalJson } from '../jobs/revision.ts';
 import { paperFallbackFaces, paperTextHelpers, type PaperCommand } from './paper-frame.ts';
 import type { PaperIdentity, PaperLayout, PaperLogo } from './paper.ts';
 import type { PaperFallbackFont, PaperTextMode } from './paper-text.ts';
 import { renderPaperFrame } from './render-paper.ts';
+import type { PaperEntry } from './wording.ts';
 
 export const proposalPaperLayout = { name: 'proposal-condensed', version: 1 } as const satisfies PaperLayout;
 
@@ -44,6 +47,125 @@ const contentEnd = footerRuleY - 14; // 748 pt
 
 const ALLOWANCE_NOTE =
   'Allowance amounts shown repeat the budgets already included in Specifications. Actual cost differences are billed or credited at selection.';
+export const legacyAllowanceNoteV1 = ALLOWANCE_NOTE;
+export const proposalAllowanceDisclosurePaperId = 'proposal.allowance_disclosure' as const;
+const allowanceDisclosureLimit = 2_000;
+const hex64 = /^[0-9a-f]{64}$/;
+
+export type ProposalAllowanceDisclosureInput = {
+  /** Versioned disclosure slot (v2 = private approved wording loaded from wording-store/v1). */
+  version: 2;
+  paper: typeof proposalAllowanceDisclosurePaperId;
+  /** Trimmed approved disclosure text. */
+  body: string;
+  /** Canonical SHA-256 of `{ body }` for immutable text integrity verification. */
+  sha256: string;
+  /** Wording-store `PaperEntry.sha256` tying back to loaded wording provenance. */
+  wordingSha256: string;
+  source: string;
+  loadedAt: string;
+  sample?: boolean;
+};
+
+export type ProposalAllowanceDisclosureProvenance = {
+  version: 2;
+  paper: typeof proposalAllowanceDisclosurePaperId;
+  sha256: string;
+  wordingSha256: string;
+  source: string;
+  loadedAt: string;
+  sample?: true;
+};
+
+/** Compute the canonical digest of trimmed proposal allowance disclosure text. */
+export function proposalAllowanceDisclosureDigest(body: string): string {
+  return sha256Hex(canonicalJson({ body }));
+}
+
+/** Build a versioned v2 allowance disclosure input from a loaded `proposal.allowance_disclosure` wording entry. */
+export function proposalAllowanceDisclosureFromWording(
+  entry: Pick<PaperEntry, 'slots' | 'sha256' | 'source' | 'loadedAt' | 'sample'> | null | undefined,
+): ProposalAllowanceDisclosureInput | null {
+  if (!entry) return null;
+  const body = trimAsciiBlock(entry.slots.body);
+  if (!body) return null;
+  return {
+    version: 2,
+    paper: proposalAllowanceDisclosurePaperId,
+    body,
+    sha256: proposalAllowanceDisclosureDigest(body),
+    wordingSha256: entry.sha256,
+    source: entry.source,
+    loadedAt: entry.loadedAt,
+    ...(entry.sample ? { sample: true } : {}),
+  };
+}
+
+/**
+ * Validate a versioned v2 allowance disclosure stored on a `ProposalPaperDocument` and reconstruct
+ * its canonical `ProposalAllowanceDisclosureInput`. Throws on malformed provenance, digest mismatch,
+ * or disallowed field marks.
+ */
+export function validateProposalAllowanceDisclosure(
+  note: string,
+  disclosure: unknown,
+): ProposalAllowanceDisclosureInput {
+  if (!disclosure || typeof disclosure !== 'object' || Array.isArray(disclosure)) {
+    throw new Error('Proposal allowance disclosure metadata is invalid.');
+  }
+  const record = disclosure as Record<string, unknown>;
+  if (record.version !== 2) {
+    throw new Error(`Unsupported proposal allowance disclosure version (${String(record.version)}).`);
+  }
+  if (record.paper !== proposalAllowanceDisclosurePaperId) {
+    throw new Error(`Unexpected proposal allowance disclosure paper ID (${String(record.paper)}).`);
+  }
+  if (typeof record.sha256 !== 'string' || !hex64.test(record.sha256)) {
+    throw new Error('Proposal allowance disclosure sha256 is invalid.');
+  }
+  if (typeof record.wordingSha256 !== 'string' || !hex64.test(record.wordingSha256)) {
+    throw new Error('Proposal allowance disclosure wordingSha256 is invalid.');
+  }
+  if (typeof record.source !== 'string' || !record.source.trim() || record.source.length > 200) {
+    throw new Error('Proposal allowance disclosure provenance source is invalid.');
+  }
+  if (typeof record.loadedAt !== 'string' || !record.loadedAt.trim()) {
+    throw new Error('Proposal allowance disclosure provenance loadedAt is invalid.');
+  }
+  if (record.sample !== undefined && record.sample !== true) {
+    throw new Error('Proposal allowance disclosure sample flag is invalid.');
+  }
+  const sample = record.sample === true;
+  let body = note;
+  if (sample) {
+    const prefix = `${sampleWordingNotice}\n\n`;
+    if (!note.startsWith(prefix)) {
+      throw new Error('Sample proposal allowance disclosure is missing its sample notice.');
+    }
+    body = note.slice(prefix.length);
+  }
+  const trimmed = trimAsciiBlock(body);
+  if (!trimmed || trimmed !== body || trimmed.length > allowanceDisclosureLimit) {
+    throw new Error('Proposal allowance disclosure text is empty or exceeds its length limit.');
+  }
+  if (trimmed.search(wordingField) !== -1) {
+    throw new Error('Proposal allowance disclosure text cannot contain {field} marks.');
+  }
+  if (proposalAllowanceDisclosureDigest(trimmed) !== record.sha256) {
+    throw new Error('Proposal allowance disclosure text does not match its immutable SHA-256 digest.');
+  }
+  return {
+    version: 2,
+    paper: proposalAllowanceDisclosurePaperId,
+    body: trimmed,
+    sha256: record.sha256,
+    wordingSha256: record.wordingSha256,
+    source: record.source,
+    loadedAt: record.loadedAt,
+    ...(sample ? { sample: true } : {}),
+  };
+}
+
 const CUSTOMER_FURNISHED_INTRO =
   'Supply not included. Customer provides these items; quantities and selections to agree. Installation only as listed in the priced scope.';
 const SCHEDULE_DISCLAIMER =
@@ -63,6 +185,11 @@ export type ProposalPaperInput = {
   mode?: 'working' | 'accepted';
   /** When true, throws if the proposal is preliminary or incomplete and cannot be accepted. */
   requireAcceptedReady?: boolean;
+  /**
+   * Optional versioned v2 allowance disclosure loaded from private wording (`proposal.allowance_disclosure`).
+   * Omit for legacy v1 proposals so prior accepted proposals regenerate byte-for-byte identically.
+   */
+  allowanceDisclosure?: ProposalAllowanceDisclosureInput | null;
 };
 
 export type ProposalPaperReadiness = {
@@ -156,6 +283,8 @@ export type ProposalPaperModel = {
   allowances: {
     rows: readonly ProposalAllowanceRow[];
     note: string;
+    /** Present only on versioned v2 allowance disclosure proposals; omitted on legacy v1 proposals. */
+    disclosure?: ProposalAllowanceDisclosureProvenance;
   } | null;
   exclusions: readonly ProposalAmountTextRow[];
   customerFurnished: {
@@ -451,10 +580,14 @@ function analyzeProposalPricing(packet: Packet): AnalyzedProposalPricing {
 
 export function proposalPaperReadiness(input: ProposalPaperInput): ProposalPaperReadiness {
   const analysis = analyzeProposalPricing(input.packet);
+  const issues = [...analysis.issues];
+  if (input.packet.allowances?.length && input.allowanceDisclosure?.sample) {
+    issues.push('Proposal allowance disclosure uses sample wording and cannot be accepted.');
+  }
   return {
     preliminary: analysis.preliminary,
-    acceptable: !analysis.preliminary && analysis.issues.length === 0,
-    issues: analysis.issues,
+    acceptable: !analysis.preliminary && issues.length === 0,
+    issues,
   };
 }
 
@@ -524,24 +657,56 @@ function buildSchedule(packet: Packet): ProposalScheduleModel | null {
   return null;
 }
 
-function buildAllowances(allowances: readonly PacketAllowance[] | undefined): ProposalPaperModel['allowances'] {
+function buildAllowances(
+  allowances: readonly PacketAllowance[] | undefined,
+  allowanceDisclosure?: ProposalAllowanceDisclosureInput | null,
+): ProposalPaperModel['allowances'] {
   if (!allowances?.length) return null;
-  return {
-    rows: allowances.map((allowance) => {
-      const pending = allowance.incomplete || allowance.budgetCents === null;
-      if (allowance.budgetCents !== null) {
-        assertWholeCents(allowance.budgetCents, `Allowance "${allowance.name}" budget`);
-      }
-      return {
-        code: trimAscii(allowance.code),
-        name: trimAscii(allowance.name),
-        amount: pending ? 'Price pending' : formatMoney(allowance.budgetCents!),
-        budgetCents: pending ? null : allowance.budgetCents,
-        pending,
-      };
-    }),
-    note: ALLOWANCE_NOTE,
+  const rows = allowances.map((allowance) => {
+    const pending = allowance.incomplete || allowance.budgetCents === null;
+    if (allowance.budgetCents !== null) {
+      assertWholeCents(allowance.budgetCents, `Allowance "${allowance.name}" budget`);
+    }
+    return {
+      code: trimAscii(allowance.code),
+      name: trimAscii(allowance.name),
+      amount: pending ? 'Price pending' : formatMoney(allowance.budgetCents!),
+      budgetCents: pending ? null : allowance.budgetCents,
+      pending,
+    };
+  });
+  if (!allowanceDisclosure) {
+    return { rows, note: ALLOWANCE_NOTE };
+  }
+  const trimmedBody = trimAsciiBlock(allowanceDisclosure.body);
+  if (
+    allowanceDisclosure.version !== 2
+    || allowanceDisclosure.paper !== proposalAllowanceDisclosurePaperId
+    || !trimmedBody
+    || trimmedBody.length > allowanceDisclosureLimit
+    || trimmedBody.search(wordingField) !== -1
+    || !hex64.test(allowanceDisclosure.sha256)
+    || !hex64.test(allowanceDisclosure.wordingSha256)
+    || !allowanceDisclosure.source.trim()
+    || !allowanceDisclosure.loadedAt.trim()
+  ) {
+    throw new Error('Proposal allowance disclosure metadata or text is invalid.');
+  }
+  if (proposalAllowanceDisclosureDigest(trimmedBody) !== allowanceDisclosure.sha256) {
+    throw new Error('Proposal allowance disclosure text does not match its SHA-256 digest.');
+  }
+  const sample = allowanceDisclosure.sample === true;
+  const note = sample ? `${sampleWordingNotice}\n\n${trimmedBody}` : trimmedBody;
+  const disclosure: ProposalAllowanceDisclosureProvenance = {
+    version: 2,
+    paper: proposalAllowanceDisclosurePaperId,
+    sha256: allowanceDisclosure.sha256,
+    wordingSha256: allowanceDisclosure.wordingSha256,
+    source: allowanceDisclosure.source,
+    loadedAt: allowanceDisclosure.loadedAt,
+    ...(sample ? { sample: true } : {}),
   };
+  return { rows, note, disclosure };
 }
 
 function buildAmountRows(rows: readonly { text: string; costCents: number | null }[], label: string): ProposalAmountTextRow[] {
@@ -615,6 +780,9 @@ export function proposalPaper(input: ProposalPaperInput): ProposalPaperDocument 
   if ((input.requireAcceptedReady || input.mode === 'accepted') && pricing.hasMissingTaxForTaxable) {
     throw new Error(`Proposal is not ready for acceptance: ${pricing.issues.join(' ')}`);
   }
+  if ((input.requireAcceptedReady || input.mode === 'accepted') && packet.allowances?.length && input.allowanceDisclosure?.sample) {
+    throw new Error('Proposal allowance disclosure uses sample wording and cannot be accepted.');
+  }
   if (input.requireAcceptedReady && !acceptable) {
     throw new Error(`Proposal is not ready for acceptance: ${pricing.issues.join(' ')}`);
   }
@@ -628,7 +796,7 @@ export function proposalPaper(input: ProposalPaperInput): ProposalPaperDocument 
   const overview = packet.overview ? trimAsciiBlock(packet.overview) || null : null;
   const specifications = buildSpecifications(packet, pricing);
   const schedule = buildSchedule(packet);
-  const allowances = buildAllowances(packet.allowances);
+  const allowances = buildAllowances(packet.allowances, input.allowanceDisclosure);
   const exclusions = buildAmountRows(packet.exclusions, 'Exclusion');
   const customerFurnishedRows = (packet.customerFurnished ?? []).map((row) => trimAsciiBlock(row.text)).filter(Boolean);
   const customerFurnished = customerFurnishedRows.length
@@ -1050,11 +1218,15 @@ export function frameProposalPaper(
       commands.push(text(row.amount, rightTextX, y + 10, fit(row.amount, amountReserved - 4, 10, 'plain', 'allowance amount'), 'plain', 'dark', true));
       y += rowHeight;
     }
-    const noteLines = wrap(model.allowances.note, span - 10, 10, 'plain', 'allowance note');
-    ensureSpace(noteLines.length * bodyLeading + 6);
-    for (const line of noteLines) {
-      commands.push(text(line, leftX, y + 10, 10, 'plain', 'dark'));
-      y += bodyLeading;
+    const noteParagraphs = model.allowances.note.split(/\r?\n[ \t]*\r?\n/).filter((part) => trimAsciiBlock(part).length > 0);
+    for (const [pIndex, paragraph] of noteParagraphs.entries()) {
+      if (pIndex > 0 && y > header.startY) y += 4;
+      const noteLines = wrap(trimAsciiBlock(paragraph), span - 10, 10, 'plain', 'allowance note');
+      ensureSpace(noteLines.length * bodyLeading + 6);
+      for (const line of noteLines) {
+        commands.push(text(line, leftX, y + 10, 10, 'plain', 'dark'));
+        y += bodyLeading;
+      }
     }
     y += 6;
   }

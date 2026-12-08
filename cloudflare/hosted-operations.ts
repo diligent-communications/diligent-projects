@@ -28,7 +28,6 @@ import { paperFallbackFaces } from '../src/documents/paper-frame.ts';
 import { UnsupportedPaperText } from '../src/documents/paper-text.ts';
 import {
   frameProposalPaper,
-  proposalPaper,
   proposalPaperFileName,
   proposalPaperIdentity,
   proposalTextMode,
@@ -70,7 +69,7 @@ import {
 } from '../server/hosted-reads.ts';
 import { hashBytes, type JobStore } from '../server/job-store-types.ts';
 import { createJobWorkflow } from '../server/job-workflow.ts';
-import { acceptedPacketByDigest, createPaperDrawOperation, createPaperEstimateOperation } from '../server/paper-read-workflow.ts';
+import { acceptedPacketByDigest, buildWorkingProposalPaper, createPaperDrawOperation, createPaperEstimateOperation } from '../server/paper-read-workflow.ts';
 import { bytesToBase64, previewDigest, renderProposalPaperFile } from '../server/paper-render.ts';
 import {
   ownValue,
@@ -587,6 +586,7 @@ export function createHostedCatalog(portOverrides?: Partial<HostedRuntimePorts>)
         drawsFor: drawsStoreFor,
         keptProposals: keptProposalsPort,
         paperProfile,
+        readWording: readOnlySettingsPort.readWording,
         fonts: activeFonts,
         resolvePreviewRead: (context, input, options) => estimate.resolvePreviewRead(context, input, options),
       }),
@@ -1015,13 +1015,10 @@ export function createHostedCatalog(portOverrides?: Partial<HostedRuntimePorts>)
             }
           } else {
             const { business, logo } = paperProfile(store);
-            const paper = proposalPaper({
-              packet: resolved.packet,
-              business,
-              logo,
-              date: today(),
-              mode: 'working',
-            });
+            const wording = resolved.packet.allowances?.length
+              ? readOnlySettingsPort.readWording()
+              : undefined;
+            const paper = buildWorkingProposalPaper(resolved.packet, business, logo, today(), wording);
             let neededFaces;
             try {
               const framed = frameProposalPaper(paper, proposalTextMode(paper));

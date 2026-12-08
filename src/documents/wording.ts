@@ -14,6 +14,7 @@ export const papers = {
   'contract.customer_notice': { title: 'Notice to Customer', limits: waiverSlots, fields: contractFields },
   'draw.authorization': { title: 'Draw authorization', limits: { body: 400 }, fields: [] },
   'change_order.authorization': { title: 'Change order authorization', limits: { body: 400 }, fields: [] },
+  'proposal.allowance_disclosure': { title: 'Proposal allowance disclosure', limits: { body: 2_000 }, fields: [] },
 } as const;
 
 export type PaperId = keyof typeof papers;
@@ -94,7 +95,7 @@ export function readWordingPack(value: unknown): WordingPack {
       const limit = Object.hasOwn(limits, key) ? limits[key as Slot]! : undefined;
       if (limit === undefined) invalid(path, 'is not a slot for this paper');
       if (typeof text !== 'string' || text.length > limit) invalid(path, `must be text at most ${limit} characters long`);
-      if ((id === 'draw.authorization' || id === 'change_order.authorization') && text.search(wordingField) !== -1) {
+      if ((id === 'draw.authorization' || id === 'change_order.authorization' || id === 'proposal.allowance_disclosure') && text.search(wordingField) !== -1) {
         invalid(path, 'cannot contain {field} marks');
       }
       const code = id.startsWith('contract.') ? 'contract_text_invalid' : 'waiver_text_invalid';

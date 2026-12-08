@@ -39,9 +39,17 @@ import {
   frameProposalPaper,
   proposalPaper,
   proposalPaperLayout,
+  validateProposalAllowanceDisclosure,
+  type ProposalAllowanceDisclosureInput,
   type ProposalPaperDocument,
 } from './proposal-paper.ts';
-import { renderPaperFrame, type ReadApprovedForm } from './render-paper.ts';
+import type {
+  OriginalTemplateBindingIdentity,
+  OriginalTemplateProofOptions,
+  OriginalTemplateReconciliation,
+  TemplateReadinessReport,
+} from './original-contract-template.ts';
+import { renderPaperFrame, type ReadApprovedForm, type ReadOriginalContractPdf } from './render-paper.ts';
 import { papers as wordingPapers } from './wording.ts';
 
 export const contractPacketLayout = { name: 'contract-composed', version: 1 } as const;
@@ -126,8 +134,48 @@ export type ContractPacketInput = {
    * the construction defect notice with only its designated fields filled, in place of the typed notice section.
    */
   noticeForm?: ApprovedFormState;
+  /**
+   * Optional original-template contract working preview metadata.
+   * Manually supplied PDFs remain unverified working previews only and cannot be kept until a trusted renderer proves correspondence.
+   * `filledDocxSha256` and `bindingDigest` are null until all required non-signing places and checks pass.
+   */
+  originalTemplate?: {
+    templateId: string;
+    title: string;
+    templateSha256: string;
+    pinDigest: string;
+    filledDocxSha256: string | null;
+    bindingDigest: string | null;
+    binding: OriginalTemplateBindingIdentity | null;
+    renderedPdfSha256: string | null;
+    pdfVerification: 'none' | 'unverified_working_preview';
+    pageCount: number;
+    report: TemplateReadinessReport;
+  };
+  /**
+   * Optional approved (non-sample) `proposal.allowance_disclosure` wording entries (current + historical from wording store).
+   * When provided and the kept accepted proposal carries a versioned v2 allowance disclosure, composition verifies exact provenance.
+   */
+  approvedAllowanceDisclosures?: readonly ProposalAllowanceDisclosureInput[];
   /** When true, throws ContractCompositionError('contract_not_ready') if required wording or setup is missing or sample. */
   requireCustomerReady?: boolean;
+};
+
+/** Metadata for an original-template contract working preview alongside the composed packet. */
+export type OriginalContractTemplateFill = {
+  templateId: string;
+  title: string;
+  templateSha256: string;
+  pinDigest: string;
+  filledDocxSha256: string | null;
+  bindingDigest: string | null;
+  renderedPdfSha256: string | null;
+  pdfVerification: 'none' | 'unverified_working_preview';
+  pageCount: number;
+  entries: Record<string, string>;
+  signingBlanks: readonly { loc: string; key: string; scope: 'signature_or_initials' | 'untouched_section' }[];
+  reconciliation: OriginalTemplateReconciliation;
+  proofOptions: Required<OriginalTemplateProofOptions>;
 };
 
 export type ContractPacketDocument = {
@@ -149,7 +197,7 @@ export type ContractPacketDocument = {
     /** Verified kept proposal paper reference when composed from kept proposal custody. */
     proposalPaper?: KeptDrawPaper;
   };
-  /** Approved contract sections (cover, terms and signatures, construction defect notice, Notice to Customer). */
+  /** Approved contract sections (cover, terms and signatures, construction defect notice, Notice to Customer; or defect notice only when originalTemplate is used). */
   contract: PaperDescription;
   /** Immutable frozen Condensed proposal preview representation appended behind the notices. */
   proposal: ProposalPaperDocument;
@@ -158,6 +206,11 @@ export type ContractPacketDocument = {
    * into its designated fields. Absent on contracts kept before the original was supported.
    */
   noticeForm?: NoticeFormFill;
+  /**
+   * Frozen original-template contract metadata and reconciliation when assembled from an owner-supplied original
+   * template. Absent on standard composed contracts.
+   */
+  originalTemplate?: OriginalContractTemplateFill;
 };
 
 const mediumDate = new Intl.DateTimeFormat('en-US', { dateStyle: 'medium', timeZone: 'UTC' });
@@ -316,6 +369,7 @@ function resolveAndVerifyProposal(
   packet: AcceptedContractPacket,
   proposal: ProposalPaperDocument | null | undefined,
   explicitAcceptedDate?: string,
+  approvedAllowanceDisclosures?: readonly ProposalAllowanceDisclosureInput[],
 ): { acceptedDate: string; proposal: ProposalPaperDocument } {
   if (!proposal) {
     throw new ContractCompositionError('proposal_missing', 'A verified kept accepted proposal preview is required to compose the contract.');
@@ -396,6 +450,48 @@ function resolveAndVerifyProposal(
     );
   }
 
+  // Validate versioned allowance disclosure provenance separately from legacy v1 accepted proposals.
+  // Legacy v1 proposals omit `model.allowances.disclosure` and continue validating against v1 bytes/text unchanged.
+  let verifiedAllowanceDisclosure: ProposalAllowanceDisclosureInput | undefined;
+  const keptAllowances = proposal.model.allowances;
+  if (keptAllowances && keptAllowances.disclosure !== undefined) {
+    let parsedDisclosure: ProposalAllowanceDisclosureInput;
+    try {
+      parsedDisclosure = validateProposalAllowanceDisclosure(keptAllowances.note, keptAllowances.disclosure);
+    } catch (error) {
+      throw new ContractCompositionError(
+        'proposal_damaged',
+        error instanceof Error ? error.message : 'Kept accepted proposal allowance disclosure is damaged.',
+      );
+    }
+    if (parsedDisclosure.sample) {
+      throw new ContractCompositionError(
+        'wording_invalid',
+        'Kept accepted proposal carries sample allowance disclosure wording and cannot be composed.',
+      );
+    }
+    if (approvedAllowanceDisclosures !== undefined) {
+      const matched = approvedAllowanceDisclosures.some((candidate) => (
+        !candidate.sample
+        && candidate.version === parsedDisclosure.version
+        && candidate.paper === parsedDisclosure.paper
+        && candidate.sha256 === parsedDisclosure.sha256
+        && candidate.wordingSha256 === parsedDisclosure.wordingSha256
+        && candidate.body === parsedDisclosure.body
+        && candidate.source === parsedDisclosure.source
+        && candidate.loadedAt === parsedDisclosure.loadedAt
+      ));
+      if (!matched) {
+        throw new ContractCompositionError(
+          'proposal_mismatch',
+          'Kept accepted proposal allowance disclosure does not match any approved wording provenance.',
+          { sha256: parsedDisclosure.sha256, wordingSha256: parsedDisclosure.wordingSha256 },
+        );
+      }
+    }
+    verifiedAllowanceDisclosure = parsedDisclosure;
+  }
+
   // Rebuild the canonical Condensed proposal from the frozen packet and verify exact model equality.
   let expectedProposal: ProposalPaperDocument;
   try {
@@ -407,6 +503,7 @@ function resolveAndVerifyProposal(
       date: resolvedAcceptedDate,
       mode: 'accepted',
       requireAcceptedReady: true,
+      ...(verifiedAllowanceDisclosure ? { allowanceDisclosure: verifiedAllowanceDisclosure } : {}),
     });
   } catch (error) {
     throw new ContractCompositionError(
@@ -672,7 +769,13 @@ function prepareContractInput(input: ContractPacketInput): {
   contractInput: ContractPaperInput;
 } {
   const packet = verifyAcceptedSource(input.accepted);
-  const { acceptedDate, proposal } = resolveAndVerifyProposal(input.accepted, packet, input.proposal, input.acceptedDate);
+  const { acceptedDate, proposal } = resolveAndVerifyProposal(
+    input.accepted,
+    packet,
+    input.proposal,
+    input.acceptedDate,
+    input.approvedAllowanceDisclosures,
+  );
   const proposalPaperRef = validateProposalPaperReference(input.proposalPaper);
   const pricing = buildVerifiedPricing(packet);
 
@@ -756,19 +859,48 @@ function prepareContractInput(input: ContractPacketInput): {
   return { packet, proposal, ...(proposalPaperRef ? { proposalPaper: proposalPaperRef } : {}), acceptedDate, pricing, contractInput };
 }
 
+function combineOriginalTemplateReadiness(
+  base: ContractPaperReadiness,
+  original: NonNullable<ContractPacketInput['originalTemplate']>,
+): ContractPaperReadiness {
+  // Original-template packets supply their own agreement & terms; only notice/registration/template checks apply.
+  const filteredBase = base.issues.filter((issue) => !issue.startsWith('Contract terms '));
+  const merged = [...original.report.issues];
+  for (const issue of filteredBase) {
+    if (!merged.includes(issue)) merged.push(issue);
+  }
+  // Fail closed: no trusted DOCX-to-PDF renderer exists in this slice, so manually supplied PDFs remain unverified working previews only.
+  merged.push(
+    original.renderedPdfSha256
+      ? 'Original-template Keep is unavailable in this build: the attached PDF is an unverified working preview only and cannot prove correspondence to the filled DOCX.'
+      : 'Original-template Keep is unavailable in this build: filled DOCX downloads are for working review only until a trusted PDF renderer proves correspondence.',
+  );
+  return {
+    customerReady: false,
+    draft: base.draft,
+    sample: base.sample && filteredBase.some((issue) => issue.includes('sample wording')),
+    issues: merged,
+  };
+}
+
 /** Validate acceptance, proposal association, and pricing facts, then return contract readiness without throwing on missing setup. */
 export function contractPacketReadiness(input: ContractPacketInput): ContractPaperReadiness {
   const { contractInput } = prepareContractInput(input);
-  return contractPaperReadiness(contractInput);
+  const base = contractPaperReadiness(contractInput);
+  return input.originalTemplate ? combineOriginalTemplateReadiness(base, input.originalTemplate) : base;
 }
 
 /**
  * Compose a kept-contract document from a verified frozen estimate acceptance and its verified kept Condensed
- * proposal preview. Preserves the proposal untouched while binding fixed-price or Cost-Plus agreement pages ahead of it.
+ * proposal preview. Preserves the proposal untouched while binding fixed-price or Cost-Plus agreement pages
+ * (or verified original-template pages) ahead of the statutory notices and proposal.
  */
 export function composeContractPacket(input: ContractPacketInput): ContractPacketDocument {
   const { packet, proposal, proposalPaper: proposalPaperRef, acceptedDate, pricing, contractInput } = prepareContractInput(input);
-  const readiness = contractPaperReadiness(contractInput);
+  const baseReadiness = contractPaperReadiness(contractInput);
+  const readiness = input.originalTemplate
+    ? combineOriginalTemplateReadiness(baseReadiness, input.originalTemplate)
+    : baseReadiness;
   if (input.requireCustomerReady && !readiness.customerReady) {
     throw new ContractCompositionError(
       'contract_not_ready',
@@ -777,7 +909,55 @@ export function composeContractPacket(input: ContractPacketInput): ContractPacke
     );
   }
 
-  const contract = contractPaper(contractInput);
+  let contract = contractPaper(contractInput);
+  let originalTemplate: OriginalContractTemplateFill | undefined;
+  if (input.originalTemplate) {
+    const orig = input.originalTemplate;
+    // Strip generated cover and terms/signatures sections: the original template carries its own cover, terms, signatures, and exhibits.
+    const postTemplateSections = (contract.sections ?? []).slice(2);
+    const mark = readiness.customerReady ? undefined : readiness.sample ? ('SAMPLE' as const) : ('DRAFT' as const);
+    const cleanedSections = postTemplateSections.map((section) => {
+      if (section.kind !== 'flow') return section;
+      const { label: _oldLabel, ...headerRest } = section.header;
+      const footerLeft = readiness.customerReady
+        ? [contractInput.business.name.trim(), contract.subject].filter(Boolean).join(' / ')
+        : [readiness.sample ? 'Sample preview \u2014 not for signature' : 'Draft preview \u2014 not for signature', contract.subject]
+            .filter(Boolean).join(' / ');
+      return {
+        ...section,
+        header: {
+          ...headerRest,
+          ...(readiness.customerReady
+            ? {}
+            : { label: readiness.sample ? 'SAMPLE \u2014 NOT FOR SIGNATURE' : 'DRAFT \u2014 NOT FOR SIGNATURE' }),
+        },
+        footer: { ...section.footer, left: footerLeft },
+      };
+    });
+    const { mark: _oldMark, ...contractRest } = contract;
+    contract = {
+      ...contractRest,
+      title: orig.title,
+      shortName: orig.title,
+      ...(mark ? { mark } : {}),
+      sections: cleanedSections,
+    };
+    originalTemplate = {
+      templateId: orig.templateId,
+      title: orig.title,
+      templateSha256: orig.templateSha256,
+      pinDigest: orig.pinDigest,
+      filledDocxSha256: orig.filledDocxSha256,
+      bindingDigest: orig.bindingDigest,
+      renderedPdfSha256: orig.renderedPdfSha256,
+      pdfVerification: orig.pdfVerification,
+      pageCount: orig.pageCount,
+      entries: { ...orig.report.resolvedValues },
+      signingBlanks: orig.report.signingBlanks.map((entry) => ({ ...entry })),
+      reconciliation: structuredClone(orig.report.reconciliation),
+      proofOptions: { ...orig.report.proofOptions },
+    };
+  }
   const frozenProposal = structuredClone(proposal);
   let noticeForm: NoticeFormFill | undefined;
   if (input.noticeForm?.state === 'verified') {
@@ -824,6 +1004,7 @@ export function composeContractPacket(input: ContractPacketInput): ContractPacke
     contract,
     proposal: frozenProposal,
     ...(noticeForm ? { noticeForm } : {}),
+    ...(originalTemplate ? { originalTemplate } : {}),
   };
 }
 
@@ -919,17 +1100,22 @@ export function frameContractPacket(
   ) {
     throw new ContractCompositionError('composed_document_invalid', 'Composed contract packet header is invalid.');
   }
+  const hasOriginalTemplate = paper.originalTemplate !== undefined;
+  const expectedSections = hasOriginalTemplate
+    ? (paper.noticeForm === undefined ? 2 : 1)
+    : (paper.noticeForm === undefined ? 4 : 3);
   if (
     !isRecord(paper.contract)
     || paper.contract.layout?.name !== contractPaperLayout.name
     || paper.contract.layout?.version !== contractPaperLayout.version
     || paper.contract.pageNumbers !== 'continuous'
     || !Array.isArray(paper.contract.sections)
-    || paper.contract.sections.length !== (paper.noticeForm === undefined ? 4 : 3)
+    || paper.contract.sections.length !== expectedSections
     || !paper.contract.sections.every((section) => section.kind === 'flow')
   ) {
     throw new ContractCompositionError('composed_document_invalid', 'Composed contract sections are invalid or incomplete.');
   }
+  if (hasOriginalTemplate) checkOriginalTemplateFill(paper.originalTemplate!);
   // A marked packet holds a placeholder for the agency page, so its values are checked but never fitted to the original.
   const hasFormPage = paper.noticeForm !== undefined;
   if (paper.noticeForm !== undefined) checkNoticeFormFill(paper.noticeForm);
@@ -962,12 +1148,15 @@ export function frameContractPacket(
   }
 
   const tools = paperTextHelpers(textMode);
+  const originalCount = hasOriginalTemplate
+    ? (paper.mark || !paper.originalTemplate!.renderedPdfSha256 ? 1 : paper.originalTemplate!.pageCount)
+    : 0;
   const contractCount = contractFramed.pages.length;
   const formCount = hasFormPage ? 1 : 0;
   const proposalCount = proposalFramed.pages.length;
-  const totalPages = contractCount + formCount + proposalCount;
+  const totalPages = originalCount + contractCount + formCount + proposalCount;
 
-  // Renumber contract pages continuously across the combined packet (1..C of C+P).
+  // Renumber contract flow pages continuously across the combined packet (starting after any original template pages).
   const contractPages: PaperCommand[][] = contractFramed.pages.map((page, index) => {
     const commands = page.map((command) => ({ ...command }));
     const last = commands.at(-1);
@@ -978,7 +1167,7 @@ export function frameContractPacket(
     if (!match || Number(match[2]) !== index + 1 || Number(match[3]) !== contractCount) {
       throw new ContractCompositionError('composed_document_invalid', `Contract page ${index + 1} footer (${last.value}) could not be renumbered.`);
     }
-    const nextTag = `${match[1]!} / ${index + 1} of ${totalPages}`;
+    const nextTag = `${match[1]!} / ${originalCount + index + 1} of ${totalPages}`;
     const nextSize = tools.fit(nextTag, footerTagMaxWidth, 8.5, 'plain', 'footer page number');
     const { runs: _runs, ...rest } = last;
     commands[commands.length - 1] = { ...rest, value: nextTag, size: nextSize };
@@ -1008,6 +1197,12 @@ export function frameContractPacket(
       })()
     : null;
 
+  const originalPages: PaperCommand[][] = !hasOriginalTemplate
+    ? []
+    : mark || !paper.originalTemplate!.renderedPdfSha256
+      ? [frameOriginalTemplatePlaceholder(paper.originalTemplate!, mark ?? 'DRAFT', markCommand, totalPages)]
+      : frameOriginalTemplatePages(paper.originalTemplate!);
+
   const proposalPages: PaperCommand[][] = proposalFramed.pages.map((page, index) => {
     const commands = page.map((command) => ({ ...command }));
     const last = commands.at(-1);
@@ -1018,7 +1213,7 @@ export function frameContractPacket(
     if (!match || Number(match[1]) !== index + 1 || Number(match[2]) !== proposalCount) {
       throw new ContractCompositionError('composed_document_invalid', `Appended proposal page ${index + 1} footer (${last.value}) could not be renumbered.`);
     }
-    const nextTag = `Accepted proposal / ${contractCount + formCount + index + 1} of ${totalPages}`;
+    const nextTag = `Accepted proposal / ${originalCount + contractCount + formCount + index + 1} of ${totalPages}`;
     const { runs: _runs, ...rest } = last;
     const updatedFooter: Extract<PaperCommand, { kind: 'text' }> = {
       ...rest,
@@ -1037,13 +1232,13 @@ export function frameContractPacket(
   // SAMPLE) packet never shows the original page, filled or not: it holds a labelled placeholder in its place.
   const formPage = !hasFormPage ? undefined
     : mark && markCommand
-      ? frameNoticeFormPlaceholder(mark, markCommand, contractCount + 1, totalPages)
+      ? frameNoticeFormPlaceholder(mark, markCommand, originalCount + contractCount + 1, totalPages)
       : noticeFormPage;
 
   return {
     width: 612,
     height: 792,
-    pages: [...contractPages, ...(formPage ? [formPage] : []), ...proposalPages],
+    pages: [...originalPages, ...contractPages, ...(formPage ? [formPage] : []), ...proposalPages],
   };
 }
 
@@ -1107,6 +1302,99 @@ function frameNoticeForm(fill: NoticeFormFill): PaperCommand[] {
   return [{ kind: 'form', x: 0, y: 0, width, height, form: form.formNumber, revision: form.revision, sha256: fill.sha256, fields }];
 }
 
+function checkOriginalTemplateFill(fill: OriginalContractTemplateFill) {
+  const hex64 = /^[0-9a-f]{64}$/;
+  const hasFilledDocx = fill.filledDocxSha256 !== null;
+  const hasBindingDigest = fill.bindingDigest !== null;
+  if (
+    !isRecord(fill)
+    || typeof fill.templateId !== 'string' || !fill.templateId.trim()
+    || typeof fill.title !== 'string' || !fill.title.trim()
+    || typeof fill.templateSha256 !== 'string' || !hex64.test(fill.templateSha256)
+    || typeof fill.pinDigest !== 'string' || !hex64.test(fill.pinDigest)
+    || hasFilledDocx !== hasBindingDigest
+    || (fill.filledDocxSha256 !== null && (typeof fill.filledDocxSha256 !== 'string' || !hex64.test(fill.filledDocxSha256)))
+    || (fill.bindingDigest !== null && (typeof fill.bindingDigest !== 'string' || !hex64.test(fill.bindingDigest)))
+    || (!hasBindingDigest && (fill.renderedPdfSha256 !== null || fill.pdfVerification !== 'none'))
+    || (fill.renderedPdfSha256 !== null && (typeof fill.renderedPdfSha256 !== 'string' || !hex64.test(fill.renderedPdfSha256)))
+    || (fill.pdfVerification !== 'none' && fill.pdfVerification !== 'unverified_working_preview')
+    || !isWholeNonNegative(fill.pageCount) || fill.pageCount < 1
+    || !isRecord(fill.entries)
+    || !Array.isArray(fill.signingBlanks)
+    || !isRecord(fill.reconciliation)
+  ) {
+    throw new ContractCompositionError('composed_document_invalid', 'Composed original contract template metadata is invalid.');
+  }
+}
+
+function frameOriginalTemplatePlaceholder(
+  fill: OriginalContractTemplateFill,
+  mark: 'DRAFT' | 'SAMPLE',
+  markCommand: PaperCommand | null,
+  totalPages: number,
+): PaperCommand[] {
+  const middle = 612 / 2;
+  const line = (value: string, y: number, size: number, face: 'plain' | 'bold' | 'serif', ink: 'dark' | 'muted'): PaperCommand =>
+    ({ kind: 'text', value, x: middle, y, size, face, ink, center: true });
+  const rec = fill.reconciliation;
+  const bindingSummary = fill.bindingDigest ? `binding ${fill.bindingDigest.slice(0, 12)}` : 'binding pending';
+  return [
+    ...(markCommand ? [{ ...markCommand }] : []),
+    { kind: 'box', x: 54, y: 54, width: 612 - 108, height: 792 - 108, ink: 'rule' },
+    line(fill.title, 212, 20, 'serif', 'dark'),
+    line(`Template ${fill.templateId} · template ${fill.templateSha256.slice(0, 12)} · ${bindingSummary}`, 234, 9.5, 'plain', 'muted'),
+    line(`${mark} WORKING PREVIEW - NOT FOR KEEP OR SIGNING`, 270, 12, 'bold', 'dark'),
+    line('Filled DOCX output is for working review only; Keep is blocked without trusted PDF correspondence.', 292, 9.5, 'plain', 'dark'),
+    line(`Accepted revision ${rec.estimateRevision} · Pretax ${formatMoney(rec.pretaxCents)} · Tax ${formatMoney(rec.taxCents)} · Total ${formatMoney(rec.totalCents)}`, 316, 10, 'plain', 'dark'),
+    line(`Schedule of Values: ${rec.scheduleOfValues.length} categories · Allowances: ${rec.allowances.length} · Signing blanks: ${fill.signingBlanks.length}`, 334, 10, 'plain', 'muted'),
+    line(
+      fill.renderedPdfSha256
+        ? `Unverified working preview PDF (${fill.pageCount} pages, ${fill.renderedPdfSha256.slice(0, 12)}) — correspondence to filled DOCX is not verified.`
+        : fill.filledDocxSha256
+          ? 'No working preview PDF attached. Download the filled DOCX for local review.'
+          : 'Complete all required template entries before generating the filled DOCX.',
+      362,
+      9.5,
+      'plain',
+      'muted',
+    ),
+    { kind: 'text', value: `Working preview / 1 of ${totalPages}`, x: 612 - 54, y: 792 - 40, size: 8.5, face: 'plain', ink: 'muted', right: true },
+  ];
+}
+
+function frameOriginalTemplatePages(fill: OriginalContractTemplateFill): PaperCommand[][] {
+  const rec = fill.reconciliation;
+  const summary = [
+    { label: 'Template', value: `${fill.templateId} (${fill.templateSha256.slice(0, 12)})` },
+    { label: 'Binding', value: fill.bindingDigest ? fill.bindingDigest.slice(0, 12) : 'pending' },
+    { label: 'Accepted revision', value: `Revision ${rec.estimateRevision}` },
+    { label: 'Pretax subtotal', value: formatMoney(rec.pretaxCents) },
+    { label: 'Estimated tax', value: formatMoney(rec.taxCents) },
+    { label: 'Contract total', value: formatMoney(rec.totalCents) },
+    { label: 'Schedule of Values', value: `${rec.scheduleOfValues.length} categories (pretax)` },
+    { label: 'Allowances', value: `${rec.allowances.length} included` },
+  ];
+  const signingBlanks = fill.signingBlanks
+    .filter((entry) => entry.scope === 'signature_or_initials')
+    .map((entry) => entry.key);
+  return Array.from({ length: fill.pageCount }, (_, pageIndex): PaperCommand[] => [{
+    kind: 'original-page',
+    x: 0,
+    y: 0,
+    width: 612,
+    height: 792,
+    title: fill.title,
+    templateSha256: fill.templateSha256,
+    bindingDigest: fill.bindingDigest!,
+    renderedPdfSha256: fill.renderedPdfSha256!,
+    workingPreviewOnly: fill.pdfVerification !== 'none',
+    pageIndex,
+    pageNumber: pageIndex + 1,
+    pageCount: fill.pageCount,
+    ...(pageIndex === 0 ? { summary, signingBlanks } : {}),
+  }]);
+}
+
 /** Render the composed contract packet PDF through the shared renderPaperFrame / pdfWriter kit. */
 export function renderContractPacket(
   Engine: typeof jsPDF,
@@ -1117,6 +1405,7 @@ export function renderContractPacket(
     textMode?: PaperTextMode;
     readFallbackFont?: (font: PaperFallbackFont) => Uint8Array;
     readApprovedForm?: ReadApprovedForm;
+    readOriginalContractPdf?: ReadOriginalContractPdf;
   },
 ): Uint8Array {
   const framed = frameContractPacket(paper, options?.textMode);
@@ -1126,7 +1415,16 @@ export function renderContractPacket(
       `The contract packet requires fallback font(s) (${neededFaces.join(', ')}) for non-WinAnsi text; pass readFallbackFont.`,
     );
   }
-  return renderPaperFrame(Engine, framed, identity, font, paper.letterhead.logo, options?.readFallbackFont, options?.readApprovedForm);
+  return renderPaperFrame(
+    Engine,
+    framed,
+    identity,
+    font,
+    paper.letterhead.logo,
+    options?.readFallbackFont,
+    options?.readApprovedForm,
+    options?.readOriginalContractPdf,
+  );
 }
 
 /** Deterministic PDF identity derived from the immutable composed contract packet content. */

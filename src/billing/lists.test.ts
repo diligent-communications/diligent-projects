@@ -200,7 +200,7 @@ test('Documents rows show unloaded, loaded and sample summaries without wording 
       'waiver.conditional_progress': loaded, 'waiver.conditional_final': plate,
       'waiver.unconditional_progress': { ...loaded, sample: true }, 'contract.terms': plate,
       'contract.defect_notice': loaded, 'contract.customer_notice': { ...loaded, sample: true },
-      'draw.authorization': plate, 'change_order.authorization': plate,
+      'draw.authorization': plate, 'change_order.authorization': plate, 'proposal.allowance_disclosure': plate,
     }, lists: { 'proposal.exclusions': { ...facts, rowCount: 0 } },
   }, reload: () => undefined, render: (rows) => Object.values(rows) }));
   assert.match(html, /aria-label="View Contract terms"[^>]*>View<\/button>/);
@@ -208,6 +208,7 @@ test('Documents rows show unloaded, loaded and sample summaries without wording 
   assert.match(html, /Notice to Customer.*Sample wording\. Cannot be issued\.<\/[^>]+>.*aria-label="View Notice to Customer"/);
   assert.match(html, /Draw authorization.*Not loaded\.<\/[^>]+>.*aria-label="View Draw authorization"/);
   assert.match(html, /Change order authorization.*Not loaded\.<\/[^>]+>.*aria-label="View Change order authorization"/);
+  assert.match(html, /Proposal allowance disclosure.*Not loaded\.<\/[^>]+>.*aria-label="View Proposal allowance disclosure"/);
   assert.match(html, /aria-label="View Standard exclusions"[^>]*>View<\/button>/);
   assert.match(html, /role="switch"[^>]*checked/);
   assert.match(html, />Load…<\/button>/);

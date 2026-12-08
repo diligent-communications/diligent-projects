@@ -15,20 +15,43 @@ import {
   type ContractPacketDocument,
 } from '../src/documents/contract-packet.ts';
 import type { ContractPaperReadiness, ContractPaperWording } from '../src/documents/contract-paper.ts';
+import {
+  fillOriginalContractDocx,
+  findInvalidXml10Char,
+  maxTemplateInputLength,
+  originalContractBindingSchema,
+  OriginalTemplateError,
+  originalTemplateBindingDigest,
+  resolveOriginalTemplatePlaces,
+  type OriginalTemplateBindingIdentity,
+  type OriginalTemplateProofOptions,
+  type TemplateReadinessReport,
+} from '../src/documents/original-contract-template.ts';
 import { approvedFormIssue, noticeToCustomerForm } from '../src/documents/notice-form.ts';
+import type { ImportedPdfDocument } from '../src/documents/pdf-page-import.ts';
 import { approvedFormState, approvedFormUnavailable, readApprovedFormPage } from './approved-form-store.ts';
+import {
+  contractTemplateIdPattern,
+  decodeRenderedAgreementPdf,
+  maxRenderedAgreementPdfBytes,
+  nodeDocxCodecs,
+  readContractTemplate,
+} from './contract-template-store.ts';
 import { drawInvoicePaper, drawInvoicePaperFileName, drawInvoicePaperIdentity, drawInvoiceTextMode } from '../src/documents/draw-invoice-paper.ts';
 import { drawPaper, drawPaperFileName, drawPaperIdentity } from '../src/documents/draw-paper.ts';
 import { invoicePaper, invoicePaperFileName, invoicePaperIdentity, invoiceTextMode } from '../src/documents/invoice-paper.ts';
 import { letterheadCheck, letterheadFileName, letterheadIdentity } from '../src/documents/paper-layouts.ts';
 import {
-  proposalPaper,
+  proposalAllowanceDisclosureFromWording,
+  proposalAllowanceDisclosurePaperId,
   proposalPaperFileName,
   proposalPaperIdentity,
   proposalTextMode,
   renderProposalPaper,
+  type ProposalAllowanceDisclosureInput,
   type ProposalPaperDocument,
 } from '../src/documents/proposal-paper.ts';
+import type { PaperEntry } from '../src/documents/wording.ts';
 import type { DrawPaperFile, KeptDrawPaper, PaperDescription, PaperFile, PaperIdentity } from '../src/documents/paper.ts';
 import { paperFallbackFonts, UnsupportedPaperText, type PaperFallbackFont, type PaperTextMode } from '../src/documents/paper-text.ts';
 import { isBillingHeld, messageForCode, type AcceptedEstimatePacket } from '../src/draws/model.ts';
@@ -457,14 +480,32 @@ function unsupportedContractText(error: unknown) {
   }
 }
 
-function renderContractFile(directory: string, paper: ContractPacketDocument, fileName: string): PaperFile {
+function renderContractFile(
+  directory: string,
+  paper: ContractPacketDocument,
+  fileName: string,
+  renderedOriginal?: { sha256: string; document: ImportedPdfDocument },
+): PaperFile {
   try {
     const engine = load('jspdf') as { jsPDF: typeof jsPDF };
     font ??= readFileSync(new URL('../src/documents/fonts/AlexBrush-Regular.ttf', import.meta.url));
     const textMode = contractPacketTextMode(paper);
     const readApprovedForm = (sha256: string) => readApprovedFormPage(directory, noticeToCustomerForm, sha256);
+    const readOriginalContractPdf = renderedOriginal
+      ? (sha256: string) => {
+          if (sha256 !== renderedOriginal.sha256) {
+            throw new OperationFailure('rendered_agreement_pdf_invalid', 'Rendered original agreement PDF digest does not match.');
+          }
+          return renderedOriginal.document;
+        }
+      : undefined;
     const bytes = Buffer.from(
-      renderContractPacket(engine.jsPDF, paper, contractPacketIdentity(paper), font, { textMode, readFallbackFont, readApprovedForm }),
+      renderContractPacket(engine.jsPDF, paper, contractPacketIdentity(paper), font, {
+        textMode,
+        readFallbackFont,
+        readApprovedForm,
+        ...(readOriginalContractPdf ? { readOriginalContractPdf } : {}),
+      }),
     );
     return {
       fileName,
@@ -488,36 +529,156 @@ export type ContractComposeOptions = {
   projectName?: string;
   additionalOwnerName?: string;
   includeAdditionalOwner?: boolean;
+  templateId?: string;
+  templateInputs?: Record<string, string>;
+  cancellationNoticeApplies?: boolean | null;
+  proofOptions?: OriginalTemplateProofOptions;
+  renderedAgreementPdfBase64?: string;
+  renderedAgreementBindingDigest?: string;
+  today?: string;
   requireCustomerReady: boolean;
   /** Read only: never set up wording.json, and read the proposal from its stage while publication is pending. */
   readOnly?: boolean;
 };
 
-function loadedContractWording(store: JobStore, now: string, readOnly = false): ContractPaperWording {
+export type OriginalTemplatePreviewInfo = {
+  templateId: string;
+  title: string;
+  templateSha256: string;
+  pinDigest: string;
+  bindingDigest: string | null;
+  binding: OriginalTemplateBindingIdentity | null;
+  pdfVerification: 'none' | 'unverified_working_preview';
+  keepEligible: false;
+  filledDocx: {
+    fileName: string;
+    mediaType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+    byteLength: number;
+    sha256: string;
+    bytesBase64: string;
+  } | null;
+  renderedPdfSha256: string | null;
+  renderedPageCount: number;
+  report: TemplateReadinessReport;
+};
+
+export function parseTemplateInputs(value: unknown): Record<string, string> | undefined {
+  if (value === undefined) return undefined;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new OperationFailure('invalid_input', 'templateInputs must be an object of string values.', { field: 'templateInputs' });
+  }
+  const out: Record<string, string> = {};
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+      throw new OperationFailure('invalid_input', `templateInputs key "${key}" is not allowed.`, { field: 'templateInputs' });
+    }
+    if (typeof entry !== 'string' || entry.length > maxTemplateInputLength) {
+      throw new OperationFailure(
+        'invalid_input',
+        `templateInputs.${key} must be a string up to ${maxTemplateInputLength.toLocaleString('en-US')} characters.`,
+        { field: `templateInputs.${key}`, maxLength: maxTemplateInputLength },
+      );
+    }
+    const invalidXml = findInvalidXml10Char(entry);
+    if (invalidXml) {
+      throw new OperationFailure(
+        'template_text_unsupported',
+        `templateInputs.${key} contains an XML 1.0-incompatible ${invalidXml.label} (${invalidXml.unicode}). Remove or replace it and try again.`,
+        {
+          field: `templateInputs.${key}`,
+          key,
+          codePoint: invalidXml.codePoint,
+          unicode: invalidXml.unicode,
+          index: invalidXml.index,
+        },
+      );
+    }
+    out[key] = entry;
+  }
+  return out;
+}
+
+export function parseProofOptions(value: unknown): OriginalTemplateProofOptions | undefined {
+  if (value === undefined) return undefined;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new OperationFailure('invalid_input', 'proofOptions must be an object.', { field: 'proofOptions' });
+  }
+  const record = value as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (key !== 'unusedRowMode' && key !== 'zeroAllowanceMode' && key !== 'signingBlankMode') {
+      throw new OperationFailure('invalid_input', `Unknown proofOptions key "${key}".`, { field: `proofOptions.${key}` });
+    }
+  }
+  const out: OriginalTemplateProofOptions = {};
+  if (record.unusedRowMode !== undefined) {
+    if (record.unusedRowMode !== 'remove' && record.unusedRowMode !== 'keep_blank') {
+      throw new OperationFailure('invalid_input', 'proofOptions.unusedRowMode must be "remove" or "keep_blank".', { field: 'proofOptions.unusedRowMode' });
+    }
+    out.unusedRowMode = record.unusedRowMode;
+  }
+  if (record.zeroAllowanceMode !== undefined) {
+    if (record.zeroAllowanceMode !== 'none_row' && record.zeroAllowanceMode !== 'remove') {
+      throw new OperationFailure('invalid_input', 'proofOptions.zeroAllowanceMode must be "none_row" or "remove".', { field: 'proofOptions.zeroAllowanceMode' });
+    }
+    out.zeroAllowanceMode = record.zeroAllowanceMode;
+  }
+  if (record.signingBlankMode !== undefined) {
+    if (record.signingBlankMode !== 'ruled_blank' && record.signingBlankMode !== 'keep_token') {
+      throw new OperationFailure('invalid_input', 'proofOptions.signingBlankMode must be "ruled_blank" or "keep_token".', { field: 'proofOptions.signingBlankMode' });
+    }
+    out.signingBlankMode = record.signingBlankMode;
+  }
+  return out;
+}
+
+function loadedContractWording(store: JobStore, now: string, readOnly = false): {
+  wording: ContractPaperWording;
+  approvedAllowanceDisclosures: ProposalAllowanceDisclosureInput[];
+} {
   const wording = billingStoreFor(store).wording;
-  const papers = (readOnly ? wording.peek(now) : wording.read(now)).papers;
+  const db = readOnly ? wording.peek(now) : wording.read(now);
+  const papers = db.papers;
   const terms = papers['contract.terms'];
   const defect = papers['contract.defect_notice'];
   const customer = papers['contract.customer_notice'];
+  const approvedAllowanceDisclosures: ProposalAllowanceDisclosureInput[] = [];
+  const seen = new Set<string>();
+  const addDisclosure = (entry: PaperEntry | undefined) => {
+    if (!entry || entry.sample) return;
+    const built = proposalAllowanceDisclosureFromWording(entry);
+    if (!built) return;
+    const key = `${built.wordingSha256}:${built.sha256}:${built.loadedAt}:${built.source}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    approvedAllowanceDisclosures.push(built);
+  };
+  addDisclosure(papers[proposalAllowanceDisclosurePaperId]);
+  for (const item of db.history) {
+    const prev = item.previous[proposalAllowanceDisclosurePaperId];
+    if (prev && 'slots' in prev) addDisclosure(prev);
+  }
   return {
-    terms: terms ? { body: terms.slots.body, sample: terms.sample } : null,
-    defectNotice: defect
-      ? {
-          body: defect.slots.body,
-          ...(defect.slots.title !== undefined ? { title: defect.slots.title } : {}),
-          ...(defect.slots.citation !== undefined ? { citation: defect.slots.citation } : {}),
-          sample: defect.sample,
-        }
-      : null,
-    customerNotice: customer
-      ? {
-          body: customer.slots.body,
-          ...(customer.slots.title !== undefined ? { title: customer.slots.title } : {}),
-          ...(customer.slots.citation !== undefined ? { citation: customer.slots.citation } : {}),
-          ...(customer.slots.note !== undefined ? { note: customer.slots.note } : {}),
-          sample: customer.sample,
-        }
-      : null,
+    wording: {
+      terms: terms ? { body: terms.slots.body, sample: terms.sample } : null,
+      defectNotice: defect
+        ? {
+            body: defect.slots.body,
+            ...(defect.slots.title !== undefined ? { title: defect.slots.title } : {}),
+            ...(defect.slots.citation !== undefined ? { citation: defect.slots.citation } : {}),
+            sample: defect.sample,
+          }
+        : null,
+      customerNotice: customer
+        ? {
+            body: customer.slots.body,
+            ...(customer.slots.title !== undefined ? { title: customer.slots.title } : {}),
+            ...(customer.slots.citation !== undefined ? { citation: customer.slots.citation } : {}),
+            ...(customer.slots.note !== undefined ? { note: customer.slots.note } : {}),
+            sample: customer.sample,
+          }
+        : null,
+    },
+    approvedAllowanceDisclosures,
   };
 }
 
@@ -528,7 +689,12 @@ export function composeAcceptedContract(
   entry: AcceptedEstimatePacket,
   now: string,
   options: ContractComposeOptions,
-): { composed: ContractPacketDocument; proposalPaper: KeptDrawPaper } {
+): {
+  composed: ContractPacketDocument;
+  proposalPaper: KeptDrawPaper;
+  originalTemplate?: OriginalTemplatePreviewInfo;
+  renderedOriginal?: { sha256: string; document: ImportedPdfDocument };
+} {
   if (!entry.proposalPaper && !entry.proposalLayout) {
     throw new OperationFailure(
       'proposal_missing',
@@ -549,8 +715,192 @@ export function composeAcceptedContract(
     ? files.readProposalPreviewStagedOrCanonical(entry.proposalPaper)
     : files.readProposalPreview(entry.proposalPaper);
   const { business, logo } = paperProfile(store);
-  const wording = loadedContractWording(store, now, options.readOnly);
+  const { wording, approvedAllowanceDisclosures } = loadedContractWording(store, now, options.readOnly);
   const noticeForm = approvedFormState(store.directory, noticeToCustomerForm);
+
+  let originalTemplateInput: {
+    templateId: string;
+    title: string;
+    templateSha256: string;
+    pinDigest: string;
+    filledDocxSha256: string | null;
+    bindingDigest: string | null;
+    binding: OriginalTemplateBindingIdentity | null;
+    renderedPdfSha256: string | null;
+    pdfVerification: 'none' | 'unverified_working_preview';
+    pageCount: number;
+    report: TemplateReadinessReport;
+  } | undefined;
+  let originalTemplateInfo: OriginalTemplatePreviewInfo | undefined;
+  let renderedOriginal: { sha256: string; document: ImportedPdfDocument } | undefined;
+
+  if (options.templateId !== undefined) {
+    const installed = readContractTemplate(store.directory, options.templateId);
+    const acceptedSnapshot = store.readRevision(jobId, entry.estimateRevision)?.snapshot ?? null;
+    // Derive the acceptedDate matching the frozen proposal before resolving places.
+    const acceptedDateMatch = proposalPreview.model.date
+      ? (() => {
+          const parsed = Date.parse(entry.acceptedAt);
+          if (!Number.isFinite(parsed)) return entry.acceptedAt.slice(0, 10);
+          const center = Date.parse(`${new Date(parsed).toISOString().slice(0, 10)}T00:00:00.000Z`);
+          const fmt = new Intl.DateTimeFormat('en-US', { dateStyle: 'medium', timeZone: 'UTC' });
+          for (const offset of [-86400000, 0, 86400000]) {
+            const iso = new Date(center + offset).toISOString().slice(0, 10);
+            if (fmt.format(new Date(`${iso}T00:00:00.000Z`)) === proposalPreview.model.date) return iso;
+          }
+          return entry.acceptedAt.slice(0, 10);
+        })()
+      : entry.acceptedAt.slice(0, 10);
+    const generationDate = options.today ?? now.slice(0, 10);
+    try {
+      const report = resolveOriginalTemplatePlaces({
+        pin: installed.pin,
+        accepted: {
+          estimateRevision: entry.estimateRevision,
+          acceptedAt: entry.acceptedAt,
+          packet: entry.packet,
+        },
+        acceptedSnapshot,
+        proposal: proposalPreview,
+        business,
+        acceptedDate: acceptedDateMatch,
+        generationDate,
+        ...(options.projectName !== undefined ? { projectName: options.projectName } : {}),
+        ...(options.templateInputs !== undefined ? { explicitInputs: options.templateInputs } : {}),
+        ...(options.cancellationNoticeApplies !== undefined ? { cancellationNoticeApplies: options.cancellationNoticeApplies } : {}),
+        ...(options.proofOptions !== undefined ? { proofOptions: options.proofOptions } : {}),
+      });
+
+      if (!report.customerReady) {
+        // Fail closed before rendering any DOCX or accepting a preview PDF while required places/checks are unresolved.
+        if (
+          options.requireCustomerReady
+          || options.renderedAgreementPdfBase64 !== undefined
+          || options.renderedAgreementBindingDigest !== undefined
+        ) {
+          throw new OriginalTemplateError(
+            'template_fill_incomplete',
+            `Cannot fill or attach a preview PDF while required template places or checks remain unresolved: ${report.issues.join(' ')}`,
+            { issues: report.issues, missingExplicitInputs: report.missingExplicitInputs },
+          );
+        }
+        originalTemplateInput = {
+          templateId: installed.templateId,
+          title: installed.title,
+          templateSha256: installed.pin.templateSha256,
+          pinDigest: installed.pinDigest,
+          filledDocxSha256: null,
+          bindingDigest: null,
+          binding: null,
+          renderedPdfSha256: null,
+          pdfVerification: 'none',
+          pageCount: 1,
+          report,
+        };
+        originalTemplateInfo = {
+          templateId: installed.templateId,
+          title: installed.title,
+          templateSha256: installed.pin.templateSha256,
+          pinDigest: installed.pinDigest,
+          bindingDigest: null,
+          binding: null,
+          pdfVerification: 'none',
+          keepEligible: false,
+          filledDocx: null,
+          renderedPdfSha256: null,
+          renderedPageCount: 0,
+          report,
+        };
+      } else {
+        const filled = fillOriginalContractDocx(installed.docxBytes, installed.pin, report, nodeDocxCodecs);
+        const resolvedProjectName = options.projectName?.trim() || entry.packet.siteLabel.trim();
+        const binding: OriginalTemplateBindingIdentity = {
+          schema: originalContractBindingSchema,
+          jobId: entry.packet.jobId,
+          estimateRevision: entry.estimateRevision,
+          packetDigest: entry.packet.digest,
+          proposalPaper: {
+            sha256: entry.proposalPaper.sha256,
+            previewSha256: entry.proposalPaper.previewSha256,
+          },
+          templateId: installed.templateId,
+          templateSha256: installed.pin.templateSha256,
+          pinDigest: installed.pinDigest,
+          filledDocxSha256: filled.sha256,
+          projectName: resolvedProjectName,
+          resolvedValues: { ...report.resolvedValues },
+          cancellationNoticeApplies: options.cancellationNoticeApplies ?? null,
+          proofOptions: { ...report.proofOptions },
+          noticeForm: {
+            formNumber: noticeToCustomerForm.formNumber,
+            revision: noticeToCustomerForm.revision,
+            state: noticeForm.state,
+            sha256: noticeForm.state === 'verified' ? noticeToCustomerForm.sha256 : null,
+          },
+        };
+        const bindingDigest = originalTemplateBindingDigest(binding);
+
+        let decodedPdf: ReturnType<typeof decodeRenderedAgreementPdf> | null = null;
+        if (options.renderedAgreementPdfBase64 !== undefined) {
+          decodedPdf = decodeRenderedAgreementPdf(options.renderedAgreementPdfBase64);
+          if (!options.renderedAgreementBindingDigest || options.renderedAgreementBindingDigest !== bindingDigest) {
+            throw new OperationFailure(
+              'rendered_agreement_pdf_stale',
+              'The attached working preview PDF does not match the current server-owned contract binding identity. Clear and re-attach after refreshing the filled DOCX.',
+              {
+                templateId: installed.templateId,
+                expectedBindingDigest: bindingDigest,
+                suppliedBindingDigest: options.renderedAgreementBindingDigest ?? null,
+              },
+            );
+          }
+          renderedOriginal = { sha256: decodedPdf.sha256, document: decodedPdf.document };
+        }
+
+        const safeJob = jobId.trim().replace(/[^A-Za-z0-9._-]+/g, '-') || 'job';
+        const pdfVerification = decodedPdf ? ('unverified_working_preview' as const) : ('none' as const);
+        originalTemplateInput = {
+          templateId: installed.templateId,
+          title: installed.title,
+          templateSha256: installed.pin.templateSha256,
+          pinDigest: installed.pinDigest,
+          filledDocxSha256: filled.sha256,
+          bindingDigest,
+          binding,
+          renderedPdfSha256: decodedPdf?.sha256 ?? null,
+          pdfVerification,
+          pageCount: decodedPdf?.document.pages.length ?? 1,
+          report,
+        };
+        originalTemplateInfo = {
+          templateId: installed.templateId,
+          title: installed.title,
+          templateSha256: installed.pin.templateSha256,
+          pinDigest: installed.pinDigest,
+          bindingDigest,
+          binding,
+          pdfVerification,
+          keepEligible: false,
+          filledDocx: {
+            fileName: `contract-${safeJob}-${installed.templateId}.docx`,
+            mediaType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+            byteLength: filled.byteLength,
+            sha256: filled.sha256,
+            bytesBase64: Buffer.from(filled.docxBytes).toString('base64'),
+          },
+          renderedPdfSha256: decodedPdf?.sha256 ?? null,
+          renderedPageCount: decodedPdf?.document.pages.length ?? 0,
+          report,
+        };
+      }
+    } catch (error) {
+      if (error instanceof OriginalTemplateError) {
+        throw new OperationFailure(error.code, error.message, error.details);
+      }
+      throw error;
+    }
+  }
+
   try {
     const composed = composeContractPacket({
       noticeForm,
@@ -567,10 +917,17 @@ export function composeAcceptedContract(
       ...(options.projectName !== undefined ? { projectName: options.projectName } : {}),
       ...(options.additionalOwnerName !== undefined ? { additionalOwnerName: options.additionalOwnerName } : {}),
       ...(options.includeAdditionalOwner !== undefined ? { includeAdditionalOwner: options.includeAdditionalOwner } : {}),
+      ...(originalTemplateInput ? { originalTemplate: originalTemplateInput } : {}),
       wording,
+      approvedAllowanceDisclosures,
       requireCustomerReady: options.requireCustomerReady,
     });
-    return { composed, proposalPaper: entry.proposalPaper };
+    return {
+      composed,
+      proposalPaper: entry.proposalPaper,
+      ...(originalTemplateInfo ? { originalTemplate: originalTemplateInfo } : {}),
+      ...(renderedOriginal ? { renderedOriginal } : {}),
+    };
   } catch (error) {
     if (error instanceof ContractCompositionError) {
       throw new OperationFailure(error.code, error.message, error.details);
@@ -655,12 +1012,20 @@ export function verifyKeptContractPaper(
     });
   }
   const keptPreview = files.readContractPreview(entry.contractPaper, binding);
+  if (keptPreview.originalTemplate !== undefined) {
+    throw new OperationFailure(
+      'paper_file_damaged',
+      `Kept contract ${entry.contractPaper.sha256} carries an unverified original-template working preview.`,
+      { sha256: entry.contractPaper.sha256 },
+    );
+  }
   return { file, preview: keptPreview, proposalPaper: entry.proposalPaper };
 }
 
 /**
  * Compose, render, canonically publish, and read-back verify the kept contract PDF + preview pair
- * before `draws.json` commits its reference. Refuses missing/sample setup or unsupported text before writing.
+ * before `draws.json` commits its reference. Refuses missing/sample setup, unverified original-template PDFs,
+ * or unsupported text before writing.
  */
 export function keepContractPaper(
   store: JobStore,
@@ -673,12 +1038,39 @@ export function keepContractPaper(
   // is missing or is not that original: nothing is kept.
   const noticeForm = approvedFormState(store.directory, noticeToCustomerForm);
   if (noticeForm.state !== 'verified') throw approvedFormUnavailable(noticeToCustomerForm, noticeForm, ' Nothing was kept.');
-  const { composed, proposalPaper } = composeAcceptedContract(store, jobId, entry, now, {
+  if (options.templateId !== undefined) {
+    if (!options.renderedAgreementPdfBase64) {
+      throw new OperationFailure(
+        'rendered_agreement_pdf_required',
+        'Original-template Keep is unavailable without a trusted rendered PDF; manually supplied PDFs are unverified working previews only. Nothing was kept.',
+        { templateId: options.templateId },
+      );
+    }
+    // Validate template custody, estimate reconciliation, filled DOCX, server-owned binding identity, and PDF bounds first
+    // so stale bindings, invalid files, and unsupported estimate branches fail with their exact refusal codes before writing.
+    const checked = composeAcceptedContract(store, jobId, entry, now, {
+      ...options,
+      requireCustomerReady: false,
+    });
+    // Fail closed: caller-supplied PDFs cannot prove correspondence to the filled DOCX without a trusted renderer.
+    throw new OperationFailure(
+      'rendered_agreement_pdf_unverified',
+      'Keeping an original-template contract is blocked in this build: a manually supplied PDF is an unverified working preview only and cannot prove correspondence to the filled DOCX. Nothing was kept.',
+      {
+        templateId: options.templateId,
+        bindingDigest: checked.originalTemplate?.bindingDigest ?? null,
+        filledDocxSha256: checked.originalTemplate?.filledDocx?.sha256 ?? null,
+        renderedPdfSha256: checked.originalTemplate?.renderedPdfSha256 ?? null,
+        reason: 'untrusted_manual_pdf',
+      },
+    );
+  }
+  const { composed, proposalPaper, renderedOriginal } = composeAcceptedContract(store, jobId, entry, now, {
     ...options,
     requireCustomerReady: true,
   });
   const fileName = contractPacketFileName(jobId, false);
-  const rendered = renderContractFile(store.directory, composed, fileName);
+  const rendered = renderContractFile(store.directory, composed, fileName, renderedOriginal);
   const reference: KeptDrawPaper = { sha256: rendered.sha256, previewSha256: previewDigest(composed) };
   const binding: ContractPaperBinding = {
     jobId,
@@ -833,6 +1225,11 @@ export const paperWorkflow: Workflow = {
     waiver_confirmation_changed: 409, waiver_already_kept: 409, waiver_receipt_changed: 409,
     waiver_source_damaged: 503, waiver_source_ineligible: 422, waiver_payment_unconfirmed: 422,
     waiver_full_payment_required: 422, waiver_layout_invalid: 422, unknown_document: 404, document_integrity_mismatch: 503,
+    contract_template_unavailable: 404, contract_template_unverified: 422, rendered_agreement_pdf_required: 422, rendered_agreement_pdf_invalid: 422,
+    rendered_agreement_pdf_stale: 409, rendered_agreement_pdf_unverified: 422,
+    cost_plus_cap_unsupported: 422, contingency_not_supported_in_template: 422, tax_rate_missing: 422,
+    reconciliation_mismatch: 422, sov_reconciliation_mismatch: 422, allowance_reconciliation_mismatch: 422,
+    template_pin_invalid: 422, template_digest_mismatch: 422, template_structure_mismatch: 422, template_token_not_found: 422, template_docx_invalid: 422, template_fill_incomplete: 422, template_text_unsupported: 422,
   },
   operations: [...standaloneWaiverOperations, {
     name: 'paper.letterhead', tool: 'paper_letterhead', title: 'Make a letterhead check PDF',
@@ -848,6 +1245,7 @@ export const paperWorkflow: Workflow = {
   }, createPaperEstimateOperation({
     drawsFor: (store) => drawsStoreFor(store),
     paperProfile: (store) => paperProfile(store),
+    readWording: (store, at) => billingStoreFor(store).wording.peek(at),
     fonts: () => localPaperFonts,
     resolvePreviewRead: (context, input, options) => resolvePreviewRead(context, input, options),
     keptProposals: {
@@ -877,6 +1275,12 @@ export const paperWorkflow: Workflow = {
         projectName: { type: 'string', maxLength: 200, description: 'Optional project name for an unkept draft preview only. Ignored once the contract is kept.' },
         additionalOwnerName: { type: 'string', maxLength: 200, description: 'Optional additional owner name for an unkept draft preview only. Ignored once the contract is kept.' },
         includeAdditionalOwner: { type: 'boolean', description: 'Whether to include the optional additional owner line on an unkept draft preview only. Ignored once the contract is kept.' },
+        templateId: { type: 'string', pattern: contractTemplateIdPattern.source, description: 'Optional installed original contract template ID for an unkept draft preview. Omit to use the standard composed contract.' },
+        templateInputs: { type: 'object', description: 'Optional operator-confirmed explicit_input entries keyed by pin field key (for original-template preview).' },
+        cancellationNoticeApplies: { type: 'boolean', description: 'Operator confirmation on whether a statutory cancellation notice applies to this signing (for original-template preview).' },
+        proofOptions: { type: 'object', description: 'Optional proof-stage presentation choices: unusedRowMode, zeroAllowanceMode, signingBlankMode.' },
+        renderedAgreementPdfBase64: { type: 'string', maxLength: Math.ceil(maxRenderedAgreementPdfBytes / 3) * 4, description: 'Optional base64 US Letter PDF for an unverified working preview only. Must be paired with the current server-owned renderedAgreementBindingDigest.' },
+        renderedAgreementBindingDigest: { type: 'string', pattern: '^[a-f0-9]{64}$', description: 'Server-owned bindingDigest returned for the exact approval revision, template pin, filled DOCX, resolved inputs, and notice/attachment options.' },
       },
       required: ['jobId'], additionalProperties: false,
     },
@@ -891,8 +1295,13 @@ export const paperWorkflow: Workflow = {
       accepted?: boolean;
       currentAcceptance?: boolean;
       readiness?: ContractPaperReadiness;
+      originalTemplate?: OriginalTemplatePreviewInfo;
     } {
-      const { jobId, revision: requestedRevision, packetDigest: requestedDigest, preview, projectName, additionalOwnerName, includeAdditionalOwner } = input as {
+      const {
+        jobId, revision: requestedRevision, packetDigest: requestedDigest, preview,
+        projectName, additionalOwnerName, includeAdditionalOwner,
+        templateId, templateInputs, cancellationNoticeApplies, proofOptions, renderedAgreementPdfBase64, renderedAgreementBindingDigest,
+      } = input as {
         jobId: string;
         revision?: number;
         packetDigest?: string;
@@ -900,6 +1309,12 @@ export const paperWorkflow: Workflow = {
         projectName?: string;
         additionalOwnerName?: string;
         includeAdditionalOwner?: boolean;
+        templateId?: string;
+        templateInputs?: unknown;
+        cancellationNoticeApplies?: boolean;
+        proofOptions?: unknown;
+        renderedAgreementPdfBase64?: string;
+        renderedAgreementBindingDigest?: string;
       };
       const job = readJobOrThrow(context.store, jobId);
       const draws = drawsStoreFor(context.store);
@@ -995,14 +1410,23 @@ export const paperWorkflow: Workflow = {
         });
       }
       finishProposalPaper(draws, jobId, entry);
-      const { composed, proposalPaper } = composeAcceptedContract(context.store, jobId, entry, context.now(), {
+      const parsedInputs = parseTemplateInputs(templateInputs);
+      const parsedProof = parseProofOptions(proofOptions);
+      const { composed, proposalPaper, originalTemplate, renderedOriginal } = composeAcceptedContract(context.store, jobId, entry, context.now(), {
         ...(projectName !== undefined ? { projectName } : {}),
         ...(additionalOwnerName !== undefined ? { additionalOwnerName } : {}),
         ...(includeAdditionalOwner !== undefined ? { includeAdditionalOwner } : {}),
+        ...(templateId !== undefined ? { templateId } : {}),
+        ...(parsedInputs !== undefined ? { templateInputs: parsedInputs } : {}),
+        ...(cancellationNoticeApplies !== undefined ? { cancellationNoticeApplies } : {}),
+        ...(parsedProof !== undefined ? { proofOptions: parsedProof } : {}),
+        ...(renderedAgreementPdfBase64 !== undefined ? { renderedAgreementPdfBase64 } : {}),
+        ...(renderedAgreementBindingDigest !== undefined ? { renderedAgreementBindingDigest } : {}),
+        today: context.today(),
         requireCustomerReady: false,
       });
       const file = sourced(
-        renderContractFile(context.store.directory, composed, contractPacketFileName(jobId, true)),
+        renderContractFile(context.store.directory, composed, contractPacketFileName(jobId, true), renderedOriginal),
         { ...acceptedSource(jobId, entry), status: 'working' },
       );
       return {
@@ -1017,6 +1441,7 @@ export const paperWorkflow: Workflow = {
         accepted: true,
         currentAcceptance: true,
         readiness: composed.readiness,
+        ...(originalTemplate ? { originalTemplate } : {}),
       };
     },
   }, {

@@ -31,7 +31,43 @@ function PaperElement({ command, logoUrl }: { command: PaperCommand; logoUrl: st
     case 'logo': return logoUrl ? <image x={x} y={y} width={command.width} height={command.height} href={logoUrl}
       aria-label="Business logo" /> : null;
     case 'form': return <ApprovedFormPage command={command} />;
+    case 'original-page': return <OriginalTemplatePage command={command} />;
   }
+}
+
+/**
+ * The screen cannot execute arbitrary imported PDF page streams, and it must not flatten or retype the original
+ * agreement. Show clearly labeled working-preview metadata without claiming unproved PDF correspondence or fidelity.
+ */
+function OriginalTemplatePage({ command }: { command: Extract<PaperCommand, { kind: 'original-page' }> }) {
+  const center = command.x + command.width / 2;
+  const top = command.y + (command.summary?.length ? 160 : 280);
+  const serif = "Times, 'Times New Roman', Georgia, serif";
+  const summary = command.summary ?? [];
+  const blanks = command.signingBlanks ?? [];
+  return (
+    <g>
+      <rect x={command.x + 54} y={command.y + 54} width={command.width - 108} height={command.height - 108}
+        fill="none" stroke={color(gray.rule)} strokeWidth={0.75} strokeDasharray="4 3" />
+      <text x={center} y={top} textAnchor="middle" fontSize={20} fontFamily={serif} fill={color(gray.dark)}>{command.title}</text>
+      <text x={center} y={top + 22} textAnchor="middle" fontSize={10} fill={color(gray.muted)}>
+        {`Working preview page ${command.pageNumber} of ${command.pageCount} · template ${command.templateSha256.slice(0, 12)} · binding ${command.bindingDigest.slice(0, 12)} · PDF ${command.renderedPdfSha256.slice(0, 12)}`}
+      </text>
+      <text x={center} y={top + 48} textAnchor="middle" fontSize={10} fill={color(gray.dark)}>
+        Unverified working preview — correspondence to the filled DOCX is not verified; not eligible for Keep or signing.
+      </text>
+      {summary.map((row, index) => (
+        <text key={row.label} x={center} y={top + 78 + index * 18} textAnchor="middle" fontSize={10} fill={color(gray.dark)}>
+          <tspan fill={color(gray.muted)}>{`${row.label}: `}</tspan>{row.value}
+        </text>
+      ))}
+      {blanks.length > 0 && (
+        <text x={center} y={top + 96 + summary.length * 18} textAnchor="middle" fontSize={9.5} fill={color(gray.muted)}>
+          {`Signing blanks reserved (${blanks.length} signature/initials places).`}
+        </text>
+      )}
+    </g>
+  );
 }
 
 /**

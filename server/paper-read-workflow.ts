@@ -3,9 +3,12 @@
  * Used by both local Node (`server/paper-operations.ts`) and Cloudflare Workers (`cloudflare/hosted-operations.ts`)
  * over concrete runtime ports so schemas, refusal codes, kept-proposal custody, and PDF bytes stay identical.
  */
+import type { Business } from '../src/billing/model.ts';
 import { drawPaper, drawPaperFileName, drawPaperIdentity, drawPaperTextMode } from '../src/documents/draw-paper.ts';
-import type { DrawPaperFile, PaperFile } from '../src/documents/paper.ts';
+import type { DrawPaperFile, PaperFile, PaperLogo } from '../src/documents/paper.ts';
 import {
+  proposalAllowanceDisclosureFromWording,
+  proposalAllowanceDisclosurePaperId,
   proposalPaper,
   proposalPaperFileName,
   proposalPaperIdentity,
@@ -108,6 +111,8 @@ export type PaperEstimatePorts = {
   drawsFor: (store: JobStore) => DrawsStorePort;
   keptProposals: KeptProposalPaperPort;
   paperProfile: PaperProfilePort;
+  /** Read-only wording lookup used to attach versioned `proposal.allowance_disclosure` without writing `wording.json`. */
+  readWording: (store: JobStore, at: string) => WordingDatabaseView;
   fonts: () => PaperFontPort;
   resolvePreviewRead: (
     context: OperationContext,
@@ -115,6 +120,28 @@ export type PaperEstimatePorts = {
     options: { includeExplicitCurrentWorkingDatedSchedule?: boolean },
   ) => ResolvedPreviewRead;
 };
+
+/** Build a working Condensed proposal document using one shared allowance disclosure calculation. */
+export function buildWorkingProposalPaper(
+  packet: Packet,
+  business: Business,
+  logo: PaperLogo | undefined,
+  date: string,
+  wording?: WordingDatabaseView,
+): ProposalPaperDocument {
+  const allowanceWording = packet.allowances?.length
+    ? wording?.papers[proposalAllowanceDisclosurePaperId]
+    : undefined;
+  const allowanceDisclosure = proposalAllowanceDisclosureFromWording(allowanceWording);
+  return proposalPaper({
+    packet,
+    business,
+    logo,
+    date,
+    mode: 'working',
+    ...(allowanceDisclosure ? { allowanceDisclosure } : {}),
+  });
+}
 
 /** Shared `paper.estimate` operation: reads kept accepted Proposal PDFs or renders working Condensed proposals. */
 export function createPaperEstimateOperation(ports: PaperEstimatePorts): OperationDefinition {
@@ -241,13 +268,10 @@ export function createPaperEstimateOperation(ports: PaperEstimatePorts): Operati
       }
 
       const { business, logo } = ports.paperProfile(context.store);
-      const paper = proposalPaper({
-        packet: resolved.packet,
-        business,
-        logo,
-        date: context.today(),
-        mode: 'working',
-      });
+      const wording = resolved.packet.allowances?.length
+        ? ports.readWording(context.store, context.now())
+        : undefined;
+      const paper = buildWorkingProposalPaper(resolved.packet, business, logo, context.today(), wording);
       const file = sourced(
         renderProposalPaperFile(paper, proposalPaperFileName(resolved.jobId, paper.preliminary), proposalPaperIdentity(paper), ports.fonts()),
         { kind: 'estimate', status: 'working', jobId: resolved.jobId, revision: resolved.revision },

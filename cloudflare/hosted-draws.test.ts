@@ -1114,6 +1114,9 @@ test('deferred routes stay closed (501 operation_not_hosted_yet) and auth/CSRF b
       'paper.invoice',
       'paper.letterhead',
       'documents.load_wording',
+      'documents.template_status',
+      'documents.load_contract_template',
+      'documents.remove_contract_template',
       'backup.export',
       'device_edits.list',
     ];
@@ -1257,6 +1260,175 @@ test('hosted and local paper.draw render Han and Latin Extended working Draw pac
 
     const proposalAfter = await callBoth('paper.estimate', { jobId });
     assert.equal((proposalAfter.hosted.body.result as { sha256: string }).sha256, proposalShaBefore);
+  } finally {
+    harness.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('merged local/hosted allowance disclosure preserves v1/v2 compatibility, frozen hashes, sample refusal, and explicit hosted defaults', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cf-hosted-allowance-v1v2-'));
+  const dbPath = join(dir, 'workspace.sqlite');
+  const localDir = join(dir, 'local-store');
+  const access = await createAccessFixture();
+  const fixedNow = () => '2026-12-08T18:00:00.000Z';
+  const fixedToday = () => '2026-12-08';
+  const harness = createHarness(dbPath, access.env, { now: fixedNow });
+  const localStore = createJobStore(localDir);
+
+  try {
+    const callBoth = async (operation: string, input: Record<string, unknown>) => {
+      const hosted = await postOp(harness.env, access.authOptions, operation, input, { jwt: access.ownerJwt });
+      const local = runOperation(localStore, operation, input, { kind: 'person' }, fixedNow, fixedToday, true);
+      assert.equal(hosted.status, httpStatus(local), `${operation} status parity`);
+      return { hosted, local };
+    };
+
+    const seedAllowanceJob = async (
+      call: (op: string, input: Record<string, unknown>) => Promise<{ status: number; body: Record<string, unknown> }>,
+      jobId: string,
+      withAllowance: boolean,
+    ) => {
+      const imported = await call('estimate.import', {
+        jobId,
+        customerName: 'Synthetic Allowance Client',
+        siteLabel: '100 Synthetic Oak Way',
+        estimate: {
+          defaultMarkupBps: 2000,
+          taxRateBps: 850,
+          categories: [{ categoryId: 'cat-1', code: '100', name: 'General Scope' }],
+          items: [
+            { itemId: 'itm-base', categoryId: 'cat-1', code: '100.1', name: 'Base Scope' },
+            ...(withAllowance ? [{ itemId: 'itm-alw', categoryId: 'cat-1', code: '100.2', name: 'Synthetic Fixture Allowance', allowance: true }] : []),
+          ],
+          lines: [
+            { lineId: 'ln-base', itemId: 'itm-base', name: 'Base work', unit: 'LS', quantityThousandths: 1000, unitCostCents: 200_000, markupBps: null, taxable: true },
+            ...(withAllowance ? [{ lineId: 'ln-alw', itemId: 'itm-alw', name: 'Fixture Package', unit: 'LS', quantityThousandths: 1000, unitCostCents: 150_000, markupBps: 1500, taxable: true, allowance: true }] : []),
+          ],
+        },
+      });
+      assert.equal(imported.status, 200);
+      return { revision: (imported.body.result as { revision: number }).revision };
+    };
+
+    // 1. Fresh defaults: working proposal read matches hosted byte-for-byte (v1).
+    const jobV1 = 'SYN-ALW-V1';
+    const seededV1 = await seedAllowanceJob(async (op, input) => (await callBoth(op, input)).hosted, jobV1, true);
+    const workingV1 = await callBoth('paper.estimate', { jobId: jobV1, preview: true });
+    assert.equal(workingV1.hosted.status, 200);
+    const hostedWorkingV1 = workingV1.hosted.body.result as { sha256: string; preview: { model: { allowances?: { disclosure?: unknown } } } };
+    const localWorkingV1 = (workingV1.local as { ok: true; result: typeof hostedWorkingV1 }).result;
+    assert.equal(hostedWorkingV1.sha256, localWorkingV1.sha256);
+    assert.equal(hostedWorkingV1.preview.model.allowances?.disclosure, undefined);
+    assert.equal(localWorkingV1.preview.model.allowances?.disclosure, undefined);
+
+    // 2. Accept v1 job on both local and hosted: identical frozen proposal SHA-256 and v1 disclosure.
+    const acceptedV1 = await callBoth('estimate.accept', {
+      jobId: jobV1,
+      requestId: 'alw-v1-accept',
+      estimateRevision: seededV1.revision,
+    });
+    assert.equal(acceptedV1.hosted.status, 200);
+    const keptV1 = await callBoth('paper.estimate', { jobId: jobV1, preview: true });
+    assert.equal(keptV1.hosted.status, 200);
+    const hostedKeptV1 = keptV1.hosted.body.result as { sha256: string; preview: { model: { allowances?: { disclosure?: unknown } } } };
+    const localKeptV1 = (keptV1.local as { ok: true; result: typeof hostedKeptV1 }).result;
+    assert.equal(hostedKeptV1.sha256, localKeptV1.sha256);
+    assert.equal(hostedKeptV1.preview.model.allowances?.disclosure, undefined);
+
+    // Hosted wording status exposes unloaded proposal.allowance_disclosure matching local fresh defaults.
+    const wordingStatus = await postOp(harness.env, access.authOptions, 'documents.wording_status', {}, { jwt: access.ownerJwt });
+    assert.equal(wordingStatus.status, 200);
+    const allowanceStatus = (wordingStatus.body.result as { papers: Record<string, { loaded: boolean }> }).papers['proposal.allowance_disclosure'];
+    assert.equal(allowanceStatus?.loaded, false);
+
+    // 3. Load approved v2 allowance disclosure on local: earlier v1 frozen hash stays untouched, new local acceptance freezes v2 provenance, hosted remains explicitly unconfigured v1.
+    const v2Body = 'Synthetic v2 allowance disclosure for merged local/hosted verification.';
+    const loadedV2 = runOperation(localStore, 'documents.load_wording', {
+      baseRevision: 1,
+      requestId: 'load-alw-v2',
+      pack: {
+        schema: 'wording-pack/v1',
+        source: 'Synthetic Approved Pack V2',
+        sample: false,
+        papers: { 'proposal.allowance_disclosure': { body: v2Body } },
+      },
+    }, { kind: 'person' }, fixedNow, fixedToday, true);
+    assert.equal(loadedV2.ok, true);
+    const wordingRev = (loadedV2 as { ok: true; result: { revision: number } }).result.revision;
+
+    // Earlier accepted v1 frozen proposal bytes stay identical on both local and hosted.
+    const keptV1After = await callBoth('paper.estimate', { jobId: jobV1, preview: true });
+    assert.equal((keptV1After.hosted.body.result as { sha256: string }).sha256, hostedKeptV1.sha256);
+    assert.equal((keptV1After.local as { ok: true; result: { sha256: string } }).result.sha256, localKeptV1.sha256);
+
+    const jobV2 = 'SYN-ALW-V2';
+    const seededV2 = await seedAllowanceJob(async (op, input) => (await callBoth(op, input)).hosted, jobV2, true);
+    const workingV2Hosted = await postOp(harness.env, access.authOptions, 'paper.estimate', { jobId: jobV2, preview: true }, { jwt: access.ownerJwt });
+    const workingV2Local = runOperation(localStore, 'paper.estimate', { jobId: jobV2, preview: true }, { kind: 'person' }, fixedNow, fixedToday, true);
+    assert.equal(workingV2Hosted.status, 200);
+    assert.equal(workingV2Local.ok, true);
+    const workingV2HostedRes = workingV2Hosted.body.result as { sha256: string; preview: { model: { allowances?: { note: string; disclosure?: { version: number; paper: string } } } } };
+    const workingV2LocalRes = (workingV2Local as { ok: true; result: typeof workingV2HostedRes }).result;
+    assert.equal(workingV2HostedRes.preview.model.allowances?.disclosure, undefined, 'hosted working proposal stays on explicit synthetic v1 default');
+    assert.equal(workingV2LocalRes.preview.model.allowances?.disclosure?.version, 2);
+    assert.equal(workingV2LocalRes.preview.model.allowances?.note, v2Body);
+    assert.notEqual(workingV2LocalRes.sha256, workingV2HostedRes.sha256);
+
+    const acceptedV2 = await callBoth('estimate.accept', {
+      jobId: jobV2,
+      requestId: 'alw-v2-accept',
+      estimateRevision: seededV2.revision,
+    });
+    assert.equal(acceptedV2.hosted.status, 200);
+    assert.equal(acceptedV2.local.ok, true);
+
+    const hostedV2Prop = await postOp(harness.env, access.authOptions, 'paper.estimate', { jobId: jobV2, preview: true }, { jwt: access.ownerJwt });
+    const localV2Prop = runOperation(localStore, 'paper.estimate', { jobId: jobV2, preview: true }, { kind: 'person' }, fixedNow, fixedToday, true);
+    assert.equal(hostedV2Prop.status, 200);
+    assert.equal(localV2Prop.ok, true);
+    const hostedV2Res = hostedV2Prop.body.result as { sha256: string; preview: { model: { allowances?: { note: string; disclosure?: { version: number; paper: string; sha256: string; wordingSha256: string } } } } };
+    const localV2Res = (localV2Prop as { ok: true; result: typeof hostedV2Res }).result;
+    assert.equal(hostedV2Res.preview.model.allowances?.disclosure, undefined, 'hosted stays on explicit synthetic v1 default');
+    assert.equal(localV2Res.preview.model.allowances?.disclosure?.version, 2);
+    assert.equal(localV2Res.preview.model.allowances?.disclosure?.paper, 'proposal.allowance_disclosure');
+    assert.equal(localV2Res.preview.model.allowances?.note, v2Body);
+    assert.notEqual(localV2Res.sha256, hostedV2Res.sha256);
+
+    // 4. Local sample allowance disclosure blocks acceptance for allowance jobs with 422 wording_is_sample while non-allowance jobs accept cleanly.
+    const loadedSample = runOperation(localStore, 'documents.load_wording', {
+      baseRevision: wordingRev,
+      requestId: 'load-alw-sample',
+      pack: {
+        schema: 'wording-pack/v1',
+        source: 'Synthetic Sample Pack',
+        sample: true,
+        papers: { 'proposal.allowance_disclosure': { body: 'Synthetic sample allowance wording.' } },
+      },
+    }, { kind: 'person' }, fixedNow, fixedToday, true);
+    assert.equal(loadedSample.ok, true);
+
+    const localCall = async (op: string, input: Record<string, unknown>) => {
+      const answer = runOperation(localStore, op, input, { kind: 'person' }, fixedNow, fixedToday, true);
+      return { status: httpStatus(answer), body: answer as unknown as Record<string, unknown> };
+    };
+    const sampleAlw = await seedAllowanceJob(localCall, 'SYN-ALW-SAMPLE', true);
+    const refusedSample = runOperation(localStore, 'estimate.accept', {
+      jobId: 'SYN-ALW-SAMPLE',
+      requestId: 'alw-sample-refuse',
+      estimateRevision: sampleAlw.revision,
+    }, { kind: 'person' }, fixedNow, fixedToday, true);
+    assert.equal(refusedSample.ok, false);
+    assert.equal(httpStatus(refusedSample), 422);
+    if (!refusedSample.ok) assert.equal(refusedSample.error.code, 'wording_is_sample');
+
+    const noAlw = await seedAllowanceJob(localCall, 'SYN-NO-ALW', false);
+    const acceptedNoAlw = runOperation(localStore, 'estimate.accept', {
+      jobId: 'SYN-NO-ALW',
+      requestId: 'no-alw-accept',
+      estimateRevision: noAlw.revision,
+    }, { kind: 'person' }, fixedNow, fixedToday, true);
+    assert.equal(acceptedNoAlw.ok, true);
   } finally {
     harness.close();
     rmSync(dir, { recursive: true, force: true });

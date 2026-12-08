@@ -257,8 +257,9 @@ test('Projects CLI file import and MCP share the Documents store and the Setting
       env: { PROJECTS_API: api.api, PROJECTS_ACTOR_LABEL: 'Synthetic MCP' }, stderr: 'pipe',
     }));
     const tools = (await client.listTools()).tools;
-    assert.equal(tools.filter((tool) => tool.name.startsWith('documents_')).length, 7);
+    assert.equal(tools.filter((tool) => tool.name.startsWith('documents_')).length, 10);
     assert.equal(tools.find((tool) => tool.name === 'documents_remove_wording')?.annotations?.destructiveHint, true);
+    assert.equal(tools.find((tool) => tool.name === 'documents_remove_contract_template')?.annotations?.destructiveHint, true);
     const file = join(api.directory, 'synthetic-wording.json');
     const flags = ['--baseRevision', '1', '--requestId', 'load-file', '--file', file];
     for (const fileText of ['not JSON', ' '.repeat(wordingFileLimit + 1)]) {
