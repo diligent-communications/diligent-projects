@@ -560,3 +560,32 @@ test('a queued start answered 423 schedule_save_busy reads the server first, the
   assert.equal(box.record?.saveState, 'synced');
   assert.equal(taskById(server.saved()!.document, 'excavation').complete, true);
 });
+
+test('explicit 501 operation_not_hosted_yet and 401 unauthorized refuse cleanly without retry loops', async () => {
+  const server = httpServer({ revision: 1, document: base });
+  const transport = httpScheduleTransport(server.fetcher);
+
+  // 501 operation_not_hosted_yet on schedule.start returns an explicit refusal instead of throwing no-answer.
+  server.refuse.push({ status: 501, code: 'operation_not_hosted_yet' });
+  const startUnhosted = await sendScheduleStart({ jobId: 'SYN-JOB-1', requestId: 'start-501', templateId: base.templateId }, server.fetcher);
+  assert.deepEqual([startUnhosted.kind, startUnhosted.kind === 'refused' ? startUnhosted.code : null], ['refused', 'operation_not_hosted_yet']);
+
+  // 501 operation_not_hosted_yet on schedule.save settles as refused instead of entering an uncertain retry loop.
+  server.refuse.push({ status: 501, code: 'operation_not_hosted_yet' });
+  const record501 = editLocal(localFromServer('SYN-JOB-1', { revision: 1, document: base }), { kind: 'setDuration', taskId: 'slab', durationDays: 2 }, ids());
+  const holder501 = holder(record501);
+  assert.equal(await syncScheduleOnce({ ...holder501.access, get: () => holder501.box.record! }, transport, { retryScheduled: true }), 'sent');
+  assert.deepEqual([holder501.box.record?.saveState, holder501.box.record?.refusal?.code], ['refused', 'operation_not_hosted_yet']);
+
+  // 401 unauthorized on schedule.start and schedule.save surfaces refusal cleanly and preserves device edits.
+  server.refuse.push({ status: 401, code: 'unauthorized' });
+  const startUnauth = await sendScheduleStart({ jobId: 'SYN-JOB-1', requestId: 'start-401', templateId: base.templateId }, server.fetcher);
+  assert.deepEqual([startUnauth.kind, startUnauth.kind === 'refused' ? startUnauth.code : null], ['refused', 'unauthorized']);
+
+  server.refuse.push({ status: 401, code: 'unauthorized' });
+  const record401 = editLocal(localFromServer('SYN-JOB-1', { revision: 1, document: base }), { kind: 'setDuration', taskId: 'slab', durationDays: 3 }, ids());
+  const holder401 = holder(record401);
+  assert.equal(await syncScheduleOnce({ ...holder401.access, get: () => holder401.box.record! }, transport, { retryScheduled: true }), 'sent');
+  assert.deepEqual([holder401.box.record?.saveState, holder401.box.record?.refusal?.code], ['refused', 'unauthorized']);
+  assert.equal(taskById(holder401.box.record!.document, 'slab').durationDays, 3);
+});

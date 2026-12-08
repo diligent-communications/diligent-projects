@@ -31,7 +31,6 @@ import { lookupBills, preflightBill, suggestMatches, unresolvedBills } from '../
 import { acceptedLineMarkup, emptyAllowanceItems, estimateProjectCost, estimateRows, formatCents, groupedEstimateAmounts, maxUnlockReasonLength, projectLine, readEstimateDraft, type StructuredEstimate } from '../src/estimate/model.ts';
 import { canonicalJson } from '../src/jobs/revision.ts';
 import { buildPacket, estimatePacketDigest, groupedEstimateEntries, ownerEstimateItems, type Packet } from '../src/jobs/packet.ts';
-import { documentProblem, schedulePhaseTasks, scheduleTaskStatus, type IsoDate, type ScheduleTask } from '../src/schedule/model.ts';
 import {
   OperationFailure,
   historyView,
@@ -58,6 +57,7 @@ import { keepDrawPaper, paperProfile, stageDrawInvoicePaper, stageAcceptedPropos
 import { drawPaper, drawPaperFileName } from '../src/documents/draw-paper.ts';
 import type { KeptDrawPaper } from '../src/documents/paper.ts';
 import { proposalPaper, proposalPaperReadiness } from '../src/documents/proposal-paper.ts';
+import { readDatedScheduleFromPort } from './schedule-read.ts';
 import { scheduleStoreFor } from './schedule-operations.ts';
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -779,22 +779,7 @@ export { readAcceptedEstimatePacket };
 export function readDatedProposalSchedule(
   store: JobStore, jobId: string, damagedMessage = 'The saved Schedule could not be read. The estimate was not accepted.',
 ): Packet['datedSchedule'] {
-  const saved = scheduleStoreFor(store).read(jobId);
-  if (!saved) return undefined;
-  const { document } = saved;
-  if (documentProblem(jobId, document)) {
-    throw new OperationFailure('store_damaged', damagedMessage, { jobId });
-  }
-  const datedTasks = document.tasks.filter((task): task is ScheduleTask & { start: IsoDate; finish: IsoDate } =>
-    task.start !== null && task.finish !== null);
-  const dated = schedulePhaseTasks(document.phases, datedTasks).map(({ phase, tasks }) => ({
-    phaseId: phase.phaseId,
-    name: phase.name,
-    tasks: tasks.map((task) => ({
-      taskId: task.taskId, name: task.name, start: task.start, finish: task.finish, status: scheduleTaskStatus(task),
-    })),
-  }));
-  return dated.length ? dated : undefined;
+  return readDatedScheduleFromPort(scheduleStoreFor(store), jobId, damagedMessage);
 }
 
 function freezeAcceptedEstimatePacket(
