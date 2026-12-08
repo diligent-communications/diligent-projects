@@ -1,0 +1,61 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "diligent-projects",
+  "main": "cloudflare/worker.ts",
+  "compatibility_date": "2026-10-30",
+  "compatibility_flags": ["nodejs_compat"],
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "PROJECTS_WORKSPACE",
+        "class_name": "ProjectsWorkspaceDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["ProjectsWorkspaceDO"]
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "PROJECTS_FILES",
+      "bucket_name": "diligent-projects-files"
+    }
+  ],
+  "vars": {
+    "WORKSPACE_ID": "default"
+  },
+  "observability": {
+    "enabled": true
+  },
+  "env": {
+    "preview": {
+      "name": "diligent-projects-preview",
+      "durable_objects": {
+        "bindings": [
+          {
+            "name": "PROJECTS_WORKSPACE",
+            "class_name": "ProjectsWorkspaceDO"
+          }
+        ]
+      },
+      "r2_buckets": [
+        {
+          "binding": "PROJECTS_FILES",
+          "bucket_name": "diligent-projects-preview-files"
+        }
+      ],
+      "vars": {
+        "WORKSPACE_ID": "synthetic-preview"
+      }
+    }
+  }
+}

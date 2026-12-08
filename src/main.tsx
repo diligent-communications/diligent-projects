@@ -11,6 +11,7 @@ import './design/ui.css';
 import './design/sheet.css';
 import './design/paper.css';
 import { JobApp } from './ui/JobApp';
+import { HostedAuthGate } from './ui/HostedAuthGate';
 import { deviceStorage, discardOldLayouts } from './grid/layout';
 import { startDeviceEdits } from './offline/device-edits-bridge';
 import { startDeviceProfile } from './offline/device-profile';
@@ -39,6 +40,8 @@ startDeviceEdits();
 
 createRoot(root).render(
   <StrictMode>
-    <JobApp />
+    <HostedAuthGate>
+      <JobApp />
+    </HostedAuthGate>
   </StrictMode>,
 );

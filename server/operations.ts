@@ -9,14 +9,11 @@
 import type { Actor } from '../src/jobs/revision.ts';
 import { localToday } from '../src/schedule/model.ts';
 import {
-  OperationFailure,
-  frameworkRefusals,
-  jsonSchema,
-  validActor,
-  validateInput,
+  executeOperation,
+  formatCatalogView,
+  workflowHttpStatus,
   type OperationAnswer,
   type OperationDefinition,
-  type OperationRefusal,
   type Workflow,
 } from './catalog.ts';
 import { estimateWorkflow } from './estimate-operations.ts';
@@ -65,15 +62,7 @@ const workflowByOperation = new Map<string, Workflow>(workflows.flatMap((workflo
  * may answer the same code with different statuses. The CLI and MCP server report the same code without a status.
  */
 export function httpStatus(answer: OperationAnswer): number {
-  if (answer.ok) return 200;
-  const { code } = answer.error;
-  const workflow = workflowByOperation.get(answer.operation);
-  if (workflow && Object.hasOwn(workflow.refusals, code)) return workflow.refusals[code]!;
-  if (Object.hasOwn(frameworkRefusals, code)) return frameworkRefusals[code]!;
-  if (workflow) return workflow.defaultRefusalStatus ?? 400;
-  // An app route's refusal names no operation: any workflow's table answers it, else 400.
-  for (const each of workflows) if (Object.hasOwn(each.refusals, code)) return each.refusals[code]!;
-  return 400;
+  return workflowHttpStatus(workflows, workflowByOperation, answer);
 }
 
 export function findOperation(name: string): OperationDefinition | undefined {
@@ -82,20 +71,7 @@ export function findOperation(name: string): OperationDefinition | undefined {
 
 /** The catalog without its handlers: what `GET /api/operations`, `projects catalog` and the parity doc describe. */
 export function catalogView() {
-  return operations.map((operation) => ({
-    name: operation.name,
-    title: operation.title,
-    description: operation.description,
-    access: operation.access,
-    revisioned: operation.revisioned,
-    idempotent: operation.idempotent,
-    destructive: operation.destructive,
-    app: operation.app,
-    http: [`POST /api/operations/${operation.name}`, ...operation.appRoutes],
-    cli: `projects ${operation.name}`,
-    mcpTool: operation.tool,
-    inputSchema: jsonSchema(operation.input),
-  }));
+  return formatCatalogView(operations);
 }
 
 /** Run one catalog operation. Every way in (HTTP, CLI, MCP) ends here. */
@@ -112,29 +88,5 @@ export function runOperation(
   if (!definition) {
     return { ok: false, operation: name, error: { code: 'unknown_operation', message: `There is no operation named ${name}. Run "projects help" to list them.` } };
   }
-  const checkedActor = validActor(actor);
-  if (!checkedActor) {
-    return {
-      ok: false,
-      operation: definition.name,
-      error: { code: 'invalid_input', message: 'actor must be { "kind": "person" | "agent", "label"?: string }.', details: { field: 'actor' } },
-    };
-  }
-  try {
-    const input = validateInput(definition, rawInput ?? {});
-    return { ok: true, operation: definition.name, result: definition.run({ store, actor: checkedActor, now, today, owner }, input) };
-  } catch (error) {
-    if (error instanceof OperationFailure) {
-      const refusal: OperationRefusal = { code: error.code, message: error.message };
-      if (error.details) refusal.details = error.details;
-      return { ok: false, operation: definition.name, error: refusal };
-    }
-    if (error instanceof Error && error.message === 'store_damaged') {
-      return { ok: false, operation: definition.name, error: { code: 'store_damaged', message: 'The local store could not be read. It was not replaced.' } };
-    }
-    if (error instanceof Error && error.message === 'invalid_id') {
-      return { ok: false, operation: definition.name, error: { code: 'invalid_input', message: 'An ID has characters IDs do not allow.' } };
-    }
-    throw error;
-  }
+  return executeOperation(definition, store, rawInput, actor, { now, today, owner });
 }

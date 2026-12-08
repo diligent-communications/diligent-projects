@@ -1,0 +1,72 @@
+.hosted-auth-shell {
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  padding: var(--base-size-16);
+  background: var(--theme-window);
+  color: var(--theme-text);
+}
+
+.hosted-auth-panel {
+  width: 100%;
+  max-width: 24rem;
+  display: grid;
+  gap: var(--base-size-16);
+  padding: var(--base-size-24);
+  background: var(--theme-panel);
+  border: var(--borderWidth-thin) solid var(--theme-border);
+  border-radius: var(--borderRadius-medium);
+}
+
+.hosted-auth-brand {
+  display: flex;
+  align-items: center;
+  gap: var(--base-size-12);
+}
+
+.hosted-auth-mark {
+  width: var(--base-size-24);
+  height: var(--base-size-24);
+  flex: none;
+}
+
+.hosted-auth-heading {
+  margin: 0;
+  font-size: var(--base-text-size-lg);
+  font-weight: var(--base-text-weight-semibold);
+  line-height: var(--base-text-lineHeight-tight);
+  letter-spacing: -0.02em;
+  color: var(--theme-text);
+}
+
+.hosted-auth-copy {
+  margin: 0;
+  font-size: var(--base-text-size-sm);
+  line-height: var(--base-text-lineHeight-normal);
+  color: var(--theme-text-muted);
+}
+
+.hosted-auth-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--base-size-8);
+  padding-top: var(--base-size-4);
+}
+
+@media (max-width: 600px) {
+  .hosted-auth-panel {
+    padding: var(--base-size-20);
+  }
+
+  .hosted-auth-actions .button {
+    min-height: var(--base-size-44);
+  }
+
+  .hosted-auth-actions {
+    display: grid;
+  }
+
+  .hosted-auth-actions .button {
+    width: 100%;
+  }
+}

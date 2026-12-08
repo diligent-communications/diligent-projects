@@ -1,0 +1,560 @@
+/**
+ * Authoritative SQLite-backed workspace store for Cloudflare Durable Objects.
+ *
+ * Implements the shared `JobStore` contract synchronously over `ctx.storage.sql` + `ctx.storage.transactionSync()`
+ * so every create, revisioned save, and idempotency journal entry commits in one ACID SQLite transaction inside
+ * the workspace's single-writer Durable Object.
+ */
+import {
+  canonicalJson,
+  createServerJob,
+  submitSnapshot,
+  warrantyAt,
+  type Actor,
+  type HistoryEntry,
+  type JobDocument,
+  type JobSnapshot,
+  type JobWarranty,
+  type ServerJob,
+  type SubmitResult,
+  type WriteMeta,
+} from '../src/jobs/revision.ts';
+import { themePresets } from '../src/theme/presets.js';
+import { defaultChoice, themeModes, type ThemeList, type ThemeMode } from '../src/theme/theme.js';
+import { OperationFailure } from '../server/catalog.ts';
+import {
+  hashBytes,
+  isDocumentId,
+  isStorageId,
+  type ApplyRequest,
+  type ApplyResult,
+  type JobStore,
+  type StoredJob,
+  type WarrantyChange,
+} from '../server/job-store-types.ts';
+import type { TransactionalStorageLike } from './types.ts';
+
+export type StoredDocumentRecord = {
+  document: JobDocument;
+  r2Key: string;
+  createdAt: string;
+};
+
+type JobRow = {
+  job_id: string;
+  revision: number;
+  snapshot_json: string;
+  created_by_json: string | null;
+  created_at: string | null;
+  warranty_changes_json: string;
+};
+
+type RevisionRow = {
+  revision: number;
+  snapshot_json: string;
+  history_entry_json: string | null;
+};
+
+type OperationRow = {
+  op_id: string;
+  content_hash: string;
+  ack_json: string;
+};
+
+type DocumentRow = {
+  document_id: string;
+  name: string;
+  media_type: string;
+  byte_length: number;
+  sha256: string;
+  r2_key: string;
+  created_at: string;
+};
+
+type AppearanceRow = {
+  revision: number;
+  choice_json: string;
+  journal_json: string;
+};
+
+type AppearanceChoice = { mode: ThemeMode; theme: string };
+type AppearanceJournalEntry = { hash: string; revision: number; choice: AppearanceChoice };
+
+const starterThemes = themePresets.map(({ id, name, source }) => ({ id, name, source, kind: 'starter' as const }));
+const starterIds = new Set(starterThemes.map((item) => item.id));
+
+export type HostedWorkspaceStore = JobStore & {
+  readDocumentRecord: (jobId: string, documentId: string) => StoredDocumentRecord | null;
+  commitDocumentRecord: (jobId: string, document: JobDocument, r2Key: string, at: string) => JobDocument;
+  listAppearance: () => ThemeList;
+  chooseAppearance: (write: { baseRevision: number; requestId: string; hash: string; mode: ThemeMode; theme?: string }) => {
+    revision: number;
+    choice: AppearanceChoice;
+    requestId: string;
+    replayed: boolean;
+  };
+};
+
+function requireId(value: string) {
+  if (!isStorageId(value)) throw new Error('invalid_id');
+}
+
+function parseJson<T>(raw: string): T {
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    throw new Error('store_damaged');
+  }
+}
+
+export function initWorkspaceSchema(storage: TransactionalStorageLike): void {
+  storage.sql.exec(`
+    CREATE TABLE IF NOT EXISTS jobs (
+      job_id TEXT PRIMARY KEY,
+      revision INTEGER NOT NULL,
+      snapshot_json TEXT NOT NULL,
+      created_by_json TEXT,
+      created_at TEXT,
+      warranty_changes_json TEXT NOT NULL DEFAULT '{}',
+      updated_at TEXT NOT NULL
+    )
+  `);
+  storage.sql.exec(`
+    CREATE TABLE IF NOT EXISTS job_revisions (
+      job_id TEXT NOT NULL,
+      revision INTEGER NOT NULL,
+      snapshot_json TEXT NOT NULL,
+      history_entry_json TEXT,
+      PRIMARY KEY (job_id, revision)
+    )
+  `);
+  storage.sql.exec(`
+    CREATE TABLE IF NOT EXISTS job_operations (
+      job_id TEXT NOT NULL,
+      op_id TEXT NOT NULL,
+      content_hash TEXT NOT NULL,
+      ack_json TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (job_id, op_id)
+    )
+  `);
+  storage.sql.exec(`
+    CREATE TABLE IF NOT EXISTS job_documents (
+      job_id TEXT NOT NULL,
+      document_id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      media_type TEXT NOT NULL,
+      byte_length INTEGER NOT NULL,
+      sha256 TEXT NOT NULL,
+      r2_key TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (job_id, document_id)
+    )
+  `);
+  storage.sql.exec(`
+    CREATE TABLE IF NOT EXISTS appearance_state (
+      singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+      revision INTEGER NOT NULL,
+      choice_json TEXT NOT NULL,
+      journal_json TEXT NOT NULL
+    )
+  `);
+}
+
+export function createHostedWorkspaceStore(storage: TransactionalStorageLike, workspaceId = 'default'): HostedWorkspaceStore {
+  initWorkspaceSchema(storage);
+
+  function readJobRow(jobId: string): JobRow | null {
+    const rows = storage.sql.exec<JobRow>(
+      'SELECT job_id, revision, snapshot_json, created_by_json, created_at, warranty_changes_json FROM jobs WHERE job_id = ?',
+      jobId,
+    ).toArray();
+    return rows[0] ?? null;
+  }
+
+  function loadHistory(jobId: string): HistoryEntry[] {
+    const rows = storage.sql.exec<RevisionRow>(
+      'SELECT revision, snapshot_json, history_entry_json FROM job_revisions WHERE job_id = ? ORDER BY revision ASC',
+      jobId,
+    ).toArray();
+    const history: HistoryEntry[] = [];
+    for (const row of rows) {
+      if (row.history_entry_json) history.push(parseJson<HistoryEntry>(row.history_entry_json));
+    }
+    return history;
+  }
+
+  function reconstructServerJob(row: JobRow): ServerJob {
+    const snapshot = parseJson<JobSnapshot>(row.snapshot_json);
+    const warrantyChanges = parseJson<Record<string, JobWarranty | null>>(row.warranty_changes_json);
+    const revRows = storage.sql.exec<RevisionRow>(
+      'SELECT revision, snapshot_json, history_entry_json FROM job_revisions WHERE job_id = ? ORDER BY revision ASC',
+      row.job_id,
+    ).toArray();
+    const opRows = storage.sql.exec<OperationRow>(
+      'SELECT op_id, content_hash, ack_json FROM job_operations WHERE job_id = ?',
+      row.job_id,
+    ).toArray();
+    const snapshots: Record<string, JobSnapshot> = {};
+    const history: HistoryEntry[] = [];
+    for (const rev of revRows) {
+      snapshots[String(rev.revision)] = parseJson<JobSnapshot>(rev.snapshot_json);
+      if (rev.history_entry_json) history.push(parseJson<HistoryEntry>(rev.history_entry_json));
+    }
+    const operations: ServerJob['operations'] = {};
+    for (const op of opRows) {
+      operations[op.op_id] = { contentHash: op.content_hash, ack: parseJson(op.ack_json) };
+    }
+    const job: ServerJob = {
+      revision: row.revision,
+      snapshot,
+      operations,
+      history,
+      snapshots,
+    };
+    if (row.created_by_json) job.createdBy = parseJson<Actor>(row.created_by_json);
+    if (row.created_at) job.createdAt = row.created_at;
+    if (Object.keys(warrantyChanges).length > 0) job.warrantyChanges = warrantyChanges;
+    return job;
+  }
+
+  function apply(
+    jobId: string,
+    request: ApplyRequest,
+    next: (current: JobSnapshot) => JobSnapshot,
+    designate?: WarrantyChange,
+  ): ApplyResult {
+    requireId(jobId);
+    if (!isStorageId(request.opId)) throw new Error('invalid_id');
+    return storage.transactionSync(() => {
+      const row = readJobRow(jobId);
+      if (!row) return { status: 'rejected', reason: 'unknown_job' };
+
+      const existingOp = storage.sql.exec<OperationRow>(
+        'SELECT op_id, content_hash, ack_json FROM job_operations WHERE job_id = ? AND op_id = ?',
+        jobId,
+        request.opId,
+      ).toArray()[0];
+
+      if (existingOp) {
+        if (existingOp.content_hash !== request.contentHash) {
+          return { status: 'rejected', reason: 'op_id_content_mismatch' };
+        }
+        const ack = parseJson<ServerJob['operations'][string]['ack']>(existingOp.ack_json);
+        const revRow = storage.sql.exec<RevisionRow>(
+          'SELECT revision, snapshot_json, history_entry_json FROM job_revisions WHERE job_id = ? AND revision = ?',
+          jobId,
+          ack.revision,
+        ).toArray()[0];
+        const serverJob = reconstructServerJob(row);
+        return {
+          status: 'accepted',
+          ack,
+          snapshot: revRow ? parseJson<JobSnapshot>(revRow.snapshot_json) : null,
+          entry: revRow?.history_entry_json ? parseJson<HistoryEntry>(revRow.history_entry_json) : null,
+          replayed: true,
+          warranty: warrantyAt(serverJob, ack.revision),
+        };
+      }
+
+      const currentSnapshot = parseJson<JobSnapshot>(row.snapshot_json);
+      if (row.revision !== request.baseRevision) {
+        return { status: 'conflict', serverRevision: row.revision, prior: currentSnapshot };
+      }
+
+      const existing = reconstructServerJob(row);
+      const nextSnapshot = next(structuredClone(existing.snapshot));
+      const warranty = designate?.(warrantyAt(existing));
+      const submitted = submitSnapshot(
+        existing,
+        { opId: request.opId, baseRevision: request.baseRevision, snapshot: nextSnapshot },
+        request.contentHash,
+        request.meta,
+      );
+      if (submitted.result.status !== 'accepted') throw new Error('store_write_refused');
+
+      const nextJob = warranty === undefined
+        ? submitted.job
+        : { ...submitted.job, warrantyChanges: { ...submitted.job.warrantyChanges, [submitted.job.revision]: warranty } };
+      const entry = nextJob.history[nextJob.history.length - 1] ?? null;
+      const nowIso = request.meta?.at ?? new Date().toISOString();
+
+      storage.sql.exec(
+        'UPDATE jobs SET revision = ?, snapshot_json = ?, warranty_changes_json = ?, updated_at = ? WHERE job_id = ?',
+        nextJob.revision,
+        JSON.stringify(nextJob.snapshot),
+        JSON.stringify(nextJob.warrantyChanges ?? {}),
+        nowIso,
+        jobId,
+      );
+      storage.sql.exec(
+        'INSERT INTO job_revisions (job_id, revision, snapshot_json, history_entry_json) VALUES (?, ?, ?, ?)',
+        jobId,
+        nextJob.revision,
+        JSON.stringify(nextJob.snapshot),
+        entry ? JSON.stringify(entry) : null,
+      );
+      storage.sql.exec(
+        'INSERT INTO job_operations (job_id, op_id, content_hash, ack_json, created_at) VALUES (?, ?, ?, ?, ?)',
+        jobId,
+        request.opId,
+        request.contentHash,
+        JSON.stringify(submitted.result),
+        nowIso,
+      );
+
+      return {
+        status: 'accepted',
+        ack: submitted.result,
+        snapshot: nextJob.snapshot,
+        entry,
+        replayed: false,
+        warranty: warrantyAt(nextJob),
+      };
+    });
+  }
+
+  function readDocumentRecord(jobId: string, documentId: string): StoredDocumentRecord | null {
+    requireId(jobId);
+    if (!isDocumentId(documentId)) throw new Error('invalid_id');
+    const row = storage.sql.exec<DocumentRow>(
+      'SELECT document_id, name, media_type, byte_length, sha256, r2_key, created_at FROM job_documents WHERE job_id = ? AND document_id = ?',
+      jobId,
+      documentId,
+    ).toArray()[0];
+    if (!row) return null;
+    return {
+      document: {
+        id: row.document_id,
+        name: row.name,
+        mediaType: row.media_type,
+        byteLength: row.byte_length,
+        sha256: row.sha256,
+      },
+      r2Key: row.r2_key,
+      createdAt: row.created_at,
+    };
+  }
+
+  function commitDocumentRecord(jobId: string, document: JobDocument, r2Key: string, at: string): JobDocument {
+    requireId(jobId);
+    if (!isDocumentId(document.id)) throw new Error('invalid_id');
+    return storage.transactionSync(() => {
+      if (!readJobRow(jobId)) throw new OperationFailure('unknown_job', `No job has the ID ${jobId}.`);
+      const existing = readDocumentRecord(jobId, document.id);
+      if (existing) {
+        const same = existing.document.name === document.name
+          && existing.document.mediaType === document.mediaType
+          && existing.document.byteLength === document.byteLength
+          && existing.document.sha256 === document.sha256;
+        if (!same) throw new Error('document_id_exists');
+        return existing.document;
+      }
+      storage.sql.exec(
+        'INSERT INTO job_documents (job_id, document_id, name, media_type, byte_length, sha256, r2_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        jobId,
+        document.id,
+        document.name,
+        document.mediaType,
+        document.byteLength,
+        document.sha256,
+        r2Key,
+        at,
+      );
+      return document;
+    });
+  }
+
+  function readAppearanceState(): { revision: number; choice: AppearanceChoice; journal: Record<string, AppearanceJournalEntry> } {
+    const row = storage.sql.exec<AppearanceRow>(
+      'SELECT revision, choice_json, journal_json FROM appearance_state WHERE singleton = 1',
+    ).toArray()[0];
+    if (!row) return { revision: 1, choice: { ...defaultChoice }, journal: {} };
+    return {
+      revision: row.revision,
+      choice: parseJson<AppearanceChoice>(row.choice_json),
+      journal: parseJson<Record<string, AppearanceJournalEntry>>(row.journal_json),
+    };
+  }
+
+  return {
+    directory: `cloudflare-do:${workspaceId}`,
+    createJob(jobId, snapshot, meta, warranty) {
+      requireId(jobId);
+      return storage.transactionSync(() => {
+        const existing = readJobRow(jobId);
+        if (existing) {
+          return {
+            created: false,
+            revision: existing.revision,
+            snapshot: parseJson<JobSnapshot>(existing.snapshot_json),
+          };
+        }
+        const stored = structuredClone(snapshot);
+        stored.jobId = jobId;
+        const job = createServerJob(stored, meta, warranty);
+        const nowIso = meta?.at ?? new Date().toISOString();
+        storage.sql.exec(
+          'INSERT INTO jobs (job_id, revision, snapshot_json, created_by_json, created_at, warranty_changes_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+          jobId,
+          job.revision,
+          JSON.stringify(job.snapshot),
+          job.createdBy ? JSON.stringify(job.createdBy) : null,
+          job.createdAt ?? null,
+          JSON.stringify(job.warrantyChanges ?? {}),
+          nowIso,
+        );
+        storage.sql.exec(
+          'INSERT INTO job_revisions (job_id, revision, snapshot_json, history_entry_json) VALUES (?, ?, ?, ?)',
+          jobId,
+          1,
+          JSON.stringify(job.snapshot),
+          null,
+        );
+        return { created: true, revision: 1, snapshot: stored };
+      });
+    },
+    readJob(jobId) {
+      requireId(jobId);
+      const row = readJobRow(jobId);
+      if (!row) return null;
+      const snapshot = parseJson<JobSnapshot>(row.snapshot_json);
+      const history = loadHistory(jobId);
+      const job: StoredJob = { revision: row.revision, snapshot, history };
+      if (row.created_by_json) job.createdBy = parseJson<Actor>(row.created_by_json);
+      if (row.created_at) job.createdAt = row.created_at;
+      const warrantyChanges = parseJson<Record<string, JobWarranty | null>>(row.warranty_changes_json);
+      const warranty = warrantyAt({ revision: row.revision, snapshot, operations: {}, history, warrantyChanges });
+      if (warranty) job.warranty = warranty;
+      return job;
+    },
+    listJobs() {
+      const rows = storage.sql.exec<JobRow>(
+        'SELECT job_id, revision, snapshot_json, created_by_json, created_at, warranty_changes_json FROM jobs ORDER BY job_id ASC',
+      ).toArray();
+      return rows.map((row) => {
+        const snapshot = parseJson<JobSnapshot>(row.snapshot_json);
+        const warrantyChanges = parseJson<Record<string, JobWarranty | null>>(row.warranty_changes_json);
+        const warranty = warrantyAt({ revision: row.revision, snapshot, operations: {}, history: [], warrantyChanges });
+        return {
+          jobId: snapshot.jobId,
+          customerName: snapshot.customerName,
+          siteLabel: snapshot.siteLabel,
+          ...(warranty ? { warranty } : {}),
+        };
+      });
+    },
+    readRevision(jobId, revision) {
+      requireId(jobId);
+      if (!Number.isSafeInteger(revision) || revision < 1) return null;
+      const row = readJobRow(jobId);
+      if (!row || revision > row.revision) return null;
+      const revRow = storage.sql.exec<RevisionRow>(
+        'SELECT revision, snapshot_json, history_entry_json FROM job_revisions WHERE job_id = ? AND revision = ?',
+        jobId,
+        revision,
+      ).toArray()[0];
+      if (!revRow) return null;
+      const snapshot = parseJson<JobSnapshot>(revRow.snapshot_json);
+      const entry = revRow.history_entry_json ? parseJson<HistoryEntry>(revRow.history_entry_json) : null;
+      const found: NonNullable<ReturnType<JobStore['readRevision']>> = { revision, snapshot, entry };
+      if (revision === 1 && row.created_by_json) found.createdBy = parseJson<Actor>(row.created_by_json);
+      const warrantyChanges = parseJson<Record<string, JobWarranty | null>>(row.warranty_changes_json);
+      const warranty = warrantyAt({ revision: row.revision, snapshot, operations: {}, history: [], warrantyChanges }, revision);
+      if (warranty) found.warranty = warranty;
+      return found;
+    },
+    apply,
+    submit(jobId, request, meta, prepare): SubmitResult {
+      const contentHash = hashBytes(
+        new TextEncoder().encode(canonicalJson({ snapshot: request.snapshot, baseRevision: request.baseRevision, actor: meta?.actor ?? null })),
+      );
+      const result = apply(
+        jobId,
+        { opId: request.opId, baseRevision: request.baseRevision, contentHash, meta },
+        (current) => (prepare ? prepare(current) : request.snapshot),
+      );
+      if (result.status === 'rejected') return { status: 'rejected', reason: result.reason, opId: request.opId };
+      if (result.status === 'conflict') {
+        return {
+          status: 'conflict',
+          reason: 'stale_base_revision',
+          granularity: 'whole-draft',
+          productionChoice: false,
+          opId: request.opId,
+          baseRevision: request.baseRevision,
+          serverRevision: result.serverRevision,
+          prior: result.prior,
+          attempted: request.snapshot,
+        };
+      }
+      return result.ack;
+    },
+    readSnapshots(jobId) {
+      requireId(jobId);
+      const rows = storage.sql.exec<RevisionRow>(
+        'SELECT revision, snapshot_json, history_entry_json FROM job_revisions WHERE job_id = ? ORDER BY revision DESC',
+        jobId,
+      ).toArray();
+      return rows.map((row) => ({ revision: row.revision, snapshot: parseJson<JobSnapshot>(row.snapshot_json) }));
+    },
+    stageDocument() {
+      throw new Error('use_r2_document_custody');
+    },
+    commitDocument() {
+      throw new Error('use_r2_document_custody');
+    },
+    putDocument() {
+      throw new Error('use_r2_document_custody');
+    },
+    readDocument() {
+      return null;
+    },
+    readDocumentRecord,
+    commitDocumentRecord,
+    listAppearance(): ThemeList {
+      const state = readAppearanceState();
+      return { revision: state.revision, choice: state.choice, themes: [...starterThemes] };
+    },
+    chooseAppearance(write) {
+      if (!themeModes.includes(write.mode)) {
+        throw new OperationFailure('invalid_input', 'mode must be system, light or dark.');
+      }
+      return storage.transactionSync(() => {
+        const state = readAppearanceState();
+        const prior = Object.hasOwn(state.journal, write.requestId) ? state.journal[write.requestId] : undefined;
+        if (prior) {
+          if (prior.hash !== write.hash) {
+            throw new OperationFailure('request_id_reused', 'This requestId was already used for a different request.');
+          }
+          return { revision: prior.revision, choice: prior.choice, requestId: write.requestId, replayed: true };
+        }
+        if (state.revision !== write.baseRevision) {
+          throw new OperationFailure('stale_base_revision', `Appearance is at revision ${state.revision}, not ${write.baseRevision}.`, {
+            baseRevision: write.baseRevision,
+            serverRevision: state.revision,
+          });
+        }
+        const nextTheme = write.theme ?? state.choice.theme;
+        if (!starterIds.has(nextTheme)) {
+          throw new OperationFailure('unknown_theme', 'That theme is unavailable. Read theme.list for the available themes.');
+        }
+        const nextRevision = state.revision + 1;
+        const nextChoice: AppearanceChoice = { mode: write.mode, theme: nextTheme };
+        const nextJournal = {
+          ...state.journal,
+          [write.requestId]: { hash: write.hash, revision: nextRevision, choice: nextChoice },
+        };
+        storage.sql.exec(
+          `INSERT INTO appearance_state (singleton, revision, choice_json, journal_json)
+           VALUES (1, ?, ?, ?)
+           ON CONFLICT(singleton) DO UPDATE SET revision = excluded.revision, choice_json = excluded.choice_json, journal_json = excluded.journal_json`,
+          nextRevision,
+          JSON.stringify(nextChoice),
+          JSON.stringify(nextJournal),
+        );
+        return { revision: nextRevision, choice: nextChoice, requestId: write.requestId, replayed: false };
+      });
+    },
+  };
+}
