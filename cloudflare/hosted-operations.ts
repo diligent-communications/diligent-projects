@@ -125,7 +125,7 @@ export const REQUIRED_HOSTED_ACCEPT_BUSINESS_FIELDS = [
  * On real-class workspaces (every workspace other than exact `'synthetic-preview'`), refuses `estimate.accept`
  * with an actionable `acceptance_setup_required` (409) or `wording_is_sample` (422) before freezing an empty
  * business profile or missing/unapproved applicable wording (including `proposal.allowance_disclosure` on an
- * allowance job).
+ * allowance job). Missing `contract.terms` does not block Estimate acceptance; loaded sample wording is still refused.
  */
 export function checkHostedRealWorkspaceAcceptSetup(params: {
   workspaceId: string;
@@ -149,10 +149,7 @@ export function checkHostedRealWorkspaceAcceptSetup(params: {
   const missingWordingKeys: string[] = [];
   const missingWordingLabels: string[] = [];
   const contractTerms = params.wording.papers['contract.terms'];
-  if (!contractTerms || !contractTerms.slots.body.trim()) {
-    missingWordingKeys.push('contract.terms');
-    missingWordingLabels.push('Contract terms');
-  } else if (contractTerms.sample) {
+  if (contractTerms?.sample) {
     throw new DrawsRefusal('wording_is_sample', 'Wording for contract.terms is sample wording and cannot be accepted.', {
       paper: 'contract.terms',
     });

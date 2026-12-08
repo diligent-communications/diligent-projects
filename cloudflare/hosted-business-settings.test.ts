@@ -674,7 +674,7 @@ test('real-class hosted acceptance fails closed with actionable setup requiremen
       };
       assert.equal(err.code, 'acceptance_setup_required');
       assert.deepEqual(err.details.missingBusinessFields, ['name', 'address', 'phone', 'email', 'signerName', 'signerTitle']);
-      assert.deepEqual(err.details.missingWording, ['contract.terms', 'proposal.allowance_disclosure']);
+      assert.deepEqual(err.details.missingWording, ['proposal.allowance_disclosure']);
       assert.match(err.message, /Settings → Business/);
       assert.match(err.message, /Settings → Documents/);
       assert.equal(harness.r2.counts().puts, 0, 'blocked acceptance must write zero R2 blobs');
@@ -696,7 +696,7 @@ test('real-class hosted acceptance fails closed with actionable setup requiremen
     const revNoAlw = await importJob(call, 'SYN-NO-ALW-REAL', { withAllowance: false });
     const revWithAlw = await importJob(call, 'SYN-WITH-ALW-REAL', { withAllowance: true });
 
-    // Partial business profile (missing signerTitle and contract.terms) still fails closed.
+    // Partial business profile (missing signerTitle) still fails closed without requiring contract.terms.
     assert.equal((await call('billing.update_settings', {
       baseRevision: 1,
       requestId: 'partial-biz',
@@ -712,9 +712,9 @@ test('real-class hosted acceptance fails closed with actionable setup requiremen
     const missingSignerTitle = await call('estimate.accept', { jobId: 'SYN-NO-ALW-REAL', requestId: 'acc-part-1', estimateRevision: revNoAlw });
     assert.equal(missingSignerTitle.status, 409);
     assert.deepEqual((missingSignerTitle.body.error as { details: { missingBusinessFields: string[]; missingWording: string[] } }).details.missingBusinessFields, ['signerTitle']);
-    assert.deepEqual((missingSignerTitle.body.error as { details: { missingBusinessFields: string[]; missingWording: string[] } }).details.missingWording, ['contract.terms']);
+    assert.deepEqual((missingSignerTitle.body.error as { details: { missingBusinessFields: string[]; missingWording: string[] } }).details.missingWording, []);
 
-    // Complete required signerTitle (leaving optional website, logo, and WA notice fields empty).
+    // Complete required signerTitle (leaving optional website, logo, contract.terms, and WA notice fields empty).
     assert.equal((await call('billing.update_settings', {
       baseRevision: 2,
       requestId: 'finish-biz',
@@ -731,11 +731,11 @@ test('real-class hosted acceptance fails closed with actionable setup requiremen
     assert.equal(sampleTermsRefused.status, 422);
     assert.equal((sampleTermsRefused.body.error as { code: string }).code, 'wording_is_sample');
 
-    // Approved contract.terms unblocks non-allowance job (even with no website/logo/WA notice/allowance disclosure).
-    assert.equal((await call('documents.load_wording', {
+    // Removing sample contract.terms leaves contract.terms empty and unblocks non-allowance job acceptance.
+    assert.equal((await call('documents.remove_wording', {
       baseRevision: 2,
-      requestId: 'approved-terms',
-      pack: { schema: 'wording-pack/v1', source: 'Synthetic Approved Terms', sample: false, papers: { 'contract.terms': { body: 'Approved terms for {business}.' } } },
+      requestId: 'remove-sample-terms',
+      paper: 'contract.terms',
     })).status, 200);
     const nonAlwAccepted = await call('estimate.accept', { jobId: 'SYN-NO-ALW-REAL', requestId: 'acc-no-alw-ok', estimateRevision: revNoAlw });
     assert.equal(nonAlwAccepted.status, 200);
@@ -757,7 +757,7 @@ test('real-class hosted acceptance fails closed with actionable setup requiremen
     assert.equal(alwSample.status, 422);
     assert.equal((alwSample.body.error as { code: string }).code, 'wording_is_sample');
 
-    // Approved proposal.allowance_disclosure unblocks allowance job and freezes v2 provenance.
+    // Approved proposal.allowance_disclosure unblocks allowance job even while contract.terms remains empty.
     assert.equal((await call('documents.load_wording', {
       baseRevision: 4,
       requestId: 'approved-alw',
@@ -765,6 +765,269 @@ test('real-class hosted acceptance fails closed with actionable setup requiremen
     })).status, 200);
     const alwOk = await call('estimate.accept', { jobId: 'SYN-WITH-ALW-REAL', requestId: 'acc-alw-ok', estimateRevision: revWithAlw });
     assert.equal(alwOk.status, 200);
+  } finally {
+    harness.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('real-class hosted acceptance succeeds when contract.terms is empty, preserves sample/identity/allowance refusals with zero custody writes, and keeps accepted Proposal bytes and pricing consistent', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cf-hosted-empty-contract-terms-'));
+  const dbPath = join(dir, 'workspace.sqlite');
+  const access = await createAccessFixture();
+  const clock = '2027-03-17T19:00:00.000Z';
+  const harness = createHarness(dbPath, access.env, { workspaceId: 'default', now: () => clock });
+  const call = (op: string, input: Record<string, unknown>) =>
+    postOp(harness.env, access.authOptions, op, input, { jwt: access.ownerJwt });
+
+  const keptPaperCount = () => (harness.db.prepare('SELECT COUNT(*) AS count FROM kept_papers').get() as { count: number }).count;
+  const drawBookCount = () => (harness.db.prepare('SELECT COUNT(*) AS count FROM draws_books').get() as { count: number }).count;
+
+  try {
+    const revNoAlw = await importJob(call, 'SYN-EMPTY-TERMS-NO-ALW', { withAllowance: false });
+    const revWithAlw = await importJob(call, 'SYN-EMPTY-TERMS-ALW', { withAllowance: true });
+
+    // 1. Placeholder/empty and whitespace-only business identity refuse 409 without touching R2 or SQLite custody.
+    assert.equal((await call('billing.update_settings', {
+      baseRevision: 1,
+      requestId: 'placeholder-identity',
+      business: {
+        name: '   ',
+        address: '842 Synthetic Fir Ave',
+        phone: '360-555-0192',
+        email: 'estimating@cedarbrook.synthetic.example',
+        signerName: 'Avery Lindholm',
+        signerTitle: '',
+      },
+    })).status, 200);
+    const refusedPlaceholder = await call('estimate.accept', {
+      jobId: 'SYN-EMPTY-TERMS-NO-ALW',
+      requestId: 'refuse-placeholder',
+      estimateRevision: revNoAlw,
+    });
+    assert.equal(refusedPlaceholder.status, 409);
+    const placeholderErr = refusedPlaceholder.body.error as {
+      code: string;
+      details: { missingBusinessFields: string[]; missingWording: string[] };
+    };
+    assert.equal(placeholderErr.code, 'acceptance_setup_required');
+    assert.deepEqual(placeholderErr.details.missingBusinessFields, ['name', 'signerTitle']);
+    assert.deepEqual(placeholderErr.details.missingWording, []);
+    assert.equal(harness.r2.counts().puts, 0, 'placeholder identity refusal must write zero R2 objects');
+    assert.equal(keptPaperCount(), 0, 'placeholder identity refusal must write zero kept_papers rows');
+    assert.equal(drawBookCount(), 0, 'placeholder identity refusal must commit zero draw books');
+
+    // 2. Save a valid business profile while keeping contract.terms completely unloaded.
+    assert.equal((await call('billing.update_settings', {
+      baseRevision: 2,
+      requestId: 'valid-biz-profile',
+      business: {
+        name: syntheticBusinessA.name,
+        address: syntheticBusinessA.address,
+        phone: syntheticBusinessA.phone,
+        email: syntheticBusinessA.email,
+        signerName: syntheticBusinessA.signerName,
+        signerTitle: syntheticBusinessA.signerTitle,
+      },
+    })).status, 200);
+    const wordingBefore = await call('documents.wording_status', {});
+    assert.equal(wordingBefore.status, 200);
+    assert.equal(
+      ((wordingBefore.body.result as { papers: Record<string, { loaded: boolean }> }).papers['contract.terms'])?.loaded,
+      false,
+      'contract.terms must start unloaded',
+    );
+
+    // 3. Loaded sample contract.terms still refuses 422 wording_is_sample with zero custody writes.
+    assert.equal((await call('documents.load_wording', {
+      baseRevision: 1,
+      requestId: 'load-sample-contract-terms',
+      pack: {
+        schema: 'wording-pack/v1',
+        source: 'Synthetic Sample Terms',
+        sample: true,
+        papers: { 'contract.terms': { body: 'Sample terms not approved for customers.' } },
+      },
+    })).status, 200);
+    const refusedSampleTerms = await call('estimate.accept', {
+      jobId: 'SYN-EMPTY-TERMS-NO-ALW',
+      requestId: 'refuse-sample-terms',
+      estimateRevision: revNoAlw,
+    });
+    assert.equal(refusedSampleTerms.status, 422);
+    assert.equal((refusedSampleTerms.body.error as { code: string; details: { paper: string } }).code, 'wording_is_sample');
+    assert.equal((refusedSampleTerms.body.error as { code: string; details: { paper: string } }).details.paper, 'contract.terms');
+    assert.equal(harness.r2.counts().puts, 0, 'sample contract.terms refusal must write zero R2 objects');
+    assert.equal(keptPaperCount(), 0, 'sample contract.terms refusal must write zero kept_papers rows');
+    assert.equal(drawBookCount(), 0, 'sample contract.terms refusal must commit zero draw books');
+
+    // Remove sample contract.terms so contract.terms is empty again.
+    assert.equal((await call('documents.remove_wording', {
+      baseRevision: 2,
+      requestId: 'clear-sample-contract-terms',
+      paper: 'contract.terms',
+    })).status, 200);
+
+    // 4. Allowance job still refuses 409 acceptance_setup_required when proposal.allowance_disclosure is missing, with zero custody writes.
+    const refusedMissingAllowance = await call('estimate.accept', {
+      jobId: 'SYN-EMPTY-TERMS-ALW',
+      requestId: 'refuse-missing-allowance',
+      estimateRevision: revWithAlw,
+    });
+    assert.equal(refusedMissingAllowance.status, 409);
+    const missingAlwErr = refusedMissingAllowance.body.error as {
+      code: string;
+      details: { missingBusinessFields: string[]; missingWording: string[] };
+    };
+    assert.equal(missingAlwErr.code, 'acceptance_setup_required');
+    assert.deepEqual(missingAlwErr.details.missingBusinessFields, []);
+    assert.deepEqual(missingAlwErr.details.missingWording, ['proposal.allowance_disclosure']);
+    assert.equal(harness.r2.counts().puts, 0, 'missing allowance disclosure refusal must write zero R2 objects');
+    assert.equal(keptPaperCount(), 0, 'missing allowance disclosure refusal must write zero kept_papers rows');
+    assert.equal(drawBookCount(), 0, 'missing allowance disclosure refusal must commit zero draw books');
+
+    // 5. Non-allowance job accepts on real-class workspace with contract.terms empty.
+    const acceptNoAlw = await call('estimate.accept', {
+      jobId: 'SYN-EMPTY-TERMS-NO-ALW',
+      requestId: 'accept-no-alw-empty-terms',
+      estimateRevision: revNoAlw,
+    });
+    assert.equal(acceptNoAlw.status, 200);
+    assert.equal(harness.r2.counts().puts, 1);
+    assert.equal(keptPaperCount(), 1);
+    assert.equal(drawBookCount(), 1);
+
+    const noAlwBook = await call('draws.get_book', { jobId: 'SYN-EMPTY-TERMS-NO-ALW' });
+    assert.equal(noAlwBook.status, 200);
+    const noAlwData = (noAlwBook.body.result as {
+      data: { book: { lines: Array<{ approvedCents: number }> }; summary: { contractCents: number } };
+    }).data;
+    const expectedNoAlwTotal = noAlwData.book.lines.reduce((sum, line) => sum + line.approvedCents, 0);
+    assert.equal(noAlwData.summary.contractCents, expectedNoAlwTotal);
+
+    const noAlwPaperBefore = await call('paper.estimate', { jobId: 'SYN-EMPTY-TERMS-NO-ALW', preview: true });
+    assert.equal(noAlwPaperBefore.status, 200);
+    const noAlwPaperResult = noAlwPaperBefore.body.result as {
+      sha256: string;
+      bytesBase64: string;
+      preview: {
+        preliminary: boolean;
+        letterhead: { name: string };
+        model: { total: { contractorChargeCents: number | null }; allowances: unknown };
+      };
+    };
+    const noAlwBytes = Buffer.from(noAlwPaperResult.bytesBase64, 'base64');
+    assert.equal(noAlwBytes.subarray(0, 5).toString('ascii'), '%PDF-');
+    assert.equal(hashBytes(noAlwBytes), noAlwPaperResult.sha256);
+    assert.equal(noAlwPaperResult.preview.preliminary, false);
+    assert.equal(noAlwPaperResult.preview.letterhead.name, syntheticBusinessA.name);
+    assert.equal(noAlwPaperResult.preview.model.total.contractorChargeCents, expectedNoAlwTotal);
+    assert.equal(noAlwPaperResult.preview.model.allowances, null);
+
+    // Contract Keep, signing, and Draw issuance remain held on hosted while contract.read and lock_status reflect accepted state.
+    const contractStanding = await call('contract.read', { jobId: 'SYN-EMPTY-TERMS-NO-ALW' });
+    assert.equal(contractStanding.status, 200);
+    assert.equal((contractStanding.body.result as { data: { status: string; acceptedRevision: number } }).data.status, 'not_signed');
+    assert.equal((contractStanding.body.result as { data: { status: string; acceptedRevision: number } }).data.acceptedRevision, revNoAlw);
+    const lockStanding = await call('estimate.lock_status', { jobId: 'SYN-EMPTY-TERMS-NO-ALW' });
+    assert.equal(lockStanding.status, 200);
+    assert.equal((lockStanding.body.result as { locked: boolean; contractPaper: unknown; proposalPaper: { sha256: string } | null }).locked, true);
+    assert.equal((lockStanding.body.result as { locked: boolean; contractPaper: unknown }).contractPaper, null);
+    assert.equal(
+      (lockStanding.body.result as { proposalPaper: { sha256: string } | null }).proposalPaper?.sha256,
+      noAlwPaperResult.sha256,
+    );
+    assert.equal((await call('contract.keep_paper', { jobId: 'SYN-EMPTY-TERMS-NO-ALW' })).status, 501);
+    assert.equal((await call('contract.record_signed', { jobId: 'SYN-EMPTY-TERMS-NO-ALW' })).status, 501);
+    assert.equal((await call('draws.issue_draw', { jobId: 'SYN-EMPTY-TERMS-NO-ALW' })).status, 501);
+
+    // 6. Load approved proposal.allowance_disclosure while contract.terms stays empty -> allowance job accepts.
+    assert.equal((await call('documents.load_wording', {
+      baseRevision: 3,
+      requestId: 'load-approved-allowance-only',
+      pack: {
+        schema: 'wording-pack/v1',
+        source: 'Synthetic Approved Proposal Pack',
+        sample: false,
+        papers: {
+          'proposal.allowance_disclosure': {
+            body: 'Synthetic approved allowance disclosure while contract terms remain unloaded.',
+          },
+        },
+      },
+    })).status, 200);
+
+    const acceptAlw = await call('estimate.accept', {
+      jobId: 'SYN-EMPTY-TERMS-ALW',
+      requestId: 'accept-alw-empty-terms',
+      estimateRevision: revWithAlw,
+    });
+    assert.equal(acceptAlw.status, 200);
+    assert.equal(harness.r2.counts().puts, 2);
+    assert.equal(keptPaperCount(), 2);
+    assert.equal(drawBookCount(), 2);
+
+    const alwBook = await call('draws.get_book', { jobId: 'SYN-EMPTY-TERMS-ALW' });
+    assert.equal(alwBook.status, 200);
+    const alwData = (alwBook.body.result as {
+      data: { book: { lines: Array<{ approvedCents: number }> }; summary: { contractCents: number } };
+    }).data;
+    const expectedAlwTotal = alwData.book.lines.reduce((sum, line) => sum + line.approvedCents, 0);
+    assert.equal(alwData.summary.contractCents, expectedAlwTotal);
+
+    const alwPaperBefore = await call('paper.estimate', { jobId: 'SYN-EMPTY-TERMS-ALW', preview: true });
+    assert.equal(alwPaperBefore.status, 200);
+    const alwPaperResult = alwPaperBefore.body.result as {
+      sha256: string;
+      bytesBase64: string;
+      preview: {
+        preliminary: boolean;
+        letterhead: { name: string };
+        model: {
+          total: { contractorChargeCents: number | null };
+          allowances: {
+            note: string;
+            rows: Array<{ budgetCents: number | null }>;
+            disclosure?: { version: number; paper: string; source: string };
+          } | null;
+        };
+      };
+    };
+    const alwBytes = Buffer.from(alwPaperResult.bytesBase64, 'base64');
+    assert.equal(alwBytes.subarray(0, 5).toString('ascii'), '%PDF-');
+    assert.equal(hashBytes(alwBytes), alwPaperResult.sha256);
+    assert.equal(alwPaperResult.preview.preliminary, false);
+    assert.equal(alwPaperResult.preview.letterhead.name, syntheticBusinessA.name);
+    assert.equal(alwPaperResult.preview.model.total.contractorChargeCents, expectedAlwTotal);
+    assert.equal(alwPaperResult.preview.model.allowances?.rows.length, 1);
+    assert.ok((alwPaperResult.preview.model.allowances?.rows[0]?.budgetCents ?? 0) > 0);
+    assert.equal(alwPaperResult.preview.model.allowances?.disclosure?.version, 2);
+    assert.equal(alwPaperResult.preview.model.allowances?.disclosure?.paper, 'proposal.allowance_disclosure');
+    assert.equal(alwPaperResult.preview.model.allowances?.disclosure?.source, 'Synthetic Approved Proposal Pack');
+    assert.equal(
+      alwPaperResult.preview.model.allowances?.note,
+      'Synthetic approved allowance disclosure while contract terms remain unloaded.',
+    );
+
+    // 7. Completing Contract setup later (loading approved contract.terms) leaves both frozen accepted Proposals byte-for-byte identical.
+    assert.equal((await call('documents.load_wording', {
+      baseRevision: 4,
+      requestId: 'complete-contract-terms-later',
+      pack: {
+        schema: 'wording-pack/v1',
+        source: 'Synthetic Approved Contract Terms Added Later',
+        sample: false,
+        papers: { 'contract.terms': { body: 'Approved contract terms added after acceptance for {business}.' } },
+      },
+    })).status, 200);
+
+    const noAlwPaperAfter = await call('paper.estimate', { jobId: 'SYN-EMPTY-TERMS-NO-ALW', preview: true });
+    assert.equal(noAlwPaperAfter.status, 200);
+    assert.deepEqual(noAlwPaperAfter.body.result, noAlwPaperResult);
+
+    const alwPaperAfter = await call('paper.estimate', { jobId: 'SYN-EMPTY-TERMS-ALW', preview: true });
+    assert.equal(alwPaperAfter.status, 200);
+    assert.deepEqual(alwPaperAfter.body.result, alwPaperResult);
   } finally {
     harness.close();
     rmSync(dir, { recursive: true, force: true });
