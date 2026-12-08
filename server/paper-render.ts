@@ -4,6 +4,7 @@
  * over an injected `PaperFontPort` so PDF bytes and digests are identical across runtimes.
  */
 import { jsPDF } from 'jspdf';
+import { drawPaperUnsupportedTextMessage, renderDrawPaper } from '../src/documents/draw-paper.ts';
 import type { PaperDescription, PaperFile, PaperIdentity } from '../src/documents/paper.ts';
 import type { PaperTextMode } from '../src/documents/paper-text.ts';
 import { UnsupportedPaperText } from '../src/documents/paper-text.ts';
@@ -47,6 +48,43 @@ function unsupportedProposalText(error: unknown): void {
       `The proposal PDF cannot print Unicode U+${hex}. The source text is still saved.`,
       { ...(error.field ? { field: error.field } : {}), codePoint: error.codePoint, unicode: `U+${hex}` },
     );
+  }
+}
+
+function unsupportedDrawText(error: unknown): void {
+  if (error instanceof UnsupportedPaperText) {
+    const hex = error.codePoint.toString(16).toUpperCase().padStart(4, '0');
+    throw new OperationFailure(
+      'draw_text_unsupported',
+      drawPaperUnsupportedTextMessage(error),
+      { ...(error.field ? { field: error.field } : {}), codePoint: error.codePoint, unicode: `U+${hex}` },
+    );
+  }
+}
+
+/** Render a working Draw packet PDF (`draw-packet` v1) with injected fonts and fallback text mode. */
+export function renderDrawPaperFile(
+  paper: PaperDescription,
+  fileName: string,
+  identity: PaperIdentity,
+  fonts: PaperFontPort,
+  textMode?: PaperTextMode,
+): PaperFile {
+  try {
+    const font = fonts.signatureFont();
+    const options = textMode ? { textMode, readFallbackFont: fonts.fallbackFont } : undefined;
+    const bytes = renderDrawPaper(jsPDF, paper, identity, font, options);
+    return {
+      fileName,
+      mediaType: 'application/pdf',
+      byteLength: bytes.byteLength,
+      sha256: hashBytes(bytes),
+      bytesBase64: bytesToBase64(bytes),
+      layout: paper.layout,
+    };
+  } catch (error) {
+    unsupportedDrawText(error);
+    throw new OperationFailure('paper_render_failed', error instanceof Error ? error.message : 'The PDF could not be made.');
   }
 }
 

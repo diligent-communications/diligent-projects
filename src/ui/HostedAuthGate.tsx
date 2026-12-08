@@ -1,9 +1,15 @@
-import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react';
 import { appAppearance } from '../theme/appearance.ts';
-import { probeHostedSession, type HostedSessionState } from './hosted-session.ts';
+import { probeHostedSession, type HostedSessionMode, type HostedSessionState } from './hosted-session.ts';
 import './hosted-auth-gate.css';
 
-export { probeHostedSession, type HostedSessionState };
+export { probeHostedSession, type HostedSessionMode, type HostedSessionState };
+
+const HostedSessionModeContext = createContext<HostedSessionMode>('local');
+
+export function useHostedSessionMode(): HostedSessionMode {
+  return useContext(HostedSessionModeContext);
+}
 
 export function HostedAuthGate({ children, fetcher = fetch }: { children: ReactNode; fetcher?: typeof fetch }) {
   const [state, setState] = useState<HostedSessionState>({ status: 'checking' });
@@ -30,7 +36,9 @@ export function HostedAuthGate({ children, fetcher = fetch }: { children: ReactN
     return () => { live = false; };
   }, [fetcher]);
 
-  if (state.status === 'open') return <>{children}</>;
+  if (state.status === 'open') {
+    return <HostedSessionModeContext.Provider value={state.mode}>{children}</HostedSessionModeContext.Provider>;
+  }
 
   if (state.status === 'checking') {
     return (

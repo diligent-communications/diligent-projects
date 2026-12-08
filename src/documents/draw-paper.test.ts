@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import { jsPDF } from 'jspdf';
 import type { InvoiceWaiver } from '../billing/waiver.ts';
 import { authorization, overflowDrawPaper, paperCommands, reprintWorked, workedDrawPaper } from '../../checks/draw-paper-fixture.ts';
 import { make, sampleBusiness } from '../../checks/paper-fixture.ts';
@@ -7,8 +9,12 @@ import { buildDraftPacketPreview, reprintPacket, verifyPacket } from '../draws/p
 import { syntheticDrawBook } from '../draws/fixtures.ts';
 import { drawHelperRow } from '../draws/engine.ts';
 import { lineFinish, lineLimitCell } from '../draws/sheet-figures.ts';
-import { drawPaper } from './draw-paper.ts';
-import { framePaper, type PaperCommand } from './paper-frame.ts';
+import {
+  drawPaper, drawPaperIdentity, drawPaperTextMode, drawPaperUnsupportedTextMessage, frameDrawPaper, renderDrawPaper,
+} from './draw-paper.ts';
+import { framePaper, paperFallbackFaces, type PaperCommand } from './paper-frame.ts';
+import { paperFallbackFonts, UnsupportedPaperText, type PaperFallbackFont } from './paper-text.ts';
+import { renderPaper } from './render-paper.ts';
 
 const words = (page: PaperCommand[]) => page.filter((command) => command.kind === 'text');
 const text = (page: PaperCommand[]) => words(page).map(({ value }) => value).join('\n');
@@ -224,5 +230,83 @@ test('a final waiver is the last page with its frozen recap and loaded slots, an
   for (const paper of [drawPaper(draft, sampleBusiness, undefined, waiver),
     drawPaper(packet, sampleBusiness, undefined, { ...waiver, amountCents: 0 })]) {
     assert.doesNotMatch(framePaper(paper).pages.map(printed).join('\n'), /LIEN WAIVER & RELEASE/);
+  }
+});
+
+test('working Draw packet embeds approved Latin Extended and Han fallback fonts, keeps plain WinAnsi byte-identical, and refuses unsupported Unicode loudly', () => {
+  const scriptFont = new Uint8Array(readFileSync(new URL('./fonts/AlexBrush-Regular.ttf', import.meta.url)));
+  const readFallbackFont = (id: PaperFallbackFont) =>
+    new Uint8Array(readFileSync(new URL(`./fonts/${paperFallbackFonts[id].file}`, import.meta.url)));
+
+  // 1. Plain WinAnsi working Draw packet loads zero fallback fonts and stays byte-for-byte identical.
+  const { draft } = workedDrawPaper();
+  const plainPaper = drawPaper(draft, sampleBusiness);
+  const mode = drawPaperTextMode(plainPaper);
+  assert.equal(mode, 'latin-han-core-v1');
+  const plainIdentity = drawPaperIdentity(plainPaper);
+  const baselineBytes = renderPaper(jsPDF, plainPaper, plainIdentity, scriptFont);
+  const optedInPlainBytes = renderDrawPaper(jsPDF, plainPaper, plainIdentity, scriptFont, {
+    textMode: mode,
+    readFallbackFont: () => { assert.fail('Plain WinAnsi Draw packet must not load fallback fonts'); },
+  });
+  assert.deepEqual(optedInPlainBytes, baselineBytes);
+
+  // 2. Working Draw packet with invented Han and Latin Extended text in job label, category, scope, note, and overview.
+  const unicodeDraft = structuredClone(draft);
+  unicodeDraft.jobLabel = '松木屋頂 — Łukasz Dvořák Řezivo';
+  unicodeDraft.paper!.overview = '松木與木材工程摘要：Łukasz Řezivo 檢查完成。';
+  unicodeDraft.paper!.sections[0]!.band = '1100 - 松木框架 Řezivo';
+  const billedRow = unicodeDraft.paper!.sections[0]!.rows.find(({ values }) => values[2] !== 0)!;
+  billedRow.name = '松木梁 — Łukasz';
+  billedRow.scope = '1111 - 松木木材 Řezivo Dvořák';
+  billedRow.note = '備註：木材與 Łukasz Řezivo 已確認';
+  billedRow.coverDetail = { text: '備註：木材與 Łukasz Řezivo 已確認', face: 'italic' };
+
+  const unicodePaper = drawPaper(unicodeDraft, sampleBusiness);
+  const framed = frameDrawPaper(unicodePaper, mode);
+  assert.deepEqual(paperFallbackFaces(framed.pages).sort(), ['han-bold', 'han-regular', 'latin-bold', 'latin-regular']);
+  const requested: PaperFallbackFont[] = [];
+  const bytes = renderDrawPaper(jsPDF, unicodePaper, drawPaperIdentity(unicodePaper), scriptFont, {
+    textMode: mode,
+    readFallbackFont: (id) => { requested.push(id); return readFallbackFont(id); },
+  });
+  assert.deepEqual(requested.sort(), ['han-bold', 'han-regular', 'latin-bold', 'latin-regular']);
+  const pdf = Buffer.from(bytes).toString('latin1');
+  for (const fontName of [
+    'ProjectsLatin-Regular',
+    'ProjectsLatin-Bold',
+    'ProjectsHanCore-Regular',
+    'ProjectsHanCore-Bold',
+    'Helvetica',
+    'Helvetica-Bold',
+    'Helvetica-Oblique',
+  ]) {
+    assert.ok(pdf.includes(`/BaseFont /${fontName}`), `missing /BaseFont /${fontName}`);
+  }
+  const codes = new Set(Array.from(pdf.matchAll(/^<[\da-f]{4}>\s*<([\da-f]{4})>$/gim), (match) => Number.parseInt(match[1]!, 16)));
+  for (const ch of '松木材屋頂與工程摘要檢完架梁備註已確認ŁřŘ') {
+    assert.ok(codes.has(ch.codePointAt(0)!), `ToUnicode missing ${ch} (U+${ch.codePointAt(0)!.toString(16).toUpperCase()})`);
+  }
+
+  // 3. Unsupported Unicode scalars and whitespace fail explicitly before loading any fallback font.
+  for (const badChar of ['😀', 'Ж', 'あ', '𠮷', '\u00A0', '\u00AD', '\r']) {
+    const badDraft = structuredClone(draft);
+    const row = badDraft.paper!.sections[0]!.rows.find(({ values }) => values[2] !== 0)!;
+    row.note = `Bad note ${badChar}`;
+    const badPaper = drawPaper(badDraft, sampleBusiness);
+    let thrown: unknown;
+    try {
+      renderDrawPaper(jsPDF, badPaper, drawPaperIdentity(badPaper), scriptFont, {
+        textMode: mode,
+        readFallbackFont: () => { assert.fail('Fallback font loaded before Draw text validation'); },
+      });
+    } catch (error) {
+      thrown = error;
+    }
+    assert.ok(thrown instanceof UnsupportedPaperText, `expected UnsupportedPaperText for U+${badChar.codePointAt(0)!.toString(16)}`);
+    assert.equal(thrown.codePoint, badChar.codePointAt(0));
+    const message = drawPaperUnsupportedTextMessage(thrown);
+    assert.match(message, new RegExp(`U\\+${badChar.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}`));
+    assert.match(message, /source text is still saved/i);
   }
 });

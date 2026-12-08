@@ -824,7 +824,7 @@ export const paperWorkflow: Workflow = {
   refusals: {
     paper_file_damaged: 500, logo_digest_mismatch: 500, paper_render_failed: 500, paper_not_saved: 503, invoice_face_mismatch: 503,
     paper_not_kept: 404, unknown_draw: 404, unknown_invoice: 404, estimate_not_accepted: 409, estimate_unlocked: 409,
-    estimate_tax_inclusive_required: 422, carried_billing_held: 422, invoice_text_unsupported: 422, proposal_text_unsupported: 422, contract_text_unsupported: 422,
+    estimate_tax_inclusive_required: 422, carried_billing_held: 422, invoice_text_unsupported: 422, proposal_text_unsupported: 422, contract_text_unsupported: 422, draw_text_unsupported: 422,
     packet_digest_mismatch: 422, legacy_packet_unsupported: 422, mixed_pricing_unsupported: 422, cost_plus_allowances_unsupported: 422,
     cost_plus_fee_missing: 422, cost_plus_fee_ambiguous: 422, cost_plus_lines_mismatch: 422, allowance_mismatch: 422,
     proposal_damaged: 422, proposal_mismatch: 422, logo_conflict: 422, wording_invalid: 422, acceptance_invalid: 422,

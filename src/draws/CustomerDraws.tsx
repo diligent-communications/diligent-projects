@@ -5,6 +5,13 @@ import { newRequestId } from './client.ts';
 import { customerDrawsActive, customerDrawSources, maxCustomerDrawDescriptionLength, validateCustomerDrawPurchase, type CustomerDrawCommand, type RecordCustomerDraw } from './customer-draws.ts';
 import type { Apply } from './draws-screen-shared.ts';
 import { customerDrawUsage } from './engine.ts';
+import {
+  allCustomerDrawCapabilities,
+  customerDrawBothUnavailableMessage,
+  customerDrawRecordUnavailableMessage,
+  customerDrawReverseUnavailableMessage,
+  type CustomerDrawCapabilities,
+} from './host-capabilities.ts';
 import { DrawsError, errorMessage, formatMoney, isBillingHeld, localBusinessDate, parseMoney, type DrawBook } from './model.ts';
 
 type PurchaseForm = {
@@ -17,9 +24,10 @@ type PurchaseForm = {
 
 type Review = { command: CustomerDrawCommand; sourceLabel: string; description: string; date: string; requestId: string };
 
-export function CustomerDraws({ book, revision, owner, blocked, busy, apply, visible, queuedPurchase }: {
+export function CustomerDraws({ book, revision, owner, blocked, busy, apply, visible, queuedPurchase, capabilities = allCustomerDrawCapabilities }: {
   book: DrawBook; revision: number; owner: boolean; blocked?: string; busy: boolean; apply: Apply; visible: boolean;
   queuedPurchase?: RecordCustomerDraw;
+  capabilities?: CustomerDrawCapabilities;
 }) {
   const [form, setForm] = useState<PurchaseForm | null>(() => queuedPurchase ? {
     customerDrawId: queuedPurchase.customerDrawId, sourceLineId: queuedPurchase.sourceLineId,
@@ -33,7 +41,9 @@ export function CustomerDraws({ book, revision, owner, blocked, busy, apply, vis
   const heading = useRef<HTMLHeadingElement>(null);
   const focusBack = useRef<HTMLElement | null>(null);
   const held = isBillingHeld(book);
+  const { canRecord, canReverse } = capabilities;
   const entries = book.customerDraws ?? [];
+  const hasReversibleEntry = entries.some((entry) => !entry.reversal);
   const sources = customerDrawSources(book);
   const source = sources.find(({ sourceLineId }) => sourceLineId === form?.sourceLineId);
   const stale = review != null && review.command.confirmedRevision !== revision;
@@ -45,6 +55,18 @@ export function CustomerDraws({ book, revision, owner, blocked, busy, apply, vis
       setForm(null);
     }
   }, [purchaseSaved]);
+
+  useEffect(() => {
+    if (!canRecord && editing) setEditing(false);
+  }, [canRecord, editing]);
+
+  useEffect(() => {
+    if (!review) return;
+    if ((review.command.type === 'record_customer_draw' && !canRecord)
+      || (review.command.type === 'reverse_customer_draw' && !canReverse)) {
+      setReview(null);
+    }
+  }, [canRecord, canReverse, review]);
 
   const dialogOpen = editing || review !== null;
   useEffect(() => {
@@ -77,6 +99,10 @@ export function CustomerDraws({ book, revision, owner, blocked, busy, apply, vis
 
   function reviewPurchase() {
     if (!form || blocked || !owner) return;
+    if (!canRecord) {
+      setError(customerDrawRecordUnavailableMessage);
+      return;
+    }
     try {
       const amountCents = parseMoney(form.amount);
       validateCustomerDrawPurchase(amountCents, form.description, form.date);
@@ -96,6 +122,14 @@ export function CustomerDraws({ book, revision, owner, blocked, busy, apply, vis
 
   async function confirm() {
     if (!review || stale || blocked || busy || !owner) return;
+    if (review.command.type === 'record_customer_draw' && !canRecord) {
+      setError(customerDrawRecordUnavailableMessage);
+      return;
+    }
+    if (review.command.type === 'reverse_customer_draw' && !canReverse) {
+      setError(customerDrawReverseUnavailableMessage);
+      return;
+    }
     const message = await apply(review.command, { requestId: review.requestId });
     if (message) {
       setError(message);
@@ -108,11 +142,21 @@ export function CustomerDraws({ book, revision, owner, blocked, busy, apply, vis
   const isRecord = review?.command.type === 'record_customer_draw';
   const reviewAmount = review?.command.type === 'record_customer_draw' ? review.command.amountCents : review?.command.confirmedCents;
 
+  const recordUnavailable = owner && sources.length > 0 && !canRecord;
+  const reverseUnavailable = owner && !held && hasReversibleEntry && !canReverse;
+  const unavailableNote = recordUnavailable && reverseUnavailable
+    ? customerDrawBothUnavailableMessage
+    : recordUnavailable
+      ? customerDrawRecordUnavailableMessage
+      : reverseUnavailable
+        ? customerDrawReverseUnavailableMessage
+        : null;
+
   return <section className="customer-draws no-print" aria-label="Customer draws">
     <div className="customer-draws-toolbar">
       <h2 ref={heading} tabIndex={-1}>Customer draws</h2>
       <span>Used <strong>{formatMoney(customerDrawUsage(book))}</strong></span>
-      {owner && sources.length > 0 && <select ref={selector} className="button" aria-label="Add customer draw from"
+      {owner && canRecord && sources.length > 0 && <select ref={selector} className="button" aria-label="Add customer draw from"
         value="" disabled={busy || Boolean(blocked)} title={blocked} onChange={(event) => {
           const selected = sources.find(({ sourceLineId }) => (sourceLineId ?? '') === event.currentTarget.value.slice(1));
           if (!selected) return;
@@ -125,16 +169,17 @@ export function CustomerDraws({ book, revision, owner, blocked, busy, apply, vis
         <option value="" disabled>Add customer draw from…</option>
         {sources.map((item) => <option key={item.sourceLineId ?? ''} value={`:${item.sourceLineId ?? ''}`}>{item.label} · {formatMoney(item.availableCents)} available</option>)}
       </select>}
-      {owner && !held && form && !purchaseSaved && !dialogOpen && !blocked && <button type="button" className="button" onClick={(event) => {
+      {owner && canRecord && !held && form && !purchaseSaved && !dialogOpen && !blocked && <button type="button" className="button" onClick={(event) => {
         focusBack.current = event.currentTarget;
         setEditing(true);
       }}>Continue customer draw</button>}
+      {unavailableNote && <span className="draws-meta" data-customer-draws-unavailable="">{unavailableNote}</span>}
     </div>
     {entries.length > 0 && <ul className="customer-draws-entries" aria-label="Customer draw history">
       {entries.map((entry) => <li key={entry.customerDrawId}>
         <strong>{formatMoney(entry.amountCents)}</strong> <span>{entry.sourceLabel}</span> <span>{entry.description}</span>
         <time dateTime={entry.date}>{displayDate(entry.date)}</time>
-        {entry.reversal ? <span>Reversed {displayDate(entry.reversal.at)}</span> : owner && !held && <button type="button"
+        {entry.reversal ? <span>Reversed {displayDate(entry.reversal.at)}</span> : owner && !held && canReverse && <button type="button"
           className="button" disabled={busy || Boolean(blocked)} title={blocked} aria-label={`Reverse ${entry.description}`} onClick={(event) => {
             focusBack.current = event.currentTarget;
             setError(null);

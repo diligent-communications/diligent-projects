@@ -22,6 +22,7 @@
  *   shared synchronous catalog operation.
  */
 import type { Actor, JobSnapshot, SubmitResult } from '../src/jobs/revision.ts';
+import { drawPaper, drawPaperTextMode, drawPaperUnsupportedTextMessage, frameDrawPaper } from '../src/documents/draw-paper.ts';
 import type { KeptDrawPaper, PaperFile } from '../src/documents/paper.ts';
 import { paperFallbackFaces } from '../src/documents/paper-frame.ts';
 import { UnsupportedPaperText } from '../src/documents/paper-text.ts';
@@ -35,6 +36,7 @@ import {
 } from '../src/documents/proposal-paper.ts';
 import type { DrawCommandType } from '../src/draws/commands.ts';
 import { isBillingHeld, isFiledOriginal, maxBillDocumentBytes } from '../src/draws/model.ts';
+import { buildDraftPacketPreview } from '../src/draws/packet.ts';
 import {
   OperationFailure,
   executeOperation,
@@ -251,6 +253,15 @@ function unsupportedProposalFailure(error: UnsupportedPaperText): OperationFailu
   );
 }
 
+function unsupportedDrawFailure(error: UnsupportedPaperText): OperationFailure {
+  const hex = error.codePoint.toString(16).toUpperCase().padStart(4, '0');
+  return new OperationFailure(
+    'draw_text_unsupported',
+    drawPaperUnsupportedTextMessage(error),
+    { ...(error.field ? { field: error.field } : {}), codePoint: error.codePoint, unicode: `U+${hex}` },
+  );
+}
+
 function isDrawsStorePort(port: DrawsReadPort | DrawsStorePort): port is DrawsStorePort {
   return typeof (port as DrawsStorePort).create === 'function' && typeof (port as DrawsStorePort).apply === 'function';
 }
@@ -357,6 +368,7 @@ const paperWorkflowRefusals: Record<string, number> = {
   invoice_text_unsupported: 422,
   proposal_text_unsupported: 422,
   contract_text_unsupported: 422,
+  draw_text_unsupported: 422,
   packet_digest_mismatch: 422,
   legacy_packet_unsupported: 422,
   mixed_pricing_unsupported: 422,
@@ -1032,8 +1044,27 @@ export function createHostedCatalog(portOverrides?: Partial<HostedRuntimePorts>)
         const invoiceId = input.invoiceId as string | undefined;
         const record = drawsStoreFor(store).read(jobId);
         const draw = record?.book.draws.find((item) => item.drawId === drawId);
-        if (record && draw && draw.status === 'draft' && !invoiceId && !isBillingHeld(record.book)) {
-          state.fonts = await loadHostedPaperFonts(asyncContext.assets, []);
+        if (record && draw && draw.status === 'draft' && !invoiceId && !isBillingHeld(record.book) && record.book.amountsIncludeTax) {
+          const { business, logo } = paperProfile(store);
+          const wordings = defaultReadOnlyWordingDatabase().papers;
+          const wording = wordings['draw.authorization'];
+          const orderWording = wordings['change_order.authorization'];
+          const packet = buildDraftPacketPreview(
+            record.book,
+            drawId,
+            wording && { body: wording.slots.body, sample: wording.sample },
+            orderWording && { body: orderWording.slots.body, sample: orderWording.sample },
+          );
+          const paper = drawPaper(packet, business, logo);
+          let neededFaces;
+          try {
+            const framed = frameDrawPaper(paper, drawPaperTextMode(paper));
+            neededFaces = paperFallbackFaces(framed.pages);
+          } catch (error) {
+            if (error instanceof UnsupportedPaperText) throw unsupportedDrawFailure(error);
+            throw error;
+          }
+          state.fonts = await loadHostedPaperFonts(asyncContext.assets, neededFaces);
         }
         return withRequestState(state, () =>
           executeOperation(definition, store, input, checkedActor, { now: pinnedNow, today, owner: true }),

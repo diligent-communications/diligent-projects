@@ -1,12 +1,30 @@
+import type { jsPDF } from 'jspdf';
 import type { Business } from '../billing/model.ts';
 import type { InvoiceWaiver } from '../billing/waiver.ts';
 import { scheduleImpactText } from '../draws/change-orders.ts';
 import { DrawsError, formatMoney, type DrawPaperFacts } from '../draws/model.ts';
 import { operativeContractLabel, ownerContractLabel, workingDrawAllocationLabel } from '../draws/owner-items.ts';
 import { billedChangeOrders, sha256Hex, type DrawPacketView } from '../draws/packet.ts';
+import { frameDrawPacketPaper, paperFallbackFaces } from './paper-frame.ts';
 import type { FixedTableColumn, PaperDescription, PaperIdentity, PaperLogo, PaperSection, PaperText } from './paper.ts';
+import type { PaperFallbackFont, PaperTextMode, UnsupportedPaperText } from './paper-text.ts';
+import { renderPaperFrame } from './render-paper.ts';
 
-const layout = { name: 'draw-packet', version: 1 } as const;
+export const drawPaperLayout = { name: 'draw-packet', version: 1 } as const;
+const layout = drawPaperLayout;
+
+/** Opt-in fallback text mode bound to the Draw packet layout version. */
+export function drawPaperTextMode(paper: Pick<PaperDescription, 'layout'>): PaperTextMode | undefined {
+  return paper.layout.name === drawPaperLayout.name && paper.layout.version === drawPaperLayout.version
+    ? 'latin-han-core-v1'
+    : undefined;
+}
+
+/** Actionable user-facing message when a Draw packet contains a Unicode scalar outside the approved font assets. */
+export function drawPaperUnsupportedTextMessage(error: UnsupportedPaperText): string {
+  const hex = error.codePoint.toString(16).toUpperCase().padStart(4, '0');
+  return `The Draw packet PDF cannot print Unicode U+${hex}. The source text is still saved.`;
+}
 const columns: FixedTableColumn[] = [
   { heading: 'SCOPE OF WORK', width: 226, kind: 'text' },
   ...['CONTRACT', 'PREVIOUS', 'THIS DRAW', 'REMAINING', 'PROJECTED', 'VARIANCE'].map((heading) => ({
@@ -179,6 +197,29 @@ export function finalBalanceSplit(packet: { paper?: DrawPaperFacts; contingency:
   const unusedContingencyCents = packet.contingency.remainingAfterCents;
   const { balanceCents } = packet.paper.cover;
   return { remainingWorkCents: balanceCents == null ? null : balanceCents - unusedContingencyCents, unusedContingencyCents };
+}
+
+/** Lay out a Draw packet using the shared vector framer, with optional Latin Extended + Han fallback runs. */
+export function frameDrawPaper(paper: PaperDescription, textMode?: PaperTextMode) {
+  return frameDrawPacketPaper(paper, textMode);
+}
+
+/** Render a Draw packet PDF through the shared renderPaperFrame / pdfWriter kit with optional fallback fonts. */
+export function renderDrawPaper(
+  Engine: typeof jsPDF,
+  paper: PaperDescription,
+  identity: PaperIdentity,
+  font: Uint8Array,
+  options?: { textMode?: PaperTextMode; readFallbackFont?: (font: PaperFallbackFont) => Uint8Array },
+): Uint8Array {
+  const framed = frameDrawPaper(paper, options?.textMode);
+  const neededFaces = paperFallbackFaces(framed.pages);
+  if (neededFaces.length > 0 && !options?.readFallbackFont) {
+    throw new Error(
+      `The Draw packet requires fallback font(s) (${neededFaces.join(', ')}) for non-WinAnsi text; pass readFallbackFont.`,
+    );
+  }
+  return renderPaperFrame(Engine, framed, identity, font, paper.letterhead.logo, options?.readFallbackFont);
 }
 
 export function drawPaperIdentity(paper: PaperDescription): PaperIdentity {

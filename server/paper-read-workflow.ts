@@ -3,7 +3,7 @@
  * Used by both local Node (`server/paper-operations.ts`) and Cloudflare Workers (`cloudflare/hosted-operations.ts`)
  * over concrete runtime ports so schemas, refusal codes, kept-proposal custody, and PDF bytes stay identical.
  */
-import { drawPaper, drawPaperFileName, drawPaperIdentity } from '../src/documents/draw-paper.ts';
+import { drawPaper, drawPaperFileName, drawPaperIdentity, drawPaperTextMode } from '../src/documents/draw-paper.ts';
 import type { DrawPaperFile, PaperFile } from '../src/documents/paper.ts';
 import {
   proposalPaper,
@@ -17,7 +17,7 @@ import { estimatePacketDigest, type Packet } from '../src/jobs/packet.ts';
 import { idPattern, jobIdField, OperationFailure, readJobOrThrow, type OperationContext, type OperationDefinition } from './catalog.ts';
 import { estimateLockState } from './estimate-lock-core.ts';
 import type { JobStore } from './job-store-types.ts';
-import { renderPaperFile, renderProposalPaperFile } from './paper-render.ts';
+import { renderDrawPaperFile, renderProposalPaperFile } from './paper-render.ts';
 import {
   readAcceptedEstimatePacket,
   type AcceptedProposalPaperRecord,
@@ -343,13 +343,16 @@ export function createPaperDrawOperation(ports: PaperDrawPorts): OperationDefini
         orderWording && { body: orderWording.slots.body, sample: orderWording.sample },
       );
       const paper = drawPaper(packet, business, logo);
-      return sourced(renderPaperFile(paper, drawPaperFileName(packet.drawNumber), drawPaperIdentity(paper), ports.fonts()), {
-        kind: 'draw',
-        status: 'working',
-        jobId,
-        drawId,
-        revision: record.revision,
-      });
+      return sourced(
+        renderDrawPaperFile(paper, drawPaperFileName(packet.drawNumber), drawPaperIdentity(paper), ports.fonts(), drawPaperTextMode(paper)),
+        {
+          kind: 'draw',
+          status: 'working',
+          jobId,
+          drawId,
+          revision: record.revision,
+        },
+      );
     },
   };
 }

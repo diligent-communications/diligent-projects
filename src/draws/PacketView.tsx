@@ -7,8 +7,9 @@ import type { DrawsBillingReads } from './http-transport.ts';
 import { InvoiceFace, printableFromFrozen } from '../billing/InvoiceFace.tsx';
 import { invoiceHref } from '../billing/BillingChrome.tsx';
 import { readBilling, readDocuments, type LogoRead, type ReadOutcome, type Reprint, type SettingsView } from '../billing/http-transport.ts';
-import { drawPaper, drawPaperFileName, drawPaperIdentity } from '../documents/draw-paper.ts';
-import { PaperPreview } from '../documents/PaperPreview.tsx';
+import { drawPaper, drawPaperFileName, drawPaperIdentity, drawPaperTextMode, drawPaperUnsupportedTextMessage, frameDrawPaper } from '../documents/draw-paper.ts';
+import { FramedPaperPreview, PaperPreview } from '../documents/PaperPreview.tsx';
+import { UnsupportedPaperText } from '../documents/paper-text.ts';
 import { ProgressWaiverAction } from '../documents/ProgressWaiverDialog.tsx';
 import { downloadDrawPaper, KeptInvoicePaper, readKeptDrawPaper } from '../documents/kept-draw-packet.tsx';
 import type { DrawPaperFile, PaperLogo } from '../documents/paper.ts';
@@ -323,6 +324,8 @@ function DraftPaperView({ book, draw }: { book: DrawBook; draw: Draw }) {
   try {
     const packet = buildDraftPacketPreview(book, draw.drawId, profile.authorization, profile.changeOrderAuthorization);
     const paper = drawPaper(packet, profile.business, profile.logo);
+    const textMode = drawPaperTextMode(paper);
+    const framed = frameDrawPaper(paper, textMode);
     const waiverName = draw.final ? 'Conditional final waiver' : 'Conditional progress waiver';
     const wording = draw.final ? profile.waivers.final : profile.waivers.progress;
     const waiver = !profile.waivers.enabled || packet.paper?.cover.currentCents === 0 ? 'No waiver'
@@ -333,11 +336,17 @@ function DraftPaperView({ book, draw }: { book: DrawBook; draw: Draw }) {
       setDownloading(true);
       setError('');
       try {
-        const { renderBrowserPaper } = await import('../documents/browser-paper.ts');
-        const bytes = await renderBrowserPaper(paper, drawPaperIdentity(paper));
+        const { renderBrowserDrawPaper } = await import('../documents/browser-paper.ts');
+        const bytes = await renderBrowserDrawPaper(paper, drawPaperIdentity(paper), textMode);
         showDocument(bytes, drawPaperFileName(packet.drawNumber), 'download', 'application/pdf');
-      } catch {
-        setError('The packet PDF could not be downloaded.');
+      } catch (caught) {
+        setError(
+          caught instanceof UnsupportedPaperText
+            ? drawPaperUnsupportedTextMessage(caught)
+            : caught instanceof Error && caught.message
+              ? caught.message
+              : 'The packet PDF could not be downloaded.',
+        );
       } finally {
         setDownloading(false);
       }
@@ -350,10 +359,11 @@ function DraftPaperView({ book, draw }: { book: DrawBook; draw: Draw }) {
           <button type="button" className="button" onClick={save} disabled={downloading}>{downloading ? 'Making PDF…' : 'Download PDF'}</button>
         </div>
         {error ? <p className="draws-error is-banner alert-strip is-danger" role="alert">{error}</p> : null}
-        <PaperPreview paper={paper} logoUrl={profile.logoUrl} />
+        <FramedPaperPreview title={paper.title} framed={framed} logoUrl={profile.logoUrl} textMode={textMode} />
       </div>
     );
   } catch (caught) {
-    return <p className="draws-error is-banner alert-strip is-danger" role="alert">{errorMessage(caught)}</p>;
+    const message = caught instanceof UnsupportedPaperText ? drawPaperUnsupportedTextMessage(caught) : errorMessage(caught);
+    return <p className="draws-error is-banner alert-strip is-danger" role="alert">{message}</p>;
   }
 }

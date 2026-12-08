@@ -1103,6 +1103,7 @@ test('deferred routes stay closed (501 operation_not_hosted_yet) and auth/CSRF b
       'draws.add_change_order',
       'draws.fund_contingency',
       'draws.record_customer_draw',
+      'draws.reverse_customer_draw',
       'draws.rename_line',
       'draws.set_tax_rate',
       'billing.update_settings',
@@ -1139,6 +1140,123 @@ test('deferred routes stay closed (501 operation_not_hosted_yet) and auth/CSRF b
     const unconfiguredEnv: HostedEnv = { ...harness.env, CF_ACCESS_TEAM_DOMAIN: undefined, CF_ACCESS_AUD: undefined, OWNER_EMAILS: undefined };
     const noConfig = await postOp(unconfiguredEnv, access.authOptions, 'estimate.accept', {});
     assert.equal(noConfig.status, 503);
+  } finally {
+    harness.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('hosted and local paper.draw render Han and Latin Extended working Draw packets identically via ASSETS fallback fonts and refuse unsupported Unicode with 422', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cf-hosted-draws-unicode-'));
+  const dbPath = join(dir, 'workspace.sqlite');
+  const localDir = join(dir, 'local-store');
+  const access = await createAccessFixture();
+  const fixedNow = () => '2026-12-08T18:00:00.000Z';
+  const fixedToday = () => '2026-12-08';
+  const harness = createHarness(dbPath, access.env, { now: fixedNow });
+  const localStore = createJobStore(localDir);
+
+  try {
+    const callBoth = async (operation: string, input: Record<string, unknown>) => {
+      const hosted = await postOp(harness.env, access.authOptions, operation, input, { jwt: access.ownerJwt });
+      const local = runOperation(localStore, operation, input, { kind: 'person' }, fixedNow, fixedToday, true);
+      assert.equal(hosted.status, httpStatus(local), `${operation} status parity`);
+      return { hosted, local };
+    };
+
+    const jobId = 'SYN-UNI-DRAW-1';
+    const seeded = await seedPricedJob(
+      async (op, input) => (await callBoth(op, input)).hosted,
+      jobId,
+      {
+        customerName: 'Łukasz Dvořák',
+        siteLabel: '松木屋頂 88 號 — Řezivo',
+        lineName: '松木木材 Řezivo',
+      },
+    );
+    const accepted = await callBoth('estimate.accept', {
+      jobId, requestId: 'uni-accept', estimateRevision: seeded.revision, contingencyCents: null,
+    });
+    assert.equal(accepted.hosted.status, 200);
+    assert.equal(accepted.local.ok, true);
+
+    // Record frozen proposal digest before Draw edits to prove Proposal bytes stay untouched.
+    const proposalBefore = await callBoth('paper.estimate', { jobId });
+    assert.equal(proposalBefore.hosted.status, 200);
+    assert.equal(proposalBefore.local.ok, true);
+    const proposalShaBefore = (proposalBefore.hosted.body.result as { sha256: string }).sha256;
+    assert.equal(proposalShaBefore, (proposalBefore.local as { ok: true; result: { sha256: string } }).result.sha256);
+
+    const createdDraft = await callBoth('draws.create_draft', {
+      jobId, baseRevision: 1, requestId: 'uni-draft', drawId: 'draft-uni',
+    });
+    assert.equal(createdDraft.hosted.status, 200);
+    const amt = await callBoth('draws.set_line_amount', {
+      jobId, baseRevision: 2, requestId: 'uni-amt', drawId: 'draft-uni', lineId: seeded.lineA, currentCents: 12_345,
+    });
+    assert.equal(amt.hosted.status, 200);
+    const note = await callBoth('draws.set_line_note', {
+      jobId, baseRevision: 3, requestId: 'uni-note', drawId: 'draft-uni', lineId: seeded.lineA,
+      note: '木材與 Łukasz Dvořák Řezivo 檢查完成',
+    });
+    assert.equal(note.hosted.status, 200);
+
+    // Render working Draw packet on both hosted Cloudflare Worker and local Node.
+    harness.fontFetches.length = 0;
+    const drawPdf = await callBoth('paper.draw', { jobId, drawId: 'draft-uni' });
+    assert.equal(drawPdf.hosted.status, 200);
+    assert.equal(drawPdf.local.ok, true);
+    const hostedFile = drawPdf.hosted.body.result as { sha256: string; byteLength: number; bytesBase64: string };
+    const localFile = (drawPdf.local as { ok: true; result: { sha256: string; byteLength: number; bytesBase64: string } }).result;
+    assert.equal(hostedFile.sha256, localFile.sha256, 'hosted and local working Draw packet PDFs must be byte-identical');
+    assert.equal(hostedFile.byteLength, localFile.byteLength);
+
+    // Confirm embedded fallback fonts and ToUnicode mappings for Han + Latin Extended characters.
+    const pdfLatin1 = Buffer.from(hostedFile.bytesBase64, 'base64').toString('latin1');
+    for (const fontName of ['ProjectsLatin-Regular', 'ProjectsLatin-Bold', 'ProjectsHanCore-Regular', 'ProjectsHanCore-Bold', 'Helvetica']) {
+      assert.ok(pdfLatin1.includes(`/BaseFont /${fontName}`), `missing /BaseFont /${fontName}`);
+    }
+    const toUnicodeCodes = new Set(
+      Array.from(pdfLatin1.matchAll(/^<[\da-f]{4}>\s*<([\da-f]{4})>$/gim), (match) => Number.parseInt(match[1]!, 16)),
+    );
+    for (const ch of '松木屋頂號材與檢查完成ŁŘř') {
+      assert.ok(toUnicodeCodes.has(ch.codePointAt(0)!), `ToUnicode missing ${ch}`);
+    }
+    // Verify fallback fonts were fetched from static ASSETS rather than bundled into the Worker.
+    assert.ok(
+      harness.fontFetches.some((path) => path.includes('ProjectsHanCore-Regular.ttf'))
+      && harness.fontFetches.some((path) => path.includes('ProjectsLatin-Regular.ttf')),
+      `expected Han and Latin fallback fonts to be loaded from ASSETS, got ${JSON.stringify(harness.fontFetches)}`,
+    );
+
+    // Unsupported Unicode scalar (emoji) in Draw line note fails cleanly with 422 draw_text_unsupported while keeping saved note intact.
+    const badNote = await callBoth('draws.set_line_note', {
+      jobId, baseRevision: 4, requestId: 'uni-bad-note', drawId: 'draft-uni', lineId: seeded.lineA,
+      note: 'Blocked emoji 😀 still saved',
+    });
+    assert.equal(badNote.hosted.status, 200);
+    assert.equal(badNote.local.ok, true);
+
+    const refusedPdf = await callBoth('paper.draw', { jobId, drawId: 'draft-uni' });
+    assert.equal(refusedPdf.hosted.status, 422);
+    assert.equal((refusedPdf.hosted.body.error as { code: string }).code, 'draw_text_unsupported');
+    assert.match((refusedPdf.hosted.body.error as { message: string }).message, /U\+1F600/);
+    assert.match((refusedPdf.hosted.body.error as { message: string }).message, /source text is still saved/i);
+    assert.equal(refusedPdf.local.ok, false);
+    if (!refusedPdf.local.ok) {
+      assert.equal(refusedPdf.local.error.code, 'draw_text_unsupported');
+      assert.match(refusedPdf.local.error.message, /U\+1F600/);
+    }
+
+    // Saved Draw note, cents, and frozen Proposal PDF bytes remain intact.
+    const bookAfter = await callBoth('draws.get_book', { jobId });
+    assert.equal(bookAfter.hosted.status, 200);
+    const drawAfter = (bookAfter.hosted.body.result as { data: { book: { draws: Array<{ drawId: string; entries: Array<{ lineId: string; currentCents: number; note?: string }> }> } } }).data.book.draws[0]!;
+    assert.equal(drawAfter.entries.find((e) => e.lineId === seeded.lineA)?.currentCents, 12_345);
+    assert.equal(drawAfter.entries.find((e) => e.lineId === seeded.lineA)?.note, 'Blocked emoji 😀 still saved');
+
+    const proposalAfter = await callBoth('paper.estimate', { jobId });
+    assert.equal((proposalAfter.hosted.body.result as { sha256: string }).sha256, proposalShaBefore);
   } finally {
     harness.close();
     rmSync(dir, { recursive: true, force: true });
