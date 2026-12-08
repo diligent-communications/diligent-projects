@@ -47,7 +47,8 @@ import type { OriginalTemplateProofOptions } from '../documents/original-contrac
 export type InstalledContractTemplate = {
   templateId: string;
   title: string;
-  templateSha256: string;
+  version?: number;
+  templateSha256?: string;
   pinDigest: string;
   templateByteLength: number;
   bodyParagraphs: number;
@@ -93,21 +94,23 @@ function fromAnswer(answer: { ok: false; error: { code: string; message: string 
   return refused(answer.error.code, answer.error.message);
 }
 
-export async function readContractTemplates(fetcher?: typeof fetch): Promise<Outcome<InstalledContractTemplate[]>> {
+export async function readContractTemplates(fetcher?: typeof fetch, hosted = false): Promise<Outcome<InstalledContractTemplate[]>> {
   const answer = await callDrawsOperation('documents.template_status', {}, fetcher);
   if (!answer.ok) return fromAnswer(answer);
-  const result = answer.result as { templates?: unknown; revision?: number } | null;
-  if (typeof result?.revision === 'number') return { ok: true, value: [] };
-  if (!Array.isArray(result?.templates)) {
+  const result = answer.result as { templates?: unknown; revision?: number; previewTemplates?: unknown } | null;
+  if (!hosted && typeof result?.revision === 'number') return { ok: true, value: [] };
+  const inventory = hosted ? result?.previewTemplates : result?.templates;
+  if (!Array.isArray(inventory)) {
     return refused('contract_templates_unreadable', 'Installed contract templates could not be read.');
   }
   const templates: InstalledContractTemplate[] = [];
-  for (const item of result.templates) {
+  for (const item of inventory) {
     if (
       !item
       || typeof item !== 'object'
       || typeof (item as InstalledContractTemplate).templateId !== 'string'
       || typeof (item as InstalledContractTemplate).title !== 'string'
+      || (hosted && (!Number.isSafeInteger(item.version) || item.version < 1 || typeof item.pinDigest !== 'string'))
       || ((item as InstalledContractTemplate).state !== 'verified'
         && (item as InstalledContractTemplate).state !== 'unverified'
         && (item as InstalledContractTemplate).state !== 'unreadable')
@@ -117,6 +120,17 @@ export async function readContractTemplates(fetcher?: typeof fetch): Promise<Out
     templates.push(item as InstalledContractTemplate);
   }
   return { ok: true, value: templates };
+}
+
+export async function readHostedWorkingTemplateCapability(fetcher = fetch): Promise<boolean> {
+  try {
+    const response = await fetcher('/api/operations', { cache: 'no-store' });
+    if (!response.ok) return false;
+    const body = await response.json() as { operations?: { name?: string; inputSchema?: unknown }[] };
+    return body.operations?.some((operation) => operation.name === 'paper.contract') === true;
+  } catch {
+    return false;
+  }
 }
 
 export async function readContractStanding(jobId: string, fetcher?: typeof fetch): Promise<Outcome<ContractStanding>> {

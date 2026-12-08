@@ -32,6 +32,7 @@ import {
   proposalAllowanceDisclosurePaperId,
   proposalPaperFileName,
   proposalPaperIdentity,
+  proposalPaperLayout,
   proposalTextMode,
   type ProposalPaperDocument,
 } from '../src/documents/proposal-paper.ts';
@@ -96,6 +97,9 @@ import {
 import { readDatedScheduleFromPort } from '../server/schedule-read.ts';
 import { createScheduleWorkflow } from '../server/schedule-workflow.ts';
 import { createThemeWorkflow } from '../server/theme-workflow.ts';
+import {
+  hostedWorkingContractOperation, readHostedWorkingContract, type HostedContractConverter,
+} from './hosted-contract-preview.ts';
 import { loadHostedPaperFonts } from './paper-fonts.ts';
 import { DEFAULT_WORKSPACE_TIMEZONE, resolveWorkspaceTimeZone, workspaceBusinessDate } from './timezone.ts';
 import type { AssetFetcher, R2BucketLike } from './types.ts';
@@ -323,6 +327,7 @@ export type HostedRuntimePorts = {
 };
 
 export type HostedAsyncContext = CustodyContext & {
+  contractConverter?: HostedContractConverter;
   assets?: AssetFetcher;
   timeZone?: string;
 };
@@ -482,6 +487,16 @@ export const defaultHostedPorts: HostedRuntimePorts = {
 
 const hostedRefusalOverrides: Record<string, number> = {
   operation_not_hosted_yet: 501,
+  contract_converter_timeout: 504,
+  contract_converter_unavailable: 503,
+  contract_converter_busy: 503,
+  contract_converter_failed: 502,
+  rendered_agreement_pdf_stale: 409,
+  docx_digest_mismatch: 422,
+  pdf_digest_mismatch: 422,
+  unsupported_extraction_evidence: 422,
+  rendered_agreement_pdf_unverifiable: 422,
+  rendered_agreement_pdf_incomplete: 422,
   invalid_workspace_timezone: 500,
 };
 
@@ -822,10 +837,18 @@ export function createHostedCatalog(portOverrides?: Partial<HostedRuntimePorts>)
   );
 
   function httpStatus(answer: OperationAnswer): number {
+    if (!answer.ok && answer.operation === hostedWorkingContractOperation.name) {
+      const code = answer.error.code;
+      const status = paperWorkflowRefusals[code] ?? approvedSourceRefusals[code];
+      if (status) return status;
+    }
     return workflowHttpStatus(workflows, workflowByOperation, answer, hostedRefusalOverrides);
   }
 
-  function findHostedOperation(name: string): OperationDefinition | undefined {
+  function findHostedOperation(name: string, workingContractAvailable = false): OperationDefinition | undefined {
+    if (workingContractAvailable && (name === hostedWorkingContractOperation.name || name === hostedWorkingContractOperation.tool)) {
+      return hostedWorkingContractOperation;
+    }
     return hostedOperations.find((op) => op.name === name || op.tool === name);
   }
 
@@ -932,6 +955,7 @@ async function readR2BytesWithRetry(
     store: HostedWorkspaceStore,
     bucket: R2BucketLike,
     reference: KeptDrawPaper,
+    options?: { workspaceOnly: true },
   ): Promise<{ file: PaperFile; preview: ProposalPaperDocument }> {
     const kept = store.readKeptPaperRecord(reference.sha256);
     if (!kept) {
@@ -939,7 +963,10 @@ async function readR2BytesWithRetry(
         sha256: reference.sha256,
       });
     }
-    if (kept.previewSha256 !== reference.previewSha256 || !kept.preview) {
+    const expectedKey = store.workspaceId + '/papers/' + reference.sha256 + '.pdf';
+    if (kept.previewSha256 !== reference.previewSha256 || !kept.preview
+      || (options?.workspaceOnly && (kept.sha256 !== reference.sha256 || kept.r2Key !== expectedKey
+        || kept.layout.name !== proposalPaperLayout.name || kept.layout.version !== proposalPaperLayout.version))) {
       throw new OperationFailure('paper_file_damaged', 'The kept proposal preview metadata does not match the accepted reference.', {
         sha256: reference.sha256,
       });
@@ -962,8 +989,9 @@ async function readR2BytesWithRetry(
         sha256: reference.sha256,
       });
     }
-    if (obj.size > MAX_KEPT_PAPER_BYTES) {
-      throw new OperationFailure('paper_file_damaged', 'The kept proposal PDF exceeds the allowed size bound.', {
+    if (obj.size > MAX_KEPT_PAPER_BYTES || (options?.workspaceOnly
+      && (obj.key !== expectedKey || obj.httpMetadata?.contentType !== 'application/pdf' || obj.size !== kept.byteLength || obj.size <= 0))) {
+      throw new OperationFailure('paper_file_damaged', 'The kept proposal PDF storage metadata did not match the accepted paper.', {
         sha256: reference.sha256,
       });
     }
@@ -1002,7 +1030,7 @@ async function readR2BytesWithRetry(
     asyncContext: HostedAsyncContext,
     now: () => string = () => new Date().toISOString(),
   ): Promise<OperationAnswer> {
-    const definition = findHostedOperation(name);
+    const definition = findHostedOperation(name, Boolean(asyncContext.contractConverter));
     if (!definition) {
       return {
         ok: false,
@@ -1050,8 +1078,22 @@ async function readR2BytesWithRetry(
     };
 
     try {
+      if (definition === hostedWorkingContractOperation && asyncContext.contractConverter) {
+        const result = await readHostedWorkingContract(store, input, {
+          ...asyncContext, converter: asyncContext.contractConverter, now: pinnedAt, timeZone: resolvedZone,
+          readProposal: (reference) => prefetchKeptProposal(store, asyncContext.bucket, reference, { workspaceOnly: true }),
+          async readCurrentLogo() {
+            await prefetchCurrentLogo(store, asyncContext.bucket, state);
+            return withRequestState(state, workspaceId, () => paperProfile(store).logo);
+          },
+        });
+        return { ok: true, operation: definition.name, result };
+      }
+
       if (isApprovedSourceOperation(definition.name)) {
-        const result = await runApprovedSourceOperation(store, definition.name, input, checkedActor, asyncContext, pinnedAt);
+        const result = await runApprovedSourceOperation(store, definition.name, input, checkedActor, {
+          ...asyncContext, contractPreviewAvailable: Boolean(asyncContext.contractConverter),
+        }, pinnedAt);
         return { ok: true, operation: definition.name, result };
       }
       if (definition.name === 'billing.set_logo') {
@@ -1525,7 +1567,7 @@ async function readR2BytesWithRetry(
 
   return {
     operations: hostedOperations,
-    catalogView: () => formatCatalogView(hostedOperations),
+    catalogView: (workingContractAvailable = false) => formatCatalogView(workingContractAvailable ? [...hostedOperations, hostedWorkingContractOperation] : hostedOperations),
     httpStatus,
     runOperation,
     runOperationAsync,

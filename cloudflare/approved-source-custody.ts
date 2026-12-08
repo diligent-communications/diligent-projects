@@ -4,7 +4,8 @@ import {
 } from '../src/documents/approved-source-limits.ts';
 import { noticeToCustomerForm, type ApprovedForm } from '../src/documents/notice-form.ts';
 import {
-  originalContractPinSchema, templatePinClassCounts, validateOriginalTemplatePin, verifyOriginalTemplateDocx,
+  originalContractPinSchema,
+  originalTemplatePinDigest, templatePinClassCounts, validateOriginalTemplatePin, verifyOriginalTemplateDocx,
 } from '../src/documents/original-contract-template.ts';
 import { canonicalJson, type Actor } from '../src/jobs/revision.ts';
 import { nodeDocxCodecs, verifyApprovedFormPage } from '../server/approved-source-codecs.ts';
@@ -40,6 +41,7 @@ export type CustodyContext = {
   workspaceId: string;
   owner?: string;
   policy?: CustodyPolicy;
+  contractPreviewAvailable?: boolean;
 };
 
 type ObjectRole = keyof typeof mediaTypes;
@@ -142,20 +144,92 @@ function objectKey(workspaceId: string, role: ObjectRole, object: SourceObject) 
   return `${workspaceId}/approved-sources/${role}/${object.sha256}`;
 }
 
+async function readStoredObject(context: CustodyContext, role: ObjectRole, expected: SourceObject): Promise<Uint8Array> {
+  const key = objectKey(context.workspaceId, role, expected);
+  let bytes: Uint8Array | null;
+  try {
+    bytes = await retryR2(async () => {
+      const object = await context.bucket.get(key);
+      if (!object || object.key !== key || object.size !== expected.byteLength
+        || object.httpMetadata?.contentType !== expected.mediaType || object.customMetadata?.sha256 !== expected.sha256) {
+        return null;
+      }
+      return new Uint8Array(await object.arrayBuffer());
+    });
+  } catch {
+    throw new OperationFailure('approved_source_unavailable', 'The source could not be read from private storage.');
+  }
+  if (!bytes || bytes.byteLength !== expected.byteLength || hashBytes(bytes) !== expected.sha256) {
+    throw new OperationFailure('approved_source_damaged', 'Private storage did not return the expected source.');
+  }
+  return bytes;
+}
+
 async function storedObjectState(context: CustodyContext, role: ObjectRole, expected: SourceObject): Promise<Verification> {
   try {
-    const key = objectKey(context.workspaceId, role, expected);
-    return await retryR2(async () => {
-      const object = await context.bucket.get(key);
-      if (!object) return 'unverified';
-      if (object.key !== key || object.size !== expected.byteLength || object.httpMetadata?.contentType !== expected.mediaType
-        || object.customMetadata?.sha256 !== expected.sha256) return 'unverified';
-      const bytes = new Uint8Array(await object.arrayBuffer());
-      return bytes.byteLength === expected.byteLength && hashBytes(bytes) === expected.sha256 ? 'verified' : 'unverified';
-    });
+    await readStoredObject(context, role, expected);
+    return 'verified';
   } catch (error) {
-    return error instanceof OperationFailure ? 'unverified' : 'unreadable';
+    return error instanceof OperationFailure && error.code === 'approved_source_damaged' ? 'unverified' : 'unreadable';
   }
+}
+
+export function selectContractSources(store: HostedWorkspaceStore, context: CustodyContext, templateId: string) {
+  if (!context.owner) throw new OperationFailure('approved_source_authorization_required', 'Hosted Contract preview requires a verified owner.');
+  if (store.workspaceId !== context.workspaceId || !isStorageId(context.workspaceId)) {
+    throw new OperationFailure('approved_source_unavailable', 'Hosted Contract preview was routed to the wrong workspace.');
+  }
+  const policy = context.policy ?? productionPolicy;
+  const custody = store.approvedSources;
+  const template = custody.current('template', templateId)[0];
+  if (template?.kind !== 'template') {
+    throw new OperationFailure('contract_template_unavailable', 'The selected original contract template is missing.');
+  }
+  const tuple = policy.templates.find((entry) =>
+    entry.templateId === template.sourceId && entry.sha256 === template.docx.sha256 && entry.pinDigest === template.pin.sha256,
+  );
+  if (template.sourceId !== templateId || !tuple || template.approval.scope !== 'synthetic_fixture'
+    || template.approval.reference !== tuple.reference) {
+    throw new OperationFailure('approved_source_authorization_required', 'The selected DOCX and pin have no current hosted approval.');
+  }
+  const form = custody.current('form', policy.form.formNumber)[0];
+  if (form?.kind !== 'form') {
+    throw new OperationFailure('approved_form_unverified', 'The approved Notice to Customer original is missing.');
+  }
+  if (form.sourceId !== policy.form.formNumber || form.formRevision !== policy.form.revision
+    || form.pdf.sha256 !== policy.form.sha256 || form.approval.registryDigest !== formRegistryDigest(policy)
+    || form.approval.scope !== policy.formScope || form.approval.reference !== policy.form.sourceUrl) {
+    throw unverified('form', 'registry_digest');
+  }
+  return { template, form, registry: policy.form };
+}
+
+export async function readContractSources(context: CustodyContext, selected: ReturnType<typeof selectContractSources>) {
+  const { template, form, registry } = selected;
+  const docxBytes = await readStoredObject(context, 'docx', template.docx);
+  const pinBytes = await readStoredObject(context, 'pin', template.pin);
+  let pin;
+  try {
+    pin = validateOriginalTemplatePin(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(pinBytes)));
+    if (pin.templateId !== template.sourceId || pin.templateByteLength !== template.docx.byteLength
+      || pin.templateSha256 !== template.docx.sha256 || originalTemplatePinDigest(pin) !== template.pin.sha256) {
+      throw unverified('template', 'pin_identity');
+    }
+    verifyOriginalTemplateDocx(docxBytes, pin, nodeDocxCodecs);
+  } catch {
+    throw unverified('template', 'docx_pin_mismatch');
+  }
+  const formBytes = await readStoredObject(context, 'pdf', form.pdf);
+  let noticePage;
+  try {
+    noticePage = verifyApprovedFormPage(registry, formBytes);
+  } catch {
+    throw unverified('form', 'shape');
+  }
+  return {
+    installed: { templateId: template.sourceId, title: pin.title ?? template.sourceId, pin, pinDigest: template.pin.sha256, docxBytes },
+    noticePage,
+  };
 }
 
 async function stageObject(context: CustodyContext, { role, bytes, object }: StagedSource) {
@@ -219,13 +293,20 @@ export async function runApprovedSourceOperation(
   const templateIntakeAvailable = policy.templates.length > 0;
   if (name === 'documents.template_status') {
     const templates = [];
+    const previewTemplates = [];
     for (const record of custody.current('template')) {
       if (record.kind !== 'template') continue;
       const docxState = await storedObjectState(context, 'docx', record.docx);
       const state = docxState === 'verified' ? await storedObjectState(context, 'pin', record.pin) : docxState;
-      templates.push(templateView(record, state));
+      const view = templateView(record, state);
+      templates.push(view);
+      if (context.contractPreviewAvailable && policy.templates.some((entry) =>
+        entry.templateId === record.sourceId && entry.sha256 === record.docx.sha256
+        && entry.pinDigest === record.pin.sha256 && entry.reference === record.approval.reference)) {
+        previewTemplates.push({ ...view, templateId: record.sourceId, title: record.sourceId, pinDigest: record.pin.sha256 });
+      }
     }
-    return { revision, templates, templateIntakeAvailable };
+    return { revision, templates, templateIntakeAvailable, ...(context.contractPreviewAvailable ? { previewTemplates } : {}) };
   }
   if (name === 'documents.form_status') {
     const record = custody.current('form', policy.form.formNumber)[0];

@@ -455,6 +455,8 @@ export type ResolveOriginalTemplateInput = {
   business: Business;
   acceptedDate: string;
   generationDate: string;
+  /** Current business date when a stable document generation date is pinned separately. */
+  registrationCheckDate?: string;
   projectName?: string;
   /** Operator-confirmed entries for `explicit_input` keys (never auto-filled from suggestions). */
   explicitInputs?: Record<string, string>;
@@ -2461,6 +2463,7 @@ function effectiveProofOptions(options?: OriginalTemplateProofOptions): Required
 export function resolveOriginalTemplatePlaces(input: ResolveOriginalTemplateInput): TemplateReadinessReport {
   const { pin, accepted, acceptedSnapshot, proposal, business, acceptedDate, generationDate } = input;
   const { packet } = accepted;
+  const registrationCheckDate = input.registrationCheckDate ?? generationDate;
   const proofOptions = effectiveProofOptions(input.proofOptions);
   const reconciliation = reconcileOriginalTemplateMoney(accepted, acceptedSnapshot, proposal);
   const explicitInputs = input.explicitInputs ?? {};
@@ -2476,8 +2479,8 @@ export function resolveOriginalTemplatePlaces(input: ResolveOriginalTemplateInpu
   if (!regNumber) issues.push('Contractor registration number is missing in Settings.');
   if (!regExpIso) {
     issues.push('Contractor registration expiration date is missing in Settings.');
-  } else if (isIsoDate(regExpIso) && isIsoDate(generationDate) && regExpIso <= generationDate) {
-    issues.push(`Contractor registration expiration date (${regExpIso}) is on or before ${generationDate}.`);
+  } else if (isIsoDate(regExpIso) && isIsoDate(registrationCheckDate) && regExpIso <= registrationCheckDate) {
+    issues.push(`Contractor registration expiration date (${regExpIso}) is on or before ${registrationCheckDate}.`);
   }
   if (!builderSigner) issues.push('Business signer name and title are missing in Settings.');
 

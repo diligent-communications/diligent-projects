@@ -7,6 +7,7 @@
  * Synthetic data only.
  */
 import assert from 'node:assert/strict';
+import type { HostedContractConverter } from './hosted-contract-preview.ts';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -243,6 +244,7 @@ function createHarness(
     now?: () => string;
     timeZone?: string;
     approvedSourcePolicy?: CustodyPolicy;
+    contractConverter?: HostedContractConverter;
   } = {},
 ) {
   const workspaceId = (options.workspaceId ?? 'default').trim() || 'default';
@@ -264,6 +266,7 @@ function createHarness(
             assets,
             timeZone,
             approvedSourcePolicy: options.approvedSourcePolicy,
+            contractConverter: options.contractConverter,
           }),
       }),
       getByName: () => ({
@@ -273,6 +276,7 @@ function createHarness(
             assets,
             timeZone,
             approvedSourcePolicy: options.approvedSourcePolicy,
+            contractConverter: options.contractConverter,
           }),
       }),
     },
@@ -1514,5 +1518,53 @@ test('hosted approved source failures leave no SQL selection or receipt, and an 
     assert.equal((damaged.body.result as { templates: { state: string }[] }).templates[0]?.state, 'unverified');
   } finally {
     harness.close();
+  }
+});
+
+
+test('hosted working Contract capability requires a bound converter and its inventory is owner-only', async () => {
+  const access = await createAccessFixture();
+  const fixture = hostedSourceFixture();
+  const options: { approvedSourcePolicy: CustodyPolicy; contractConverter?: HostedContractConverter } = {
+    approvedSourcePolicy: fixture.policy,
+  };
+  const h = createHarness(':memory:', access.env, options);
+  try {
+    const call = (operation: string, input: Record<string, unknown> = {}, jwt = access.ownerJwt) =>
+      postOp(h.env, access.authOptions, operation, input, { jwt });
+    const catalog = async () => {
+      const response = await handleHostedFetch(new Request('https://projects.synthetic.test/api/operations', {
+        headers: { 'cf-access-jwt-assertion': access.ownerJwt },
+      }), h.env, access.authOptions);
+      assert.equal(response.status, 200);
+      const body = await response.json() as { operations: { name: string }[] };
+      return body.operations.map((operation) => operation.name);
+    };
+    const initial = await call('documents.load_contract_template', { ...fixture.template, requestId: 'template', baseRevision: 0 });
+    assert.equal(initial.status, 200);
+    assert.equal((await catalog()).includes('paper.contract'), false);
+    assert.equal((await call('paper.contract')).status, 501);
+    assert.equal(Object.hasOwn((await call('documents.template_status')).body.result as object, 'previewTemplates'), false);
+    options.contractConverter = {
+      binding: { async fetch() { assert.fail('Refusals and inventory must never call the converter.'); } },
+      latest: new Map(),
+    };
+    assert.equal((await catalog()).includes('paper.contract'), true);
+    assert.equal((await call('paper.contract', {}, access.nonOwnerJwt)).status, 403);
+    const inventory = (await call('documents.template_status')).body.result as { previewTemplates: { templateId: string; version: number }[] };
+    assert.equal(inventory.previewTemplates[0]?.templateId, fixture.template.templateId);
+    assert.equal(inventory.previewTemplates[0]?.version, 1);
+    assert.ok(!JSON.stringify(inventory).includes(fixture.template.pin.fields[0]!.token));
+    const exact = { jobId: 'SYN-NOT-FOUND', revision: 1, packetDigest: 'a'.repeat(64), preview: true,
+      templateId: fixture.template.templateId, templateVersion: 1 };
+    assert.equal((await call('paper.contract', { ...exact, preview: false })).status, 501);
+    assert.equal((await call('paper.contract', { ...exact, renderedAgreementPdfBase64: 'cGRm' })).status, 400);
+    assert.equal((await call('paper.contract', exact)).status, 404);
+    assert.equal((await call('contract.keep_paper', { jobId: exact.jobId })).status, 501);
+    assert.equal((await call('contract.record_signed', { jobId: exact.jobId })).status, 501);
+    assert.equal((await call('draws.issue_draw', { jobId: exact.jobId })).status, 501);
+    assert.equal(h.store.approvedSources.revision(), 1);
+  } finally {
+    h.close();
   }
 });

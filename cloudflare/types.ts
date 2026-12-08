@@ -63,6 +63,8 @@ export interface HostedEnv {
   ASSETS: AssetFetcher;
   PROJECTS_WORKSPACE: DurableObjectNamespaceLike;
   PROJECTS_FILES: R2BucketLike;
+  /** Explicit private Worker service binding. Omitted from deployed configuration. */
+  CONTRACT_CONVERTER?: AssetFetcher;
   WORKSPACE_ID?: string;
   /** IANA business timezone for workspace calendar dates (default: America/Los_Angeles). */
   WORKSPACE_TIMEZONE?: string;
