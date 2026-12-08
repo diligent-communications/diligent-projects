@@ -10,10 +10,7 @@ import { OperationFailure, validActor } from '../server/catalog.ts';
 import { decodeDocumentBase64 } from '../server/estimate-core.ts';
 import { hashBytes, isDocumentId, isStorageId } from '../server/job-store-types.ts';
 import {
-  authenticatePasswordLogin,
   authenticateRequest,
-  buildClearSessionCookie,
-  buildSessionCookie,
   hostedOriginRejection,
   parseAuthConfig,
   type AuthVerifyOptions,
@@ -378,83 +375,38 @@ export async function handleHostedFetch(
   }
 
   const config = parseAuthConfig(env);
-  const secureCookie = url.protocol === 'https:';
 
-  // Session discovery & owner login/logout endpoints.
+  // Session discovery endpoint (Cloudflare Access only; no network passphrase login route).
   if (url.pathname === '/api/auth/session') {
-    if (request.method === 'GET') {
-      const outcome = await authenticateRequest(request, config, authOptions);
-      if (outcome.status === 'misconfigured') {
-        return jsonResponse(503, { authenticated: false, error: 'auth_not_configured', reason: outcome.reason });
-      }
-      if (outcome.status === 'authenticated') {
-        return jsonResponse(200, {
-          authenticated: true,
-          mode: outcome.mode,
-          owner: { email: outcome.email },
-          loginEnabled: config.session !== null,
-          canSignOut: outcome.mode === 'owner_session',
-        });
-      }
-      if (outcome.status === 'forbidden') {
-        return jsonResponse(403, {
-          authenticated: false,
-          error: 'forbidden',
-          reason: outcome.reason,
-          mode: config.access ? 'cloudflare_access' : 'owner_session',
-          loginEnabled: config.session !== null,
-        });
-      }
+    if (request.method !== 'GET') {
+      return jsonResponse(405, { error: 'method_not_allowed' });
+    }
+    const outcome = await authenticateRequest(request, config, authOptions);
+    if (outcome.status === 'misconfigured') {
+      return jsonResponse(503, { authenticated: false, error: 'auth_not_configured', reason: outcome.reason });
+    }
+    if (outcome.status === 'authenticated') {
       return jsonResponse(200, {
-        authenticated: false,
-        mode: config.access && !config.session ? 'cloudflare_access' : 'owner_session',
-        loginEnabled: config.session !== null,
-        accessEnabled: config.access !== null,
+        authenticated: true,
+        mode: 'cloudflare_access',
+        owner: { email: outcome.email },
       });
     }
-
-    if (request.method === 'POST') {
-      let body: Record<string, unknown>;
-      try {
-        body = await readJsonObject(request, 8_192);
-      } catch (error) {
-        if (error instanceof BodyTooLarge) return jsonResponse(413, { error: 'payload_too_large', reason: 'Sign-in payload is too large.' });
-        return jsonResponse(400, { error: 'invalid_input', reason: 'Provide email and password as JSON.' });
-      }
-      const email = typeof body.email === 'string' ? body.email : '';
-      const password = typeof body.password === 'string' ? body.password : '';
-      if (!email.trim() || !password) {
-        return jsonResponse(400, { error: 'invalid_input', reason: 'Enter both your owner email and passphrase.' });
-      }
-      const login = await authenticatePasswordLogin(email, password, config, authOptions?.nowMs);
-      if (!login.ok) {
-        return jsonResponse(login.status, { authenticated: false, error: login.code, reason: login.message });
-      }
-      return jsonResponse(
-        200,
-        {
-          authenticated: true,
-          mode: 'owner_session',
-          owner: { email: login.email },
-          loginEnabled: true,
-          canSignOut: true,
-        },
-        { 'set-cookie': buildSessionCookie(login.token, login.ttlSeconds, secureCookie) },
-      );
+    if (outcome.status === 'forbidden') {
+      return jsonResponse(403, {
+        authenticated: false,
+        error: 'forbidden',
+        reason: outcome.reason,
+        mode: 'cloudflare_access',
+      });
     }
-
-    if (request.method === 'DELETE') {
-      return jsonResponse(
-        200,
-        { authenticated: false },
-        { 'set-cookie': buildClearSessionCookie(secureCookie) },
-      );
-    }
-
-    return jsonResponse(405, { error: 'method_not_allowed' });
+    return jsonResponse(200, {
+      authenticated: false,
+      mode: 'cloudflare_access',
+    });
   }
 
-  // Every other /api/* route requires a verified owner session or Cloudflare Access identity.
+  // Every other /api/* route requires a verified Cloudflare Access owner identity.
   const outcome = await authenticateRequest(request, config, authOptions);
   const parts = url.pathname.split('/').filter(Boolean);
   const operationName = request.method === 'POST' && parts[0] === 'api' && parts[1] === 'operations' && parts[2] ? decodeURIComponent(parts[2]) : null;

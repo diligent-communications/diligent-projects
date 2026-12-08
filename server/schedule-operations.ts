@@ -28,6 +28,7 @@ import {
   type Workflow,
 } from './catalog.ts';
 import type { JobStore } from './job-store.ts';
+import { createScheduleReadOperation } from './schedule-read.ts';
 import { createScheduleStore, type ScheduleApplyResult, type ScheduleHistoryEntry, type ScheduleStore } from './schedule-store.ts';
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -271,35 +272,7 @@ export const scheduleOperations: readonly OperationDefinition[] = [
     input: { properties: {}, required: [] },
     run: () => scheduleTemplates,
   },
-  {
-    name: 'schedule.read',
-    tool: 'schedule_read',
-    title: 'Read a job schedule',
-    description: 'Read a job schedule: every task with start, projected finish, duration, predecessor, lag, scheduleMode (pinned or dependency), contractor, confirmed and complete, plus who still needs to confirm and the saved history with person or agent.',
-    access: 'read',
-    revisioned: false,
-    idempotent: true,
-    destructive: false,
-    subject: 'schedule',
-    app: appSheet,
-    appRoutes: [],
-    input: {
-      properties: {
-        jobId: jobIdField,
-        revision: { type: 'integer', minimum: 1, description: 'Saved revision to read. Defaults to the latest.' },
-      },
-      required: ['jobId'],
-    },
-    run(context, input) {
-      const jobId = input.jobId as string;
-      const schedules = scheduleStoreFor(context.store);
-      const latest = readOrThrow(schedules, jobId);
-      const wanted = typeof input.revision === 'number' ? input.revision : latest.revision;
-      const found = schedules.readRevision(jobId, wanted);
-      if (!found) throw new OperationFailure('unknown_revision', `The schedule for job ${jobId} has no saved revision ${wanted}.`, { latestRevision: latest.revision });
-      return { ...scheduleView(jobId, found.revision, found.document), latestRevision: latest.revision, history: latest.history.map(historyView) };
-    },
-  },
+  createScheduleReadOperation(scheduleStoreFor, appSheet),
   {
     name: 'schedule.calendar',
     tool: 'schedule_calendar',

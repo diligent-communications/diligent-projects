@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { probeHostedSession, submitHostedLogin } from './hosted-session.ts';
+import { probeHostedSession } from './hosted-session.ts';
 
 function memoryStorage() {
   const data = new Map<string, string>();
@@ -21,17 +21,13 @@ test('probeHostedSession passes straight through on local loopback 404 and Vite 
   assert.deepEqual(proxyDown, { status: 'open', mode: 'local' });
 });
 
-test('probeHostedSession opens authenticated hosted sessions and prompts for unauthenticated hosted sessions', async () => {
+test('probeHostedSession opens authenticated Cloudflare Access sessions and prompts when unauthenticated', async () => {
   const storage = memoryStorage();
   const unauth = await probeHostedSession(
-    async () => new Response(JSON.stringify({ authenticated: false, mode: 'owner_session', loginEnabled: true }), { status: 200 }),
+    async () => new Response(JSON.stringify({ authenticated: false, mode: 'cloudflare_access' }), { status: 200 }),
     storage,
   );
-  assert.equal(unauth.status, 'signin');
-  if (unauth.status === 'signin') {
-    assert.equal(unauth.loginEnabled, true);
-    assert.equal(unauth.mode, 'owner_session');
-  }
+  assert.deepEqual(unauth, { status: 'signin', mode: 'cloudflare_access', error: undefined });
 
   const authed = await probeHostedSession(
     async () => new Response(JSON.stringify({ authenticated: true, mode: 'cloudflare_access', owner: { email: 'owner@synthetic.example' } }), { status: 200 }),
@@ -56,23 +52,4 @@ test('probeHostedSession surfaces 403 forbidden and 503 auth_not_configured as b
     memoryStorage(),
   );
   assert.deepEqual(misconfigured, { status: 'blocked', reason: 'Configure OWNER_EMAILS.' });
-});
-
-test('submitHostedLogin handles success and refusal cleanly', async () => {
-  const storage = memoryStorage();
-  const ok = await submitHostedLogin(
-    'owner@synthetic.example',
-    'synthetic-passphrase',
-    async () => new Response(JSON.stringify({ authenticated: true, owner: { email: 'owner@synthetic.example' } }), { status: 200 }),
-    storage,
-  );
-  assert.deepEqual(ok, { ok: true, email: 'owner@synthetic.example' });
-
-  const denied = await submitHostedLogin(
-    'owner@synthetic.example',
-    'wrong',
-    async () => new Response(JSON.stringify({ authenticated: false, reason: 'Invalid email or passphrase.' }), { status: 401 }),
-    storage,
-  );
-  assert.deepEqual(denied, { ok: false, message: 'Invalid email or passphrase.' });
 });

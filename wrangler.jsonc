@@ -31,8 +31,7 @@
     }
   ],
   "vars": {
-    "WORKSPACE_ID": "default",
-    "SESSION_TTL_SECONDS": "43200"
+    "WORKSPACE_ID": "default"
   },
   "observability": {
     "enabled": true
@@ -55,8 +54,7 @@
         }
       ],
       "vars": {
-        "WORKSPACE_ID": "synthetic-preview",
-        "SESSION_TTL_SECONDS": "43200"
+        "WORKSPACE_ID": "synthetic-preview"
       }
     }
   }

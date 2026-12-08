@@ -269,3 +269,77 @@ export function validActor(value: unknown): Actor | null {
   if (typeof value.label !== 'string' || value.label.length > 120) return null;
   return value.label.trim() === '' ? { kind: value.kind } : { kind: value.kind, label: value.label };
 }
+
+/** Shared catalog metadata view for any list of catalog operations (local or hosted). */
+export function formatCatalogView(operations: readonly OperationDefinition[]) {
+  return operations.map((operation) => ({
+    name: operation.name,
+    title: operation.title,
+    description: operation.description,
+    access: operation.access,
+    revisioned: operation.revisioned,
+    idempotent: operation.idempotent,
+    destructive: operation.destructive,
+    app: operation.app,
+    http: [`POST /api/operations/${operation.name}`, ...operation.appRoutes],
+    cli: `projects ${operation.name}`,
+    mcpTool: operation.tool,
+    inputSchema: jsonSchema(operation.input),
+  }));
+}
+
+/** Resolve the HTTP status code for a catalog answer from a workflow list plus framework refusals. */
+export function workflowHttpStatus(
+  workflows: readonly Workflow[],
+  workflowByOperation: ReadonlyMap<string, Workflow>,
+  answer: OperationAnswer,
+  extraRefusals?: Record<string, number>,
+): number {
+  if (answer.ok) return 200;
+  const { code } = answer.error;
+  if (extraRefusals && Object.hasOwn(extraRefusals, code)) return extraRefusals[code]!;
+  const workflow = workflowByOperation.get(answer.operation);
+  if (workflow && Object.hasOwn(workflow.refusals, code)) return workflow.refusals[code]!;
+  if (Object.hasOwn(frameworkRefusals, code)) return frameworkRefusals[code]!;
+  if (workflow) return workflow.defaultRefusalStatus ?? 400;
+  for (const each of workflows) if (Object.hasOwn(each.refusals, code)) return each.refusals[code]!;
+  return 400;
+}
+
+/** Execute one validated catalog operation with shared actor, input, and error handling. */
+export function executeOperation(
+  definition: OperationDefinition,
+  store: JobStore,
+  rawInput: unknown,
+  actor: Actor,
+  options: { now?: () => string; today?: () => string; owner?: boolean } = {},
+): OperationAnswer {
+  const checkedActor = validActor(actor);
+  if (!checkedActor) {
+    return {
+      ok: false,
+      operation: definition.name,
+      error: { code: 'invalid_input', message: 'actor must be { "kind": "person" | "agent", "label"?: string }.', details: { field: 'actor' } },
+    };
+  }
+  const now = options.now ?? (() => new Date().toISOString());
+  const today = options.today ?? (() => now().slice(0, 10));
+  const owner = options.owner ?? true;
+  try {
+    const input = validateInput(definition, rawInput ?? {});
+    return { ok: true, operation: definition.name, result: definition.run({ store, actor: checkedActor, now, today, owner }, input) };
+  } catch (error) {
+    if (error instanceof OperationFailure) {
+      const refusal: OperationRefusal = { code: error.code, message: error.message };
+      if (error.details) refusal.details = error.details;
+      return { ok: false, operation: definition.name, error: refusal };
+    }
+    if (error instanceof Error && error.message === 'store_damaged') {
+      return { ok: false, operation: definition.name, error: { code: 'store_damaged', message: 'The local store could not be read. It was not replaced.' } };
+    }
+    if (error instanceof Error && error.message === 'invalid_id') {
+      return { ok: false, operation: definition.name, error: { code: 'invalid_input', message: 'An ID has characters IDs do not allow.' } };
+    }
+    throw error;
+  }
+}

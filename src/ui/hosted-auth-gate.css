@@ -46,28 +46,6 @@
   color: var(--theme-text-muted);
 }
 
-.hosted-auth-form {
-  display: grid;
-  gap: var(--base-size-12);
-}
-
-.hosted-auth-field {
-  display: grid;
-  gap: var(--base-size-4);
-}
-
-.hosted-auth-field label {
-  font-size: var(--base-text-size-sm);
-  font-weight: var(--base-text-weight-medium);
-  color: var(--theme-text);
-}
-
-.hosted-auth-field .form-input {
-  width: 100%;
-  min-width: 0;
-  min-height: 2.25rem;
-}
-
 .hosted-auth-actions {
   display: flex;
   justify-content: flex-end;
@@ -80,7 +58,6 @@
     padding: var(--base-size-20);
   }
 
-  .hosted-auth-field .form-input,
   .hosted-auth-actions .button {
     min-height: var(--base-size-44);
   }

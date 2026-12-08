@@ -70,10 +70,4 @@ export interface HostedEnv {
   CF_ACCESS_TEAM_DOMAIN?: string;
   /** Cloudflare Access Application Audience (AUD) tag. */
   CF_ACCESS_AUD?: string;
-  /** PBKDF2-SHA256 hash stored as a Worker secret: pbkdf2_sha256$<iterations>$<salt_b64url>$<hash_b64url> */
-  OWNER_PASSWORD_HASH?: string;
-  /** Random >= 32-byte secret used for HMAC-SHA256 session cookies (Worker secret). */
-  SESSION_SIGNING_SECRET?: string;
-  /** Session lifetime in seconds (default 43200 = 12 hours, max 604800 = 7 days). */
-  SESSION_TTL_SECONDS?: string;
 }

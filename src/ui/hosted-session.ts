@@ -2,8 +2,8 @@ const hostedSessionSeenKey = 'projects.hostedSessionSeen';
 
 export type HostedSessionState =
   | { status: 'checking' }
-  | { status: 'open'; mode: 'local' | 'cloudflare_access' | 'owner_session' | 'offline'; email?: string }
-  | { status: 'signin'; mode: 'cloudflare_access' | 'owner_session'; loginEnabled: boolean; error?: string }
+  | { status: 'open'; mode: 'local' | 'cloudflare_access' | 'offline'; email?: string }
+  | { status: 'signin'; mode: 'cloudflare_access'; error?: string }
   | { status: 'blocked'; reason: string };
 
 export async function probeHostedSession(
@@ -55,53 +55,11 @@ export async function probeHostedSession(
       // Ignore storage quota errors.
     }
     const owner = body.owner && typeof body.owner === 'object' ? (body.owner as Record<string, unknown>) : null;
-    const mode = body.mode === 'cloudflare_access' ? 'cloudflare_access' : 'owner_session';
-    return { status: 'open', mode, email: typeof owner?.email === 'string' ? owner.email : undefined };
+    return { status: 'open', mode: 'cloudflare_access', email: typeof owner?.email === 'string' ? owner.email : undefined };
   }
-  const mode = body.mode === 'cloudflare_access' ? 'cloudflare_access' : 'owner_session';
-  const loginEnabled = body.loginEnabled !== false;
   return {
     status: 'signin',
-    mode,
-    loginEnabled,
+    mode: 'cloudflare_access',
     error: typeof body.reason === 'string' ? body.reason : undefined,
-  };
-}
-
-export async function submitHostedLogin(
-  email: string,
-  password: string,
-  fetcher: typeof fetch = fetch,
-  storage: Pick<Storage, 'setItem'> | null = typeof localStorage === 'undefined' ? null : localStorage,
-): Promise<{ ok: true; email?: string } | { ok: false; message: string }> {
-  let response: Response;
-  try {
-    response = await fetcher('/api/auth/session', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ email, password }),
-      signal: AbortSignal.timeout(10_000),
-    });
-  } catch {
-    return { ok: false, message: 'Could not reach the server. Check your connection and try again.' };
-  }
-  let body: Record<string, unknown> = {};
-  try {
-    body = await response.json() as Record<string, unknown>;
-  } catch {
-    // Use fallback error message below.
-  }
-  if (response.ok && body.authenticated === true) {
-    try {
-      storage?.setItem(hostedSessionSeenKey, '1');
-    } catch {
-      // Ignore storage quota errors.
-    }
-    const owner = body.owner && typeof body.owner === 'object' ? (body.owner as Record<string, unknown>) : null;
-    return { ok: true, email: typeof owner?.email === 'string' ? owner.email : undefined };
-  }
-  return {
-    ok: false,
-    message: typeof body.reason === 'string' ? body.reason : 'Sign-in was refused. Check your email and passphrase.',
   };
 }

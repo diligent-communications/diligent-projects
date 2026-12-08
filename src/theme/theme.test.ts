@@ -277,7 +277,6 @@ test('all retained colours resolve to the before values, even with the opposite 
   before[authGate + '.hosted-auth-panel | border'] = [['0.0625rem solid #d1d9e0', '0.0625rem solid #3d444d']];
   before[authGate + '.hosted-auth-heading | color'] = [['#1f2328', '#f0f6fc']];
   before[authGate + '.hosted-auth-copy | color'] = [['#59636e', '#9198a1']];
-  before[authGate + '.hosted-auth-field label | color'] = [['#1f2328', '#f0f6fc']];
 
 
   const retired = Object.keys(before).filter((key) => !(key in after));

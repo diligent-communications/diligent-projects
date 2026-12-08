@@ -7,6 +7,9 @@ import { storeBillDocument } from './bill-document-stage.ts';
 import type { JobStore } from './job-store.ts';
 import { stageDrawsDatabase } from './jobs-stage.ts';
 import { isSharingError, renameStoreFile } from './rename-store-file.ts';
+import { ownTable, ownValue, revisionBook, type DrawsRecord, type HistoryEntry, type JournalEntry } from './runtime-ports.ts';
+
+export { ownTable, ownValue, revisionBook, type DrawsRecord, type HistoryEntry, type JournalEntry };
 
 /**
  * File-backed Draws store. One JSON file holds every job's Draw book with its revision,
@@ -18,22 +21,6 @@ import { isSharingError, renameStoreFile } from './rename-store-file.ts';
  * saved then. Each write is one synchronous read, check and save, so two requests in the same
  * process can never interleave inside a change.
  */
-
-export type JournalEntry = { operation: string; payloadHash: string; revision: number; baseRevision?: number | null; data: unknown };
-
-export type HistoryEntry = { requestId: string; operation: string; revision: number; actor: Actor; at: string };
-
-export type DrawsRecord = {
-  revision: number;
-  book: DrawBook;
-  journal: Record<string, JournalEntry>;
-  history: HistoryEntry[];
-  /**
-   * The saved book of each revision, keyed by revision number (same idea as the shared JobStore's
-   * per-revision snapshots), so a replayed request returns the book its original write saved.
-   */
-  snapshots?: Record<string, DrawBook>;
-};
 
 /** Who wrote, through which operation, and when. Same fields as the shared job store's write meta. */
 export type DrawsWriteMeta = { actor: Actor; operation: string; at: string };
@@ -86,23 +73,6 @@ export type DrawsStore = {
   /** Clear the pending-stage marker on a committed accepted proposal once its canonical PDF is verified. */
   markProposalPaperPublished: (jobId: string, estimateRevision: number, acceptedAt: string, sha256: string) => void;
 };
-
-/** A plain lookup table with no inherited keys, so IDs such as "constructor" are ordinary keys. */
-export function ownTable<T>(source?: Record<string, T> | null): Record<string, T> {
-  const table = Object.create(null) as Record<string, T>;
-  if (source) for (const key of Object.keys(source)) table[key] = source[key] as T;
-  return table;
-}
-
-/** The value stored under `key` itself, never one inherited from Object.prototype. */
-export function ownValue<T>(table: Record<string, T> | null | undefined, key: string): T | undefined {
-  return table && Object.hasOwn(table, key) ? table[key] : undefined;
-}
-
-/** The book saved at `revision`, or null when that revision's book was not kept. */
-export function revisionBook(record: DrawsRecord, revision: number): DrawBook | null {
-  return ownValue(record.snapshots, String(revision)) ?? (revision === record.revision ? record.book : null);
-}
 
 type Database = { schema: 'draws-store/v1'; jobs: Record<string, DrawsRecord> };
 export const drawsBackupFiles = { record: 'draws.json', files: /^bill-documents\/[^/]+\/[a-f0-9]{64}$/ };

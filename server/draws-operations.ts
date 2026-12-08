@@ -48,6 +48,8 @@ import {
 } from './catalog.ts';
 import { templates } from '../src/estimate/templates.ts';
 import { estimateLockState } from './estimate-lock.ts';
+import { createDrawsGetBookOperation, createEstimateLockStatusOperation } from './draws-read.ts';
+import { readAcceptedEstimatePacket } from './runtime-ports.ts';
 import type { JobStore, StoredJob } from './job-store.ts';
 import { drawsStoreFor, revisionBook, sha256Bytes, type DrawsApplyResult, type DrawsChange, type DrawsRecord, type DrawsStore } from './draws-store.ts';
 import { billingStoreFor, type BillingStore } from './billing-store.ts';
@@ -771,16 +773,7 @@ export function drawsCommandChange(type: DrawCommandType, book: DrawBook, values
 type FrozenEstimatePacket = AcceptedEstimatePacket['packet'];
 export type { AcceptedEstimatePacket };
 type AcceptedPacketBook = DrawBook;
-
-export function readAcceptedEstimatePacket(book: AcceptedPacketBook | null, revision: number | null) {
-  const accepted = book?.acceptedPackets?.slice().reverse().find((entry) => entry.estimateRevision === revision);
-  if (!accepted) return null;
-  const { packet } = accepted;
-  if (!packet || packet.jobId !== book?.jobId || packet.revision !== revision || packet.digest !== estimatePacketDigest(packet)) {
-    throw new DrawsRefusal('packet_digest_mismatch', 'The accepted packet no longer matches its fingerprint.', { revision });
-  }
-  return accepted;
-}
+export { readAcceptedEstimatePacket };
 
 /** Copy only the customer-facing facts in the saved planner order. The Schedule already calculated the dates. */
 export function readDatedProposalSchedule(
@@ -1524,53 +1517,10 @@ const unlockEstimate: OperationDefinition = {
   },
 };
 
-const readEstimateLock: OperationDefinition = {
-  name: 'estimate.lock_status',
-  tool: 'estimate_lock_status',
-  title: 'Read the estimate lock and its history',
-  description: 'Read whether the estimate is accepted, its acceptance and unlock history, and the saved proposal and contract data while it is locked. acceptances lists every accepted packet, oldest first, with its estimate revision and packet digest, so an earlier acceptance can be selected exactly for paper.estimate and paper.contract.',
-  access: 'read',
-  revisioned: false,
-  idempotent: true,
-  destructive: false,
-  subject: 'job',
-  app: 'Estimate, Preview, Contract and Settings: acceptance status and history',
-  appRoutes: [],
-  input: { properties: { jobId: jobIdField }, required: ['jobId'] },
-  run(context, input) {
-    const jobId = input.jobId as string;
-    const job = readJobOrThrow(context.store, jobId);
-    const record = drawsStoreFor(context.store).read(jobId);
-    const lock = estimateLockState(context.store, record, job);
-    const saved = lock.locked && lock.acceptedRevision !== null ? context.store.readRevision(jobId, lock.acceptedRevision) : null;
-    const template = templates.find((item) => item.id === saved?.snapshot.templateId);
-    const frozen = readAcceptedEstimatePacket(record?.book ?? null, lock.acceptedRevision);
-    const packet = frozen?.packet ?? (saved?.snapshot.draft && template ? buildPacket(saved.snapshot, saved.revision, template) : null);
-    const rawDraft = saved?.snapshot.draft;
-    const projected = record && saved && frozen?.ownerAdjustmentCount
-      ? ownerAcceptanceJob(context.store, saved, record, frozen.ownerAdjustmentCount) : saved;
-    return {
-      ...lock,
-      ...(record && isBillingHeld(record.book) ? { billingHeld: true as const, billingHold: record.book.transfer!.billingHold! } : {}),
-      canSetOwnerItems: context.owner === true && record === null,
-      canAdjustOwnerItems: context.owner === true && lock.locked && (!record || !isBillingHeld(record.book)) && frozen?.packet.schema === 'estimate-packet/v2'
-        && frozen.packet.contract.terms.pricing === 'fixed_price' && !frozen.packet.contract.terms.costPlusLines.length,
-      drawRevision: record?.revision ?? null,
-      contingencyCents: record?.book.contingency.fundedCents ?? null,
-      acceptedDraft: projected?.snapshot.draft ?? null,
-      ...(rawDraft && projected !== saved && { acceptedProjectCostCents: estimateProjectCost(estimateRows(null, rawDraft), rawDraft).cents }),
-      packet,
-      acceptances: (record?.book.acceptedPackets ?? []).map((entry) => ({
-        estimateRevision: entry.estimateRevision,
-        packetDigest: entry.packet.digest,
-        acceptedAt: entry.acceptedAt,
-      })),
-      proposalPaper: lock.locked ? (frozen?.proposalPaper ?? null) : null,
-      contractPaper: lock.locked ? (frozen?.contractPaper ?? null) : null,
-      contractProjectName: lock.locked ? (frozen?.contractProjectName ?? null) : null,
-    };
-  },
-};
+const readEstimateLock: OperationDefinition = createEstimateLockStatusOperation({
+  drawsFor: drawsStoreFor,
+  projectOwnerAcceptanceJob: ownerAcceptanceJob,
+});
 
 // ---------------------------------------------------------------------------------------------------------------
 // The catalog
@@ -1716,25 +1666,11 @@ export const drawsOperations: readonly OperationDefinition[] = [
       };
     },
   ),
-  readOperation(
-    'draws.get_book',
-    'Read the Draw book',
-    'Read the Draw book, including the host business day of each owner-item change (ownerItemDays, derived, not stored), each Cost-Plus cost entry and its counted gross, markup, Tax choice and rate when priced, accepted line items and category codes when saved, its revision, the job summary (contractCents, billedCents and leftCents), the Contingency balance, each change order with billedCents and leftToBillCents, and the invoice of each issued Draw. On a job whose carried billing is held, summary.contractCents and leftCents are null with billingHeld true, and heldHistory gives billed to date (submitted, not payments) and the archived figures kept apart as archived, approved and pending. An invoice status of missing can be finished with draws.finish_invoice. A job whose estimate is not accepted is refused with estimate_not_accepted.',
-    "Draws (with each issued Draw's invoice number and status); Billing: Reopen Draw N reads its revision",
-    {},
-    (record, _input, context) => ({
-      book: bookView(record.book),
-      ...(record.book.ownerItemAdjustments?.length ? { ownerContract: ownerContractAmounts(record.book), ownerItemDays: ownerItemHostDays(record.book) } : {}),
-      costEntries: costPlusEntries(record.book),
-      summary: drawJobSummary(record.book),
-      ...(isBillingHeld(record.book) ? { heldHistory: heldHistoryView(record.book) } : {}),
-      customerDrawSources: context.lineTransferOwner ? customerDrawSources(record.book) : [],
-      changeOrders: readChangeOrders(record.book),
-      contingency: contingencyLedger(record.book),
-      unresolved: unresolvedBills(record.book),
-      invoices: drawInvoiceFacts(context.billing as BillingStore, record.book),
-    }),
-  ),
+  createDrawsGetBookOperation({
+    drawsFor: drawsStoreFor,
+    readInvoices: (context, book) => drawInvoiceFacts(billingStoreFor(context.store), book),
+    ownerItemFields: (record) => ({ ownerContract: ownerContractAmounts(record.book), ownerItemDays: ownerItemHostDays(record.book) }),
+  }),
   readOperation(
     'draws.get_draw',
     'Read one Draw',
