@@ -12,10 +12,17 @@ import { ReadGate, useBillingRead } from './ReadGate.tsx';
 type SourceStatus = {
   state: 'verified' | 'missing' | 'unverified' | 'unreadable';
   version?: number;
-  approvalScope: 'synthetic_fixture' | 'agency_registry';
+  approvalScope: 'synthetic_fixture' | 'agency_registry' | 'private_approval';
+  /** Present when a private approval governs this workspace: whether this version is the approved one. */
+  approved?: boolean;
 };
 type FormStatus = SourceStatus & { form: string; title: string; revision: string; registryRevision: string };
-type Inventory = { revision: number; templates: SourceStatus[]; templateIntakeAvailable: boolean; forms: FormStatus[] };
+/** Readiness only. Which exact files are approved stays in protected server configuration. */
+type PrivateApprovalStatus = { state: 'active' | 'unavailable'; intake: boolean; render: boolean; complete: boolean };
+type Inventory = {
+  revision: number; templates: SourceStatus[]; templateIntakeAvailable: boolean; formIntakeAvailable: boolean;
+  forms: FormStatus[]; privateApproval?: PrivateApprovalStatus;
+};
 type SourceKind = 'template' | 'form';
 type Submission = {
   kind: SourceKind; baseRevision: number; requestId: string; workspace: string; file: File; pin?: File; form?: string;
@@ -25,8 +32,8 @@ const connectedFetch: typeof fetch = (resource, options) => fetch(resource, { ..
 
 async function readInventory(): Promise<ReadOutcome<Inventory>> {
   const [templates, forms] = await Promise.all([
-    readDocuments<Omit<Inventory, 'forms'>>('template_status', {}, connectedFetch),
-    readDocuments<Pick<Inventory, 'revision' | 'forms'>>('form_status', {}, connectedFetch),
+    readDocuments<Omit<Inventory, 'forms' | 'formIntakeAvailable'>>('template_status', {}, connectedFetch),
+    readDocuments<Pick<Inventory, 'revision' | 'forms'> & { formIntakeAvailable?: unknown }>('form_status', {}, connectedFetch),
   ]);
   if (!templates.ok) return templates;
   if (!forms.ok) return forms;
@@ -38,6 +45,8 @@ async function readInventory(): Promise<ReadOutcome<Inventory>> {
     value: {
       ...templates.value,
       templateIntakeAvailable: templates.value.templateIntakeAvailable === true,
+      // Older hosted builds always accepted the registry form, so an absent flag keeps that behavior.
+      formIntakeAvailable: forms.value.formIntakeAvailable !== false,
       forms: forms.value.forms,
     },
   };
@@ -45,9 +54,20 @@ async function readInventory(): Promise<ReadOutcome<Inventory>> {
 
 function displaySource(source: SourceStatus) {
   if (source.state === 'missing') return 'No version loaded.';
-  const approval = source.approvalScope === 'synthetic_fixture' ? 'Synthetic fixture' : 'Agency registry';
+  const approval = { synthetic_fixture: 'Synthetic fixture', agency_registry: 'Agency registry', private_approval: 'Private approval' }[source.approvalScope];
   const verification = { verified: 'Verified', unverified: 'Verification failed', unreadable: 'Storage unavailable' }[source.state];
-  return `Selected version ${source.version}. ${verification}. ${approval}.`;
+  const current = source.approved === false ? ' Not approved for this release.' : '';
+  return `Selected version ${source.version}. ${verification}. ${approval}.${current}`;
+}
+
+function displayPrivateApproval(status: PrivateApprovalStatus | undefined) {
+  if (!status) return null;
+  if (status.state === 'unavailable') return 'The private source approval for this workspace is unavailable. Uploads and working Contracts are off.';
+  return [
+    status.intake ? 'Intake is open for this account.' : 'Intake is closed.',
+    status.complete ? 'The approved set is complete.' : 'The approved set is incomplete.',
+    status.render ? 'Working Contract checks are open.' : 'Working Contract checks are closed.',
+  ].join(' ');
 }
 
 function selectedFile(data: FormData, field: string, max: number, message: string) {
@@ -73,6 +93,10 @@ async function uploadInput(submission: Submission) {
   return { templateId: templateId.trim(), pin: pinData, docxBase64: bytesBase64, baseRevision, requestId };
 }
 
+function intakeAvailable(kind: SourceKind, inventory: Inventory) {
+  return kind === 'template' ? inventory.templateIntakeAvailable : inventory.formIntakeAvailable;
+}
+
 export function ApprovedSourceSettings() {
   const { state, reload } = useBillingRead(readInventory, []);
   const awaitingConnection = useHostedAwaitingConnection();
@@ -82,10 +106,11 @@ export function ApprovedSourceSettings() {
   const sending = useRef(false);
   const [busy, setBusy] = useState(false);
 
-  async function submit(event: FormEvent<HTMLFormElement>, kind: SourceKind, { revision, forms, templateIntakeAvailable }: Inventory) {
+  async function submit(event: FormEvent<HTMLFormElement>, kind: SourceKind, inventory: Inventory) {
     event.preventDefault();
+    const { revision, forms } = inventory;
     const isTemplate = kind === 'template';
-    if (isTemplate && !templateIntakeAvailable) return;
+    if (!intakeAvailable(kind, inventory)) return;
     const runtime = getHostedRuntimeStatus();
     if (sending.current || runtime.kind !== 'active' || runtime.mode !== 'cloudflare_access'
       || !runtime.identity || isHostedOffline(runtime)) return;
@@ -121,7 +146,7 @@ export function ApprovedSourceSettings() {
       } else {
         pending.current = null;
         setFeedback({ message: result.message, error: true });
-        if (result.code === 'stale_base_revision' || (isTemplate && result.code === 'approved_source_authorization_required')) reload();
+        if (result.code === 'stale_base_revision' || result.code === 'approved_source_authorization_required') reload();
       }
     } catch (error) {
       setFeedback({ message: error instanceof Error ? error.message : 'The files could not be read.', error: true });
@@ -133,8 +158,8 @@ export function ApprovedSourceSettings() {
 
   function sourceControls(kind: SourceKind, inventory: Inventory) {
     const isTemplate = kind === 'template';
-    if (isTemplate && !inventory.templateIntakeAvailable) return null;
-    const activeSelection = selected === 'template' && !inventory.templateIntakeAvailable ? null : selected;
+    if (!intakeAvailable(kind, inventory)) return null;
+    const activeSelection = selected !== null && !intakeAvailable(selected, inventory) ? null : selected;
     if (activeSelection !== kind) {
       return <button type="button" className="button" disabled={awaitingConnection || busy || activeSelection !== null} onClick={() => {
         pending.current = null;
@@ -186,6 +211,8 @@ export function ApprovedSourceSettings() {
               ? ` Registry revision ${form.registryRevision} is available.` : ''}`}>
             {sourceControls('form', inventory)}
           </SettingsRow>)}
+          {inventory.privateApproval && <SettingsRow id="approved-source-private" title="Private approval"
+            description={displayPrivateApproval(inventory.privateApproval) ?? ''}>{null}</SettingsRow>}
           <SettingsRow id="approved-source-status" title="Verification" description="">
             <button type="button" className="button" onClick={reload} disabled={busy || awaitingConnection}>Refresh status</button>
           </SettingsRow>

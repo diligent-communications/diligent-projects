@@ -9,7 +9,8 @@ import { readEstimateSnapshot, sameJobSnapshot, type Actor, type JobDocument } f
 import { OperationFailure, validActor } from '../server/catalog.ts';
 import { decodeDocumentBase64 } from '../server/estimate-core.ts';
 import { hashBytes, isDocumentId, isStorageId } from '../server/job-store-types.ts';
-import type { CustodyPolicy } from './approved-source-custody.ts';
+import { workingContractCapability, type CustodyPolicy } from './approved-source-custody.ts';
+import type { PrivateSourceApproval } from './private-source-approval.ts';
 import {
   authenticateRequest,
   hostedOriginRejection,
@@ -30,6 +31,8 @@ import { hostedWorkingContractRequestLimit, type HostedContractConverter } from 
 
 export type WorkspaceApiOptions = {
   approvedSourcePolicy?: CustodyPolicy;
+  /** Server-only private source approval for this workspace. Never derived from the request. */
+  privateApproval?: () => PrivateSourceApproval;
   contractConverter?: HostedContractConverter;
   now?: () => string;
   assets?: AssetFetcher;
@@ -167,7 +170,11 @@ export async function handleWorkspaceApiRequest(
 
     const owner = request.headers.get(AUTH_MODE_HEADER) === 'cloudflare_access'
       ? request.headers.get(OWNER_HEADER) ?? undefined : undefined;
-    const contractConverter = owner ? options.contractConverter : undefined;
+    const clock = () => Date.parse(now());
+    const privateApproval = options.privateApproval;
+    // Capability discovery and dispatch share one gate: a verified owner, the private binding and, when a private
+    // approval is installed, its open render authority.
+    const contractConverter = owner && workingContractCapability({ privateApproval, clock }) ? options.contractConverter : undefined;
     if (request.method === 'GET' && url.pathname === '/api/operations') {
       return jsonResponse(200, { operations: hostedCatalogView(Boolean(contractConverter)) });
     }
@@ -190,7 +197,7 @@ export async function handleWorkspaceApiRequest(
         actor,
         {
           bucket, workspaceId, assets: options.assets, timeZone: options.timeZone,
-          owner, contractConverter, policy: options.approvedSourcePolicy,
+          owner, contractConverter, policy: options.approvedSourcePolicy, privateApproval, clock,
         },
         now,
       );
