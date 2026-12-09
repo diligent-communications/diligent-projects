@@ -1,0 +1,21 @@
+.hosted-contract-pdf {
+  min-width: 0;
+  margin: 1rem 0;
+}
+
+.hosted-contract-pdf__pages {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-bottom: 0.75rem;
+}
+
+.hosted-contract-pdf canvas {
+  display: block;
+  width: 100%;
+  max-width: 52rem;
+  height: auto;
+  margin-inline: auto;
+}

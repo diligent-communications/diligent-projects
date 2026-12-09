@@ -18,7 +18,7 @@ import {
 } from '../../checks/contract-template-fixture.ts';
 import { createJobStore } from '../../server/job-store.ts';
 import { runOperation, type OperationAnswer } from '../../server/operations.ts';
-import type { ContractPacketDocument } from '../documents/contract-packet.ts';
+import { contractPacketLayout, type ContractPacketDocument } from '../documents/contract-packet.ts';
 import { sha256HexBytes } from '../draws/packet.ts';
 import type { LocalRecord } from '../jobs/revision.ts';
 import { readContractTemplates, type InstalledContractTemplate } from './contract-transport.ts';
@@ -462,11 +462,33 @@ test('mounted PreviewScreen preserves template selection and typed entries when 
   (globalThis as { window?: unknown }).window = fakeWindow;
   const calledOps: Array<{ op: string; input: Record<string, unknown> }> = [];
   const failTemplateReadRef = { fail: false };
+  let hosted = false;
+  const hostedBytes = syntheticRenderedAgreementPdf([{ heading: 'DRAFT WORKING PREVIEW', lines: ['Synthetic ordinary hosted Contract'] }]);
+  const hostedPaper = {
+    fileName: 'contract-sample-draft.pdf', mediaType: 'application/pdf', layout: contractPacketLayout,
+    bytesBase64: Buffer.from(hostedBytes).toString('base64'), byteLength: hostedBytes.length, sha256: sha256HexBytes(hostedBytes),
+  };
   globalThis.fetch = (async (url: string | URL, init?: RequestInit) => {
     const op = String(url).split('/api/operations/')[1] ?? '';
     const parsed = init?.body ? JSON.parse(String(init.body)) as { input?: Record<string, unknown> } : {};
     const opInput = parsed.input ?? {};
     calledOps.push({ op, input: opInput });
+    if (hosted) {
+      if (String(url) === '/api/operations') return Response.json({ operations: [{ name: 'paper.contract' }] });
+      if (op === 'documents.template_status') return Response.json({ ok: true, result: { previewTemplates: [{
+        templateId: 'sample-remodel-contract-v1', version: 1, title: pin.title, pinDigest: 'a'.repeat(64), state: 'verified',
+      }] } });
+      if (op === 'paper.contract' && opInput.templateId) {
+        const estimate = call('paper.estimate', { jobId, revision: opInput.revision, packetDigest: opInput.packetDigest, preview: true });
+        assert.ok(estimate.ok);
+        return Response.json({ ok: true, result: {
+          revision: opInput.revision, packetDigest: opInput.packetDigest, templateId: opInput.templateId,
+          templateVersion: opInput.templateVersion, proposalSha256: (estimate.result as { sha256: string }).sha256,
+          workingOnly: true, kept: false, keepEligible: false, readiness: { customerReady: false, issues: [] },
+          fieldReport: { prefills: [], missingExplicitInputs: [], signingBlanksCount: 0 }, paper: hostedPaper,
+        } });
+      }
+    }
     if (op === 'documents.template_status' && failTemplateReadRef.fail) {
       return new Response(JSON.stringify({
         ok: false,
@@ -636,6 +658,22 @@ test('mounted PreviewScreen preserves template selection and typed entries when 
   keep = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
   assert.equal(keep.template!.selectedTemplateId, '');
   assert.equal(keep.canKeep, true, `Explicit switch to Standard composed contract enables Keep (${JSON.stringify({ previewUpdating: keep.previewUpdating, kept: keep.kept, readiness: keep.readiness, error: keep.error, selectionIssue: keep.template!.selectionIssue, lastOps: calledOps.slice(-4).map((x) => ({ op: x.op, templateId: x.input.templateId })) })})`);
+
+  // Model an ordinary connected workspace with the capability explicitly advertised by the test transport.
+  // The default hosted catalog is still tested separately with the converter held off.
+  const session = await vite.ssrLoadModule('/src/ui/hosted-session.ts') as typeof import('./hosted-session.ts');
+  const { HostedContractPdf } = await vite.ssrLoadModule('/src/ui/HostedContractPdf.tsx') as typeof import('./HostedContractPdf.tsx');
+  t.after(() => session.resetHostedSessionForTests());
+  session.applyHostedSessionProbe({ status: 'open', mode: 'cloudflare_access', email: 'owner@example.invalid', workspaceId: 'fixture-workspace' },
+    'https://projects.example.invalid', null);
+  hosted = true;
+  tree = await settle();
+  keep = findBar(tree)!.props.contractKeep as NonNullable<import('./ContractBar.tsx').ContractKeepControls>;
+  keep.template!.onTemplateChange('sample-remodel-contract-v1');
+  tree = await settle();
+  const inline = elements(tree).find(el => el.type === HostedContractPdf);
+  assert.deepEqual(inline?.props.paper, hostedPaper, 'Ordinary Preview passes the verified bytes to the same inline viewer');
+  assert.equal((findBar(tree)!.props.contractKeep as import('./ContractBar.tsx').ContractKeepControls).canKeep, false);
 });
 
 test('mounted PreviewScreen fails closed on mismatched allowance markup in UI and unblocks DOCX fill once reconciled', async (t) => {
