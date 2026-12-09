@@ -9,6 +9,7 @@ import { previewStatusText, type Packet } from '../jobs/packet';
 import { sameJobSnapshot, type LocalRecord } from '../jobs/revision';
 import { ViewHead } from '../shell/AppShell';
 import { AcceptanceSelect } from './AcceptanceSelect';
+import { HostedContractPdf } from './HostedContractPdf';
 import { ContractBar, type ContractKeepControls } from './ContractBar';
 import { getHostedRuntimeStatus } from './hosted-session.ts';
 import {
@@ -1433,18 +1434,4 @@ export function PreviewScreen({
 function sameTemplateDraftInputs(first: Record<string, string>, second: Record<string, string>) {
   const keys = Object.keys(first);
   return keys.length === Object.keys(second).length && keys.every((key) => first[key] === second[key]);
-}
-
-function HostedContractPdf({ paper }: { paper: NonNullable<HostedWorkingContractPreview['paper']> }) {
-  const [active, setActive] = useState<{ sha256: string; url: string } | null>(null);
-  useEffect(() => {
-    const bytes = Uint8Array.from(atob(paper.bytesBase64), (char) => char.charCodeAt(0));
-    const url = URL.createObjectURL(new Blob([bytes], { type: paper.mediaType }));
-    setActive({ sha256: paper.sha256, url });
-    return () => URL.revokeObjectURL(url);
-  }, [paper]);
-  return active?.sha256 === paper.sha256 ? (
-    <iframe title="Working Contract PDF" src={active.url} data-contract-preview="" data-contract-kept="false"
-      style={{ width: '100%', minHeight: '70vh', border: 0 }} />
-  ) : null;
 }
