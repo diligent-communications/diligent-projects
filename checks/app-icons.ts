@@ -1,9 +1,9 @@
 /**
- * The installed app's icons, drawn from the approved red-cape and calendar pigeon (a 512 px square, the artwork
- * the product avatar uses). The source stays outside the repository: this script reads it, checks its digest and
+ * The installed app's icons, drawn from the 512 px red-cape pigeon master with the green calendar badge.
+ * The source stays outside the repository: this script reads it, checks its digest and
  * derives every export from it, so the files in public/icons can be checked and drawn again.
  *
- *   node --experimental-strip-types checks/app-icons.ts <path to avatar.png>   # writes public/icons
+ *   node --experimental-strip-types checks/app-icons.ts <path to pigeon master PNG>   # writes public/icons
  *
  * Derivations, and nothing else: the rounded square the earlier icons used, a padded maskable variant, a crop and a
  * stroke thickening for the small sizes, and a box-filter scale. No new detail is drawn, traced or added.
@@ -12,7 +12,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { crc32, deflateSync, inflateSync } from 'node:zlib';
 
-export const sourceSha256 = '752898974620c9a6f8ebed3a3a9f0ec44d227f3f880a0ae7cd43cd665d5160bf';
+export const sourceSha256 = '4d8dcee465cb76c4273ee202012a03bced525d25d20980841e1832411f4b6582';
 /** Launcher sizes (manifest `any` icons) and the maskable size. */
 export const anySizes = [192, 512] as const;
 export const maskableSize = 512;
@@ -244,7 +244,7 @@ export function maskableIcon(source: Raster, size: number): Raster {
 export function readSource(path: string) {
   const file = readFileSync(path);
   const digest = createHash('sha256').update(file).digest('hex');
-  if (digest !== sourceSha256) throw new Error(`avatar.png digest ${digest} is not the approved ${sourceSha256}`);
+  if (digest !== sourceSha256) throw new Error(`pigeon master digest ${digest} does not match ${sourceSha256}`);
   return decodePng(file);
 }
 
@@ -256,7 +256,7 @@ export const files = (source: Raster) => ({
 
 if (import.meta.main) {
   const path = process.argv[2];
-  if (!path) throw new Error('usage: node --experimental-strip-types checks/app-icons.ts <path to avatar.png>');
+  if (!path) throw new Error('usage: node --experimental-strip-types checks/app-icons.ts <path to pigeon master PNG>');
   const folder = new URL('../public/icons/', import.meta.url);
   mkdirSync(folder, { recursive: true });
   for (const [name, bytes] of Object.entries(files(readSource(path)))) writeFileSync(new URL(name, folder), bytes);

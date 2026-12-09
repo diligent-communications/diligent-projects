@@ -1,4 +1,4 @@
-const CACHE = 'estimate-shell-v9';
+const CACHE = 'estimate-shell-v10';
 // The installed app's identity: its manifest and every icon the manifest and the pages name, kept for an offline start.
 const APP_FILES = [
   '/manifest.webmanifest',

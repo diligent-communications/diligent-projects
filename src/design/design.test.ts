@@ -177,7 +177,7 @@ test("the page's rules: _headers is as written, the preview server sends it, and
 
 test('the service worker caches the grid and theme files, under a new cache name', () => {
   const worker = read('public/sw.js', repo);
-  assert.match(worker, /const CACHE = 'estimate-shell-v9';/);
+  assert.match(worker, /const CACHE = 'estimate-shell-v10';/);
   assert.match(worker, /path\.startsWith\('\/assets\/'\) \|\| path\.startsWith\('\/grid\/'\) \|\| path\.startsWith\('\/theme\/'\)/);
 });
 
@@ -223,6 +223,7 @@ test('each icon is the approved pigeon at its size: launcher tiles, a padded mas
   const load = (name: string) => decodePng(readFileSync(new URL(`public/icons/${name}`, repo)));
   const reddish = (p: Uint8Array, at: number) => p[at]! > 200 && p[at + 1]! < 60 && p[at + 2]! < 60;
   const cream = (p: Uint8Array, at: number) => p[at]! > 225 && p[at + 1]! > 220 && p[at + 2]! > 205;
+  const green = (p: Uint8Array, at: number) => p[at + 1]! > 55 && p[at + 1]! - p[at]! > 18 && p[at + 1]! - p[at + 2]! > 25;
   const count = (p: Uint8Array, test: (p: Uint8Array, at: number) => boolean) => {
     let n = 0;
     for (let at = 0; at < p.length; at += 4) if (p[at + 3] === 255 && test(p, at)) n++;
@@ -235,6 +236,7 @@ test('each icon is the approved pigeon at its size: launcher tiles, a padded mas
     assert.equal(pixels[((size >> 1) * size + (size >> 1)) * 4 + 3], 255, `${name}: the middle is solid`);
     assert.ok(count(pixels, reddish) >= size * size / 100, `${name}: the red cape shows`);
     assert.ok(count(pixels, cream) >= size, `${name}: the cream outline shows`);
+    assert.ok(count(pixels, green) > 0, `${name}: the green calendar shows`);
   }
 
   // A maskable icon is full bleed and keeps the whole pigeon inside the centre circle of 80 percent of its width.
@@ -251,6 +253,7 @@ test('each icon is the approved pigeon at its size: launcher tiles, a padded mas
   }
   assert.ok(farthest <= 0.4 * 512, `the artwork reaches ${farthest.toFixed(1)} of the 204.8 pixel safe radius`);
   assert.ok(count(pixels, reddish) > 1000, 'the red cape shows on the maskable icon');
+  assert.ok(count(pixels, green) > 1000, 'the green calendar shows on the maskable icon');
 });
 
 test('paper text is dark on a white page in both themes: the fence sets the text and page colour itself', () => {

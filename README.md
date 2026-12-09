@@ -22,7 +22,7 @@ npm run preview
 
 ### The installable web app on one origin
 
-The page links a web app manifest (`public/manifest.webmanifest`: identity `/`, start URL and scope `/`, standalone display) and the approved pigeon mark as its icons: 192 and 512 launcher icons, a padded maskable one, and 16, 32 and 48 pixel marks for the tab and the shell (`public/icons`, exported by `checks/app-icons.ts` from the approved avatar, which it checks by digest). The service worker keeps the manifest and icons with the page. To serve the built app and the local API from one loopback origin with its own data folder, build, then start the listener with a port and a named folder:
+The page links a web app manifest (`public/manifest.webmanifest`: identity `/`, start URL and scope `/`, standalone display) and the pigeon mark as its icons: 192 and 512 launcher icons, a padded maskable one, and 16, 32 and 48 pixel marks for the tab and the shell (`public/icons`, exported by `checks/app-icons.ts` from the pigeon master PNG, which it checks by digest). The service worker keeps the manifest and icons with the page. To serve the built app and the local API from one loopback origin with its own data folder, build, then start the listener with a port and a named folder:
 
 ```sh
 npm run build
