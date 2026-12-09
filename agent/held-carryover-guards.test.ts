@@ -169,6 +169,8 @@ async function postOp(api: string, name: string, input: Record<string, unknown>)
 }
 
 test('HTTP, CLI, and MCP refuse held signing, keep_paper, paper, issue, recovery, funding, balance movements, owner-item adjustment and re-accept with zero side effects', async (t) => {
+  // The loopback server issues at the next UTC midnight after the fixture's fixed issue date.
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-08T00:00:00.000Z') });
   const directory = mkdtempSync(join(tmpdir(), 'projects-held-guards-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   seedPineAndCedar(directory);
