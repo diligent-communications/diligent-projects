@@ -177,14 +177,15 @@ test("the page's rules: _headers is as written, the preview server sends it, and
 
 test('the service worker caches the grid and theme files, under a new cache name', () => {
   const worker = read('public/sw.js', repo);
-  assert.match(worker, /const CACHE = 'estimate-shell-v8';/);
+  assert.match(worker, /const CACHE = 'estimate-shell-v9';/);
   assert.match(worker, /path\.startsWith\('\/assets\/'\) \|\| path\.startsWith\('\/grid\/'\) \|\| path\.startsWith\('\/theme\/'\)/);
 });
 
 test('the page links its web app manifest, and the service worker keeps the manifest and every icon it names', async () => {
   const page = read('index.html', repo);
   assert.match(page, /<link rel="manifest" href="\/manifest\.webmanifest" \/>/);
-  assert.match(page, /<link rel="icon" href="\/icons\/projects\.svg" type="image\/svg\+xml" \/>/);
+  assert.match(page, /<link rel="icon" href="\/icons\/projects-16\.png" sizes="16x16" type="image\/png" \/>/);
+  assert.match(page, /<link rel="icon" href="\/icons\/projects-32\.png" sizes="32x32" type="image\/png" \/>/);
   const manifest = JSON.parse(read('public/manifest.webmanifest', repo));
   assert.equal(manifest.id, '/', 'a stable identity on its origin');
   assert.equal(manifest.start_url, '/');
@@ -193,28 +194,63 @@ test('the page links its web app manifest, and the service worker keeps the mani
   assert.equal(manifest.name, 'Diligent Projects');
   assert.equal(manifest.short_name, 'Projects');
   const worker = read('public/sw.js', repo);
-  const kept = JSON.parse(/const APP_FILES = (\[[^\]]*\]);/.exec(worker)![1]!.replaceAll("'", '"'));
-  assert.deepEqual([...kept].sort(), ['/manifest.webmanifest', ...manifest.icons.map((icon: { src: string }) => icon.src)].sort());
+  const kept = JSON.parse(/const APP_FILES = (\[[^\]]*\]);/.exec(worker)![1]!.replaceAll("'", '"').replace(/,\s*\]$/, ']'));
+  // The icons the manifest names, plus the small ones the tab and the shell use, are all kept for an offline start.
+  const manifestIcons: { src: string; sizes: string; type: string; purpose: string }[] = manifest.icons;
+  const small = [16, 32, 48].map((size) => `/icons/projects-${size}.png`);
+  assert.deepEqual([...kept].sort(), ['/manifest.webmanifest', ...manifestIcons.map((icon) => icon.src), ...small].sort());
   assert.match(worker, /new Set\(\['\/', '\/sw\.js', \.\.\.APP_FILES\]\)/);
+  assert.deepEqual(manifestIcons, [
+    { src: '/icons/projects-192.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
+    { src: '/icons/projects-512.png', sizes: '512x512', type: 'image/png', purpose: 'any' },
+    { src: '/icons/projects-maskable-512.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' },
+  ]);
 
-  // Each icon is the shell's home mark drawn again from checks/app-icons.ts, at the size the manifest gives it.
-  const { inflateSync } = await import('node:zlib');
-  const { iconPixels, iconSvg, pngSizes } = await import('../../checks/app-icons.ts');
-  assert.equal(read('public/icons/projects.svg', repo), iconSvg());
-  for (const size of pngSizes) {
-    const icon = manifest.icons.find((item: { src: string }) => item.src === `/icons/projects-${size}.png`);
-    assert.deepEqual(icon, { src: `/icons/projects-${size}.png`, sizes: `${size}x${size}`, type: 'image/png', purpose: 'any' });
-    const png = readFileSync(new URL(`public/icons/projects-${size}.png`, repo));
-    assert.equal(png.readUInt32BE(16), size);
-    assert.equal(png.readUInt32BE(20), size);
-    assert.equal(png.subarray(12, 16).toString('latin1'), 'IHDR');
-    const idat = png.subarray(41, 41 + png.readUInt32BE(33));
-    assert.equal(png.subarray(37, 41).toString('latin1'), 'IDAT');
-    const rows = inflateSync(idat);
-    const pixels = Buffer.alloc(size * size * 4);
-    for (let row = 0; row < size; row++) rows.copy(pixels, row * size * 4, row * (size * 4 + 1) + 1, (row + 1) * (size * 4 + 1));
-    assert.ok(pixels.equals(Buffer.from(iconPixels(size))), `projects-${size}.png is the drawn mark`);
+  // The shell's mark and the sign-in mark are pictures named by the product text beside them, so they carry no alt text.
+  for (const file of ['src/shell/AppShell.tsx', 'src/ui/HostedAuthGate.tsx']) {
+    const source = read(file, repo);
+    const marks = [...source.matchAll(/<img className="(?:home-mark|hosted-auth-mark)" src="([^"]+)"([^>]*)\/>/g)];
+    assert.ok(marks.length > 0, file);
+    for (const [, src, rest] of marks) {
+      assert.ok(kept.includes(src), `${file}: ${src} is kept by the service worker`);
+      assert.match(rest!, / alt="" /);
+    }
   }
+});
+
+test('each icon is the approved pigeon at its size: launcher tiles, a padded maskable and small-size marks', async () => {
+  const { decodePng } = await import('../../checks/app-icons.ts');
+  const load = (name: string) => decodePng(readFileSync(new URL(`public/icons/${name}`, repo)));
+  const reddish = (p: Uint8Array, at: number) => p[at]! > 200 && p[at + 1]! < 60 && p[at + 2]! < 60;
+  const cream = (p: Uint8Array, at: number) => p[at]! > 225 && p[at + 1]! > 220 && p[at + 2]! > 205;
+  const count = (p: Uint8Array, test: (p: Uint8Array, at: number) => boolean) => {
+    let n = 0;
+    for (let at = 0; at < p.length; at += 4) if (p[at + 3] === 255 && test(p, at)) n++;
+    return n;
+  };
+  for (const [name, size] of [['projects-16.png', 16], ['projects-32.png', 32], ['projects-48.png', 48], ['projects-192.png', 192], ['projects-512.png', 512]] as const) {
+    const { size: side, pixels } = load(name);
+    assert.equal(side, size, name);
+    assert.ok(pixels[3]! < 100, `${name}: a rounded tile, its corner is mostly clear`);
+    assert.equal(pixels[((size >> 1) * size + (size >> 1)) * 4 + 3], 255, `${name}: the middle is solid`);
+    assert.ok(count(pixels, reddish) >= size * size / 100, `${name}: the red cape shows`);
+    assert.ok(count(pixels, cream) >= size, `${name}: the cream outline shows`);
+  }
+
+  // A maskable icon is full bleed and keeps the whole pigeon inside the centre circle of 80 percent of its width.
+  const maskable = load('projects-maskable-512.png');
+  assert.equal(maskable.size, 512);
+  const { pixels } = maskable;
+  let farthest = 0;
+  for (let y = 0; y < 512; y++) {
+    for (let x = 0; x < 512; x++) {
+      const at = (y * 512 + x) * 4;
+      assert.equal(pixels[at + 3], 255, 'no clear pixel on a maskable icon');
+      if (pixels[at]! + pixels[at + 1]! + pixels[at + 2]! > 90) farthest = Math.max(farthest, Math.hypot(x - 255.5, y - 255.5));
+    }
+  }
+  assert.ok(farthest <= 0.4 * 512, `the artwork reaches ${farthest.toFixed(1)} of the 204.8 pixel safe radius`);
+  assert.ok(count(pixels, reddish) > 1000, 'the red cape shows on the maskable icon');
 });
 
 test('paper text is dark on a white page in both themes: the fence sets the text and page colour itself', () => {

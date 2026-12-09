@@ -166,7 +166,7 @@ export function HostedAuthGate({
       <main className="hosted-auth-shell" aria-busy="true">
         <section className="hosted-auth-panel" aria-label="Checking session">
           <div className="hosted-auth-brand">
-            <img className="hosted-auth-mark" src="/icons/projects.svg" alt="" width={24} height={24} />
+            <img className="hosted-auth-mark" src="/icons/projects-48.png" alt="" width={24} height={24} />
             <h1 className="hosted-auth-heading">Diligent Projects</h1>
           </div>
           <p className="hosted-auth-copy">Checking owner session…</p>
@@ -180,7 +180,7 @@ export function HostedAuthGate({
       <main className="hosted-auth-shell">
         <section className="hosted-auth-panel" aria-label="Access refused">
           <div className="hosted-auth-brand">
-            <img className="hosted-auth-mark" src="/icons/projects.svg" alt="" width={24} height={24} />
+            <img className="hosted-auth-mark" src="/icons/projects-48.png" alt="" width={24} height={24} />
             <h1 className="hosted-auth-heading">Owner access required</h1>
           </div>
           <p className="field-error" role="alert">{state.reason}</p>
@@ -196,7 +196,7 @@ export function HostedAuthGate({
     <main className="hosted-auth-shell">
       <section className="hosted-auth-panel" aria-label="Owner sign in">
         <div className="hosted-auth-brand">
-          <img className="hosted-auth-mark" src="/icons/projects.svg" alt="" width={24} height={24} />
+          <img className="hosted-auth-mark" src="/icons/projects-48.png" alt="" width={24} height={24} />
           <h1 className="hosted-auth-heading">Sign in to Projects</h1>
         </div>
         <p className="hosted-auth-copy">Sign in through Cloudflare Access to open your workspace.</p>

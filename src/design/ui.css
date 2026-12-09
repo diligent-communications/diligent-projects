@@ -199,17 +199,12 @@ html:has(.app-shell) body {
   text-decoration: none;
 }
 
+/* The pigeon mark, a rounded square picture (public/icons/projects-48.png) on the same 20 px square the letter had. */
 .home-mark {
-  display: inline-grid;
-  place-items: center;
+  display: block;
+  flex: none;
   width: var(--base-size-20);
   height: var(--base-size-20);
-  border-radius: var(--borderRadius-small);
-  background: var(--theme-text);
-  color: var(--theme-window);
-  font-size: var(--base-text-size-xs);
-  font-weight: var(--base-text-weight-semibold);
-  line-height: 1;
 }
 
 .nav {
