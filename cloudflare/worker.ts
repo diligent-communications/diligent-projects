@@ -11,6 +11,7 @@ import type { HostedEnv, TransactionalStorageLike } from './types.ts';
 import { handleHostedFetch, handleWorkspaceApiRequest } from './workspace-handler.ts';
 import { createHostedWorkspaceStore, type HostedWorkspaceStore } from './workspace-store.ts';
 import type { CustodyPolicy } from './approved-source-custody.ts';
+import { resolvePrivateSourceApproval } from './private-source-approval.ts';
 
 type DurableObjectStateLike = {
   storage: TransactionalStorageLike;
@@ -36,6 +37,8 @@ export class ProjectsWorkspaceDO extends DurableObject<HostedEnv> {
       assets: this.env.ASSETS,
       timeZone: this.env.WORKSPACE_TIMEZONE,
       approvedSourcePolicy: this.approvedSourcePolicy,
+      // Read from this isolate's protected configuration only. A new value takes effect with a new deployment.
+      privateApproval: () => resolvePrivateSourceApproval(this.env.PRIVATE_SOURCE_APPROVAL, this.workspaceId),
       contractConverter: typeof this.env.CONTRACT_CONVERTER?.fetch === 'function' ? {
         binding: this.env.CONTRACT_CONVERTER, latest: this.latestContractRequests, timeoutMs: this.contractConverterTimeoutMs,
       } : undefined,

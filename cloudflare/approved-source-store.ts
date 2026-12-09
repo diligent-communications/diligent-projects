@@ -18,15 +18,23 @@ export type TemplateSource = {
   tables: number;
   places: number;
   classCounts: Record<TemplateFieldClass, number>;
-  approval: { scope: 'synthetic_fixture'; reference: string };
+  approval: { scope: 'synthetic_fixture'; reference: string } | PrivateApprovalRecord;
 };
+
+/**
+ * Provenance of a source admitted under the protected private approval. It names the stable approval ID and the
+ * approved document edition; the custody version is assigned separately on commit. The opaque owner approval
+ * reference stays in protected configuration only.
+ */
+export type PrivateApprovalRecord = { scope: 'private_approval'; approvalId: string; edition: string };
 
 export type FormSource = {
   kind: 'form';
   sourceId: string;
   pdf: SourceObject;
   formRevision: string;
-  approval: { scope: 'agency_registry' | 'synthetic_fixture'; reference: string; registryDigest: string };
+  approval: { scope: 'agency_registry' | 'synthetic_fixture'; reference: string; registryDigest: string }
+    | PrivateApprovalRecord & { descriptor: string };
 };
 
 export type ApprovedSource = TemplateSource | FormSource;

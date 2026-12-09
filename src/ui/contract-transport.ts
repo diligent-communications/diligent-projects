@@ -110,16 +110,24 @@ export async function readContractTemplates(fetcher?: typeof fetch, hosted = fal
       || typeof item !== 'object'
       || typeof (item as InstalledContractTemplate).templateId !== 'string'
       || typeof (item as InstalledContractTemplate).title !== 'string'
-      || (hosted && (!Number.isSafeInteger(item.version) || item.version < 1 || typeof item.pinDigest !== 'string'))
+      || (hosted && (!Number.isSafeInteger(item.version) || item.version < 1))
       || ((item as InstalledContractTemplate).state !== 'verified'
         && (item as InstalledContractTemplate).state !== 'unverified'
         && (item as InstalledContractTemplate).state !== 'unreadable')
     ) {
       return refused('contract_templates_unreadable', 'Installed contract template status could not be read.');
     }
-    templates.push(item as InstalledContractTemplate);
+    const template = item as InstalledContractTemplate;
+    // Hosted status keeps source and pin digests private. The custody version identifies the exact selected
+    // source set, so it keys draft invalidation in place of the local listener's pin digest.
+    templates.push(hosted ? { ...template, pinDigest: hostedTemplateSelectionKey(template.templateId, template.version!) } : template);
   }
   return { ok: true, value: templates };
+}
+
+/** Version-scoped selection key for a hosted template. It is never a digest and never leaves this browser tab. */
+export function hostedTemplateSelectionKey(templateId: string, version: number) {
+  return `hosted:${templateId}:v${version}`;
 }
 
 export async function readHostedWorkingTemplateCapability(fetcher = fetch): Promise<boolean> {

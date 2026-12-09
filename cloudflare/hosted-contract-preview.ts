@@ -27,7 +27,9 @@ import { estimateLockState } from '../server/estimate-lock-core.ts';
 import { hashBytes } from '../server/job-store-types.ts';
 import { acceptedPacketByDigest } from '../server/paper-read-workflow.ts';
 import { readAcceptedEstimatePacket } from '../server/runtime-ports.ts';
-import { readContractSources, selectContractSources, type CustodyContext } from './approved-source-custody.ts';
+import {
+  assertWorkingContractAuthority, readContractSources, selectContractSources, type CustodyContext,
+} from './approved-source-custody.ts';
 import { loadHostedPaperFonts } from './paper-fonts.ts';
 import { workspaceBusinessDate } from './timezone.ts';
 import type { AssetFetcher } from './types.ts';
@@ -94,6 +96,8 @@ export async function readHostedWorkingContract(
   }
   const jobId = input.jobId as string;
   const templateId = input.templateId as string;
+  // A private approval names the jobs it may render. Refuse others before reading the job or any source.
+  assertWorkingContractAuthority(context, jobId);
   const projectName = input.projectName as string | undefined;
   if (projectName !== undefined) {
     const issue = validateTemplateInputValue('projectName', projectName, { maxLength: maxContractProjectNameLength });
@@ -124,14 +128,14 @@ export async function readHostedWorkingContract(
     const accepted = store.readRevision(jobId, entry.estimateRevision);
     const kept = store.readKeptPaperRecord(entry.proposalPaper.sha256);
     if (!accepted || !kept) throw new OperationFailure('paper_file_damaged', 'The accepted snapshot or kept Proposal is missing.');
-    const sources = selectContractSources(store, context, templateId);
+    const sources = selectContractSources(store, context, templateId, jobId);
     if (sources.template.version !== input.templateVersion) stale();
     const settings = store.billingSettings.readSettings(context.now);
     const wording = store.wording.peek(context.now);
     const fingerprint = canonicalJson({
       jobRevision: job.revision, job: job.snapshot, accepted: accepted.snapshot, entry, drawsRevision: draws.revision,
       proposal: [kept.sha256, kept.previewSha256, kept.byteLength, kept.r2Key, kept.layout],
-      settings, wording, template: sources.template, form: sources.form,
+      settings, wording, template: sources.template, form: sources.form, approval: sources.approval,
     });
     return { fingerprint, entry: { ...entry, proposalPaper: entry.proposalPaper }, accepted, settings, wording, sources };
   }

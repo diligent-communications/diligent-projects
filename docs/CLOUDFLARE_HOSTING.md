@@ -99,6 +99,21 @@ Before deploying an isolated synthetic preview to an authorized Cloudflare accou
    ```
 5. Verify `/api/health`, unauthenticated `401` refusal, signed-in Cloudflare Access synthetic job/Estimate save, page reload reopen, and private R2 write-once document roundtrip (including conditional collision refusal on real remote R2) on the preview URL before any production binding or real-data authorization is requested.
 
+### Private source approval release and rollback
+
+`PRIVATE_SOURCE_APPROVAL` (see `docs/AGENT_OPERATIONS.md`, "Private source approval") is a Worker secret, set only through an authorized release and never in `wrangler.jsonc` or git. Cloudflare creates a new Worker version whenever a secret changes. A version captures the Worker's code, bindings and settings, and secrets are a kind of binding. A rollback can select any of the 100 most recent versions. While a deployment propagates, locations can serve different versions ([versions and deployments](https://developers.cloudflare.com/workers/configuration/versions-and-deployments/), [secrets](https://developers.cloudflare.com/workers/configuration/secrets/), [rollbacks](https://developers.cloudflare.com/workers/versions-and-deployments/rollbacks/)). The published docs do not say that a rollback leaves a newer secret value in place. Until that is proven on the target, treat every earlier version that carried an enabled value as able to grant its older authority again. The workspace's SQLite and R2 hold nothing that can tell an older enabled value from a current one, so this is a release procedure, not a storage check.
+
+- **Off is the default and the only rollback target.** A known-off version is one whose exact version ID has been verified to carry no `PRIVATE_SOURCE_APPROVAL` and no `CONTRACT_CONVERTER` binding. It runs this build or later, with the same Durable Object class and migrations. Record that version ID with the release checkpoint before any value is enabled.
+- **Enable or rotate.** Upload a new version whose value has a `generation` higher than any value installed before. A changed Agreement or Notice tuple always needs a new generation, and a new approval ID is preferred. Deploy it at 100%, never as a gradual split, then load the exact approved set under it. Receipts and versions from earlier generations are not reused.
+- **Revoke.** First close intake: deploy a value without `intake`, or the known-off version. Let in-flight requests drain. Then deploy the known-off version, or a value without `render`. Do not declare revocation until a signed owner reads back on the real target:
+  - `documents.template_status` shows no `privateApproval` (off), or `intake: false` and `render: false`;
+  - the operations catalog has no `paper.contract`;
+  - a `paper.contract` probe is refused.
+- **Roll back.** Never select an earlier version that carried an enabled value, even one that was current minutes ago. Never leave such a version serving in a gradual deployment. Roll back only to the recorded known-off version, then repeat the revocation readback.
+- **Custody is separate.** Changing Worker code or configuration never restores or deletes SQLite or R2 custody. Versions admitted under earlier approvals stay as history and do not render under a later approval. Recovery uses the paired backup of SQL versions, receipts and R2 objects.
+
+Local evidence covers one fixed workspace storage under an old enabled value, a rotated value and off (`cloudflare/private-source-approval.test.ts`). Still to be proven on the target, in its own approved scope: whether a rollback restores the selected version's secret, how long old isolates and Durable Objects keep serving, and that an earlier enabled version is never selected.
+
 ## 5. Next Vertical Slices Roadmap (Shared Catalog via Runtime Ports)
 
 Each later slice **shares the existing catalog workflow definitions** (`server/*-workflow.ts`) by implementing concrete Durable Object SQLite + R2 runtime ports (`server/runtime-ports.ts`) and expanding `HOSTED_OPERATION_ALLOWLIST` in `cloudflare/hosted-operations.ts` — never by copying operation schemas or handler bodies.

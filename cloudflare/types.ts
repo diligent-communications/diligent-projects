@@ -65,6 +65,11 @@ export interface HostedEnv {
   PROJECTS_FILES: R2BucketLike;
   /** Explicit private Worker service binding. Omitted from deployed configuration. */
   CONTRACT_CONVERTER?: AssetFetcher;
+  /**
+   * Protected (secret) value holding one exact private Contract source approval for this workspace.
+   * Omitted by default. See `cloudflare/private-source-approval.ts` and docs/CLOUDFLARE_HOSTING.md.
+   */
+  PRIVATE_SOURCE_APPROVAL?: string;
   WORKSPACE_ID?: string;
   /** IANA business timezone for workspace calendar dates (default: America/Los_Angeles). */
   WORKSPACE_TIMEZONE?: string;
