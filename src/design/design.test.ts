@@ -229,9 +229,19 @@ test('each icon is the approved pigeon at its size: launcher tiles, a padded mas
     for (let at = 0; at < p.length; at += 4) if (p[at + 3] === 255 && test(p, at)) n++;
     return n;
   };
-  for (const [name, size] of [['projects-16.png', 16], ['projects-32.png', 32], ['projects-48.png', 48], ['projects-192.png', 192], ['projects-512.png', 512]] as const) {
+  for (const [name, size, expectedRgbaSha256] of [
+    ['projects-16.png', 16],
+    ['projects-32.png', 32],
+    ['projects-48.png', 48],
+    ['projects-192.png', 192, '76c5d2947c7a826619adbb49a4c54ec0c2dba8e5cb12c016287b53a99708c632'],
+    ['projects-512.png', 512, '0b244e02653c4c9d8197425547a74e3e54b9876902c9150e23ee6acb8bcc1339'],
+  ] as const) {
     const { size: side, pixels } = load(name);
     assert.equal(side, size, name);
+    // Pin the decoded launcher pixels so PNG encoding changes can preserve the approved artwork.
+    if (expectedRgbaSha256) {
+      assert.equal(createHash('sha256').update(pixels).digest('hex'), expectedRgbaSha256, `${name}: exact decoded launcher RGBA`);
+    }
     assert.ok(pixels[3]! < 100, `${name}: a rounded tile, its corner is mostly clear`);
     assert.equal(pixels[((size >> 1) * size + (size >> 1)) * 4 + 3], 255, `${name}: the middle is solid`);
     assert.ok(count(pixels, reddish) >= size * size / 100, `${name}: the red cape shows`);
