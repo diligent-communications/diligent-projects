@@ -75,6 +75,8 @@ function readMail(path: string): Mail {
 function openMailbox(store: JobStore) {
   const path = join(store.directory, 'device-edits.json');
   const sessions = new Map<string, Session>();
+  // Profile-scoped fences survive failed writes in this listener. A process loss before commit loses these fences.
+  const pendingCloses = new Map<string, Set<string>>();
   /** Handoff digests to their expiry. Held in memory only: a listener restart ends every unused handoff. */
   const handoffs = new Map<string, number>();
 
@@ -89,6 +91,11 @@ function openMailbox(store: JobStore) {
     // Mirrors from a profile that is not enrolled now (written before pairing existed, or revoked) are dropped with the
     // next write. They are never shown in the meantime either (see `paired`).
     mail.published = mail.published.filter((entry) => paired(mail, entry.owner.profileId));
+    // The next ordinary write carries pending closes for still-enrolled profiles. Revocation retires their fences.
+    for (const [profileId, closed] of pendingCloses) {
+      const profile = paired(mail, profileId);
+      if (profile) profile.closedSessions = [...new Set([...(profile.closedSessions ?? []), ...closed])];
+    }
     const stage = stageDeviceMailbox(store.directory, JSON.stringify(mail));
     try {
       renameStoreFile(stage.path, path);
@@ -98,17 +105,18 @@ function openMailbox(store: JobStore) {
       stage.release();
       throw held && isSharingError(error) ? held(error) : error;
     }
+    pendingCloses.clear();
     stage.published();
   }
 
   /**
    * The device page's refusal when Windows still holds the mailbox after the shared retry's last attempt: nothing this
-   * write carried was recorded, so the page can send the same request again. The rename error stays on the server as
-   * the cause; the answer names no path. Accepting a choice keeps its own `device_choice_busy`.
+   * write carried was recorded on disk. The rename error stays on the server as the cause; the answer names no path.
+   * Accepting a choice keeps its own `device_choice_busy`.
    */
-  const pageBusy = (error: unknown) => Object.assign(new OperationFailure('device_mailbox_busy',
-    'The device mailbox was not updated because Windows is still using its file. Nothing was recorded. Send the same request again shortly.'),
-  { cause: error });
+  const pageBusy = (error: unknown, message =
+    'The device mailbox was not updated because Windows is still using its file. Nothing was recorded. Send the same request again shortly.') =>
+    Object.assign(new OperationFailure('device_mailbox_busy', message), { cause: error });
 
   /** The enrolled, unrevoked profile with this ID, if any. */
   function paired(mail: Mail, profileId: string) {
@@ -262,7 +270,8 @@ function openMailbox(store: JobStore) {
       const now = Date.now();
       const mail = readMail(path);
       const profile = authorize(mail, auth);
-      if (profile.closedSessions?.includes(auth.sessionId)) return { command: null };
+      if (pendingCloses.get(profile.profileId)?.has(auth.sessionId)
+        || profile.closedSessions?.includes(auth.sessionId)) return { command: null };
       const owner = { profileId: auth.profileId, sessionId: auth.sessionId };
       let changed = false;
       const subjects = new Set<string>();
@@ -293,11 +302,14 @@ function openMailbox(store: JobStore) {
     close(auth: DevicePageAuth) {
       const mail = readMail(path);
       const profile = authorize(mail, auth);
-      if (!profile.closedSessions?.includes(auth.sessionId)) {
-        (profile.closedSessions ??= []).push(auth.sessionId);
-        persist(mail, pageBusy);
-      }
       sessions.delete(auth.sessionId);
+      if (!profile.closedSessions?.includes(auth.sessionId)) {
+        const closed = pendingCloses.get(profile.profileId) ?? new Set<string>();
+        closed.add(auth.sessionId);
+        pendingCloses.set(profile.profileId, closed);
+        persist(mail, (error) => pageBusy(error,
+          'This page session was closed in the running listener. Windows is still using the device mailbox file, so the close could not be saved.'));
+      }
       return {};
     },
     claim(owner: DevicePageAuth, requestId: string) {
