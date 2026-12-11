@@ -35,7 +35,11 @@ type Receipt = {
  * One browser profile enrolled by an explicit pairing handoff. The grant itself lives only in that profile's storage on
  * that origin; the mailbox keeps its SHA-256. A revoked profile stays listed so its ID is never handed out again.
  */
-type PairedProfile = { profileId: string; grantHash: string; origin: string; pairedAt: string; revokedAt?: string };
+type PairedProfile = {
+  profileId: string; grantHash: string; origin: string; pairedAt: string; revokedAt?: string;
+  // An exchange carries no server-verified send time. Keep closed IDs across restarts for the life of this grant.
+  closedSessions?: string[];
+};
 type Pairing = { installationId: string; profiles: PairedProfile[] };
 /** Files written before pairing existed have no `pairing`: no profile is enrolled, so none of their mirrors show. */
 type Mail = { published: Published[]; receipts: Receipt[]; pairing?: Pairing };
@@ -127,7 +131,12 @@ function openMailbox(store: JobStore) {
     if (known.revokedAt !== undefined) throw new OperationFailure('device_pairing_revoked', 'Agent access for this browser profile was turned off. Pair it again from this computer to turn it back on.');
     const session = sessions.get(auth.sessionId);
     if (session && session.profileId !== auth.profileId) throw new OperationFailure('wrong_session', 'This page session belongs to another profile.');
-    return { profileId: auth.profileId, sessionId: auth.sessionId };
+    return known;
+  }
+
+  function retireProfile(profile: PairedProfile, now: number) {
+    profile.revokedAt ??= new Date(now).toISOString();
+    delete profile.closedSessions;
   }
 
   /**
@@ -144,7 +153,7 @@ function openMailbox(store: JobStore) {
     const profile = mail.pairing?.profiles.find((entry) => entry.profileId === profileId);
     if (!profile) throw new OperationFailure('unknown_pairing', 'No paired browser profile has this ID.');
     if (profile.revokedAt === undefined) {
-      profile.revokedAt = new Date().toISOString();
+      retireProfile(profile, Date.now());
       persist(mail, pageBusy);
     }
     endSessions(profileId);
@@ -252,7 +261,9 @@ function openMailbox(store: JobStore) {
     exchange(auth: DevicePageAuth, scan: DeviceScan) {
       const now = Date.now();
       const mail = readMail(path);
-      const owner = authorize(mail, auth);
+      const profile = authorize(mail, auth);
+      if (profile.closedSessions?.includes(auth.sessionId)) return { command: null };
+      const owner = { profileId: auth.profileId, sessionId: auth.sessionId };
       let changed = false;
       const subjects = new Set<string>();
       if (scan.status === 'ready') {
@@ -280,14 +291,19 @@ function openMailbox(store: JobStore) {
       return { command: next?.command ?? null };
     },
     close(auth: DevicePageAuth) {
-      const owner = authorize(readMail(path), auth);
-      if (sessions.get(owner.sessionId)?.profileId === owner.profileId) sessions.delete(owner.sessionId);
+      const mail = readMail(path);
+      const profile = authorize(mail, auth);
+      if (!profile.closedSessions?.includes(auth.sessionId)) {
+        (profile.closedSessions ??= []).push(auth.sessionId);
+        persist(mail, pageBusy);
+      }
+      sessions.delete(auth.sessionId);
       return {};
     },
-    claim(auth: DevicePageAuth, requestId: string) {
+    claim(owner: DevicePageAuth, requestId: string) {
       const now = Date.now();
       const mail = readMail(path);
-      const owner = authorize(mail, auth);
+      authorize(mail, owner);
       const receipt = mail.receipts.find((entry) => entry.command.requestId === requestId);
       if (!receipt || receipt.owner.profileId !== owner.profileId || receipt.owner.sessionId !== owner.sessionId) {
         throw new OperationFailure('wrong_session', 'This choice belongs to another page session.');
@@ -299,9 +315,10 @@ function openMailbox(store: JobStore) {
       persist(mail, pageBusy);
       return { claimed: true };
     },
-    report(auth: DevicePageAuth, requestId: string, phase: 'applied' | 'finish', outcome?: DeviceOutcome) {
+    report(owner: DevicePageAuth, requestId: string, phase: 'applied' | 'finish', outcome?: DeviceOutcome) {
       const mail = readMail(path);
-      const owner = authorize(mail, auth);
+      // A closed page may still deliver the outcome of a choice it claimed while it was live.
+      authorize(mail, owner);
       const receipt = mail.receipts.find((entry) => entry.command.requestId === requestId);
       if (!receipt || receipt.owner.profileId !== owner.profileId || receipt.owner.sessionId !== owner.sessionId) {
         throw new OperationFailure('wrong_session', 'This choice belongs to another page session.');
@@ -354,7 +371,7 @@ function openMailbox(store: JobStore) {
       const mail = readMail(path);
       mail.pairing ??= { installationId: randomUUID(), profiles: [] };
       const replaced = predecessor ? holder(mail, { ...predecessor, origin }) : undefined;
-      if (replaced && replaced.revokedAt === undefined) replaced.revokedAt = new Date(now).toISOString();
+      if (replaced) retireProfile(replaced, now);
       const grant = randomBytes(32).toString('base64url');
       const profile: PairedProfile = { profileId: `p-${randomUUID()}`, grantHash: digest(grant), origin, pairedAt: new Date(now).toISOString() };
       mail.pairing.profiles.push(profile);
