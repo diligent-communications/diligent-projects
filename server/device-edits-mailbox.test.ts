@@ -4,6 +4,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import type { DeviceScan } from '../src/offline/device-edits.ts';
 import { OperationFailure } from './catalog.ts';
 import { deviceMailboxFor, handleDevicePage, type DevicePageAuth } from './device-edits-mailbox.ts';
 import { createJobStore } from './job-store.ts';
@@ -23,6 +24,121 @@ function pair(mailbox: ReturnType<typeof deviceMailboxFor>) {
   subject = `${owner.profileId}/${localSubject}`;
   return mailbox;
 }
+
+const drawSnapshot = {
+  subject: 'draws/synthetic-job', version: 'v1', value: { draftRevision: 1 },
+  actions: [{ action: 'new_draw_draft', label: 'New draft' }],
+};
+const drawScan: DeviceScan = { status: 'ready', subjects: [drawSnapshot] };
+
+function drawMailbox(t: TestContext) {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const directory = fs.mkdtempSync(join(tmpdir(), 'projects-mailbox-closed-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const open = () => deviceMailboxFor(createJobStore(directory));
+  const mailbox = open();
+  const page = { ...mailbox.enroll(origin, mailbox.handoff().handoff), sessionId: 'synthetic-draw-page', origin };
+  return { mailbox, page, open, subject: `${page.profileId}/${drawSnapshot.subject}`, path: join(directory, 'device-edits.json') };
+}
+
+test('close before the first Draw exchange prevents publication even after opening a new mailbox instance', (t) => {
+  const { mailbox, page, subject, open, path } = drawMailbox(t);
+  assert.deepEqual(mailbox.close(page), {});
+  const closed = fs.readFileSync(path);
+  assert.deepEqual(mailbox.close(page), {});
+  assert.deepEqual(fs.readFileSync(path), closed, 'duplicate close writes nothing');
+
+  // No lease or published entry was present when close landed. The delayed exchange still carries valid pairing.
+  const reopened = open();
+  for (const target of [mailbox, reopened]) {
+    assert.deepEqual(target.exchange(page, drawScan), { command: null });
+    assert.deepEqual(target.list(), { status: 'unknown', subjects: [] });
+    assert.deepEqual(target.read(subject), { subject, availability: 'unknown', actions: [] });
+  }
+  assert.deepEqual(fs.readFileSync(path), closed, 'no stale publication was persisted');
+});
+
+test('delayed Draw exchanges after close leave list and read last seen, offer no waiting choice, and let a fresh page publish', (t) => {
+  const { mailbox, page, subject, path } = drawMailbox(t);
+  mailbox.exchange(page, drawScan);
+  const [published] = mailbox.list().subjects;
+  assert.equal(published?.availability, 'fresh');
+  const offer = published?.actions[0];
+  assert.ok(offer);
+  const input = { subject, version: drawSnapshot.version, action: offer.action, token: offer.token, requestId: 'synthetic-waiting' };
+  const accepted = mailbox.accept(input, actor);
+  assert.deepEqual(mailbox.exchange(page, drawScan), { command: { ...input, expiresAt: accepted.expiresAt } });
+
+  mailbox.close(page);
+  const lastSeen = { ...published, availability: 'last_seen', actions: [] };
+  assert.deepEqual(mailbox.list(), { status: 'unknown', subjects: [lastSeen] });
+  assert.deepEqual(mailbox.read(subject), { ...lastSeen, value: drawSnapshot.value });
+  const closed = fs.readFileSync(path);
+  t.mock.timers.tick(4_001); // Past the live lease, with the waiting command still eligible for delivery to a live owner.
+  const unchanged = mailbox.exchange(page, drawScan);
+  const changed = mailbox.exchange(page, { status: 'ready', subjects: [{ ...drawSnapshot, version: 'v2', value: { draftRevision: 2 } }] });
+  assert.deepEqual({ unchanged, changed, list: mailbox.list(), read: mailbox.read(subject) }, {
+    unchanged: { command: null }, changed: { command: null },
+    list: { status: 'unknown', subjects: [lastSeen] }, read: { ...lastSeen, value: drawSnapshot.value },
+  });
+  assert.deepEqual(fs.readFileSync(path), closed);
+  assert.throws(() => mailbox.claim(page, input.requestId), { code: 'device_not_live' });
+  assert.throws(() => mailbox.accept({ ...input, requestId: 'synthetic-new-choice' }, actor), { code: 'device_not_live' });
+  assert.deepEqual(mailbox.accept(input, actor), accepted, 'exact replay still returns its original acceptance');
+  assert.equal(mailbox.result(input.requestId).status, 'waiting');
+
+  const fresh = { ...page, sessionId: 'synthetic-fresh-page' };
+  assert.deepEqual(mailbox.exchange(fresh, { status: 'ready', subjects: [{ ...drawSnapshot, version: 'v3' }] }), { command: null });
+  // Another close from the old page cannot stop the fresh page or its actions.
+  mailbox.close(page);
+  const [current] = mailbox.list().subjects;
+  assert.equal(mailbox.list().status, 'ready');
+  assert.deepEqual([current?.availability, current?.version, current?.actions.length], ['fresh', 'v3', 1]);
+  assert.match(current!.actions[0]!.token, /^synthetic-fresh-page\./);
+  assert.deepEqual(mailbox.read(subject), { ...current, value: drawSnapshot.value });
+  t.mock.timers.tick(6_000);
+  assert.equal(mailbox.result(input.requestId).status, 'expired');
+});
+
+test('a closed Draw page can settle a claimed outcome and replay the exact acceptance without becoming live', (t) => {
+  const { mailbox, page, subject } = drawMailbox(t);
+  mailbox.exchange(page, drawScan);
+  const offer = mailbox.read(subject).actions[0]!;
+  const input = { subject, version: drawSnapshot.version, action: offer.action, token: offer.token, requestId: 'synthetic-claimed' };
+  const accepted = mailbox.accept(input, actor);
+  assert.deepEqual(mailbox.claim(page, input.requestId), { claimed: true });
+  mailbox.report(page, input.requestId, 'applied');
+  mailbox.close(page);
+  assert.deepEqual(mailbox.result(input.requestId), { requestId: input.requestId, requestedBy: actor, status: 'outcome_unknown', appliedOnDevice: true });
+
+  mailbox.exchange(page, drawScan);
+  assert.equal(mailbox.result(input.requestId).status, 'outcome_unknown');
+  const outcome = { status: 'saved', revision: 2 } as const;
+  mailbox.report(page, input.requestId, 'finish', outcome);
+  mailbox.report(page, input.requestId, 'finish', outcome);
+  assert.deepEqual(mailbox.result(input.requestId), { requestId: input.requestId, requestedBy: actor, ...outcome });
+  assert.deepEqual(mailbox.accept(input, actor), accepted);
+  assert.throws(() => mailbox.accept({ ...input, version: 'v2' }, actor), { code: 'request_id_reused' });
+  assert.deepEqual(mailbox.claim(page, input.requestId), { claimed: false });
+  assert.deepEqual([mailbox.list().status, mailbox.read(subject).availability, mailbox.read(subject).actions], ['unknown', 'last_seen', []]);
+});
+
+test('revoking or replacing a pairing drops its closed IDs and still refuses the old page', (t) => {
+  const { mailbox, page, path } = drawMailbox(t);
+  mailbox.close(page);
+  const renewed = mailbox.enroll(origin, mailbox.handoff().handoff, page);
+  assert.throws(() => mailbox.exchange(page, drawScan), { code: 'device_pairing_revoked' });
+  const replacement = { ...renewed, sessionId: page.sessionId, origin };
+  assert.deepEqual(mailbox.exchange(replacement, drawScan), { command: null });
+  assert.equal(mailbox.read(`${renewed.profileId}/${drawSnapshot.subject}`).availability, 'fresh');
+  mailbox.close(replacement);
+  mailbox.revoke(renewed.profileId);
+  assert.throws(() => mailbox.exchange(replacement, drawScan), { code: 'device_pairing_revoked' });
+  assert.deepEqual(mailbox.list(), { status: 'unknown', subjects: [] });
+  const profiles = JSON.parse(fs.readFileSync(path, 'utf8')).pairing.profiles;
+  assert.equal(profiles.length, 2);
+  assert.ok(profiles.every((profile: { revokedAt?: string; closedSessions?: string[] }) => profile.revokedAt && profile.closedSessions === undefined));
+});
 
 function fixture(t: TestContext) {
   t.mock.timers.enable({ apis: ['Date'] });
@@ -58,6 +174,84 @@ function observeRenames(t: TestContext, path: string, before: (stage: string) =>
   });
   return stub.mock;
 }
+
+test('a held close immediately fences Draw exchanges and the next mailbox write keeps it closed across reopen', (t) => {
+  const { mailbox, page, subject, open, path } = drawMailbox(t);
+  const second = { ...drawSnapshot, subject: 'draws/synthetic-other-job' };
+  const scan: DeviceScan = { status: 'ready', subjects: [drawSnapshot, second] };
+  const changed: DeviceScan = { status: 'ready', subjects: [{ ...drawSnapshot, version: 'v2', value: { draftRevision: 2 } }] };
+  mailbox.exchange(page, scan);
+  const published = mailbox.list().subjects;
+  const [waiting, claimed] = published.map((entry, index) => ({
+    subject: entry.subject, version: entry.version, action: entry.actions[0]!.action,
+    token: entry.actions[0]!.token, requestId: `synthetic-close-choice-${index}`,
+  }));
+  assert.ok(waiting && claimed);
+  const accepted = mailbox.accept(waiting, actor);
+  const acceptedClaimed = mailbox.accept(claimed, actor);
+  assert.deepEqual(mailbox.claim(page, claimed.requestId), { claimed: true });
+  mailbox.report(page, claimed.requestId, 'applied');
+
+  const original = fs.readFileSync(path);
+  const lockedError = Object.assign(new Error('close rename still locked'), { code: 'EBUSY' });
+  let held = true;
+  const attempts = observeRenames(t, path, () => { if (held) throw lockedError; });
+  assert.throws(() => mailbox.close(page),
+    (error) => error instanceof OperationFailure && error.code === 'device_mailbox_busy' && error.cause === lockedError);
+  assert.equal(attempts.callCount(), 5);
+  assert.deepEqual(mailboxStages(path), []);
+  assert.deepEqual(fs.readFileSync(path), original, 'a failed durable close leaves no marker on disk');
+
+  const lastSeen = published.map((entry) => ({ ...entry, availability: 'last_seen', actions: [] }));
+  const assertClosed = () => {
+    assert.deepEqual({ list: mailbox.list(), read: mailbox.read(subject), liveSessions: mailbox.pairings().profiles[0]?.liveSessions }, {
+      list: { status: 'unknown', subjects: lastSeen }, read: { ...lastSeen[0], value: drawSnapshot.value }, liveSessions: 0,
+    });
+  };
+  assertClosed();
+  assert.deepEqual(mailbox.exchange(page, scan), { command: null });
+  assert.deepEqual(mailbox.exchange(page, changed), { command: null });
+  assertClosed();
+  assert.throws(() => mailbox.claim(page, waiting.requestId), { code: 'device_not_live' });
+  assert.throws(() => mailbox.accept({ ...waiting, requestId: 'synthetic-after-close' }, actor), { code: 'device_not_live' });
+  assert.deepEqual(mailbox.accept(waiting, actor), accepted);
+  assert.equal(mailbox.result(waiting.requestId).status, 'waiting');
+  assert.deepEqual(mailbox.result(claimed.requestId), {
+    requestId: claimed.requestId, requestedBy: actor, status: 'outcome_unknown', appliedOnDevice: true,
+  });
+
+  held = false;
+  assert.deepEqual(mailbox.exchange(page, scan), { command: null });
+  assert.deepEqual(mailbox.exchange(page, changed), { command: null });
+  assertClosed();
+  assert.equal(attempts.callCount(), 5, 'delayed exchanges never attempt to publish or retry close');
+  assert.deepEqual(fs.readFileSync(path), original);
+
+  const fresh = { ...page, sessionId: 'synthetic-fresh-page' };
+  assert.deepEqual(mailbox.exchange(fresh, changed), { command: null });
+  assert.equal(attempts.callCount(), 6, 'the fresh page publishes and records the pending close in one write');
+  const current = mailbox.read(subject);
+  assert.ok('version' in current);
+  assert.deepEqual([mailbox.list().status, current.availability, current.version, current.actions.length], ['ready', 'fresh', 'v2', 1]);
+  assert.match(current.actions[0]!.token, /^synthetic-fresh-page\./);
+  const reopened = open();
+  const reopenedList = reopened.list();
+  assert.equal(reopenedList.status, 'unknown');
+  assert.deepEqual(reopened.exchange(page, scan), { command: null });
+  assert.deepEqual(reopened.list(), reopenedList);
+  assert.deepEqual(reopened.read(subject), { ...current, availability: 'last_seen', actions: [] });
+  assert.equal(attempts.callCount(), 6);
+
+  const outcome = { status: 'saved', revision: 2 } as const;
+  mailbox.report(page, claimed.requestId, 'finish', outcome);
+  mailbox.report(page, claimed.requestId, 'finish', outcome);
+  assert.deepEqual(mailbox.result(claimed.requestId), { requestId: claimed.requestId, requestedBy: actor, ...outcome });
+  assert.deepEqual(mailbox.accept(claimed, actor), acceptedClaimed);
+  assert.equal(attempts.callCount(), 7, 'the claimed result is recorded once');
+  t.mock.timers.setTime(accepted.expiresAt);
+  assert.equal(mailbox.result(waiting.requestId).status, 'expired');
+  assert.deepEqual(mailbox.accept(waiting, actor), accepted);
+});
 
 test('mailbox rename retries preserve one command, its original lease, and same-request replay', (t) => {
   const { mailbox, path, input } = fixture(t);
