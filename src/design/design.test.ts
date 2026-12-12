@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
 import { test } from 'node:test';
+import { crc32 } from 'node:zlib';
 
 const here = new URL('./', import.meta.url);
 const repo = new URL('../../', import.meta.url);
@@ -220,7 +221,11 @@ test('the page links its web app manifest, and the service worker keeps the mani
 
 test('each icon is the approved pigeon at its size: launcher tiles, a padded maskable and small-size marks', async () => {
   const { decodePng } = await import('../../checks/app-icons.ts');
-  const load = (name: string) => decodePng(readFileSync(new URL(`public/icons/${name}`, repo)));
+  const decodeIcon = (file: Buffer, name: string) => {
+    assert.equal(file.toString('latin1', 12, 16), 'IHDR', `${name}: first chunk must be IHDR`);
+    return decodePng(file);
+  };
+  const load = (name: string) => decodeIcon(readFileSync(new URL(`public/icons/${name}`, repo)), name);
   const reddish = (p: Uint8Array, at: number) => p[at]! > 200 && p[at + 1]! < 60 && p[at + 2]! < 60;
   const cream = (p: Uint8Array, at: number) => p[at]! > 225 && p[at + 1]! > 220 && p[at + 2]! > 205;
   const green = (p: Uint8Array, at: number) => p[at + 1]! > 55 && p[at + 1]! - p[at]! > 18 && p[at + 1]! - p[at + 2]! > 25;
@@ -264,6 +269,13 @@ test('each icon is the approved pigeon at its size: launcher tiles, a padded mas
   assert.ok(farthest <= 0.4 * 512, `the artwork reaches ${farthest.toFixed(1)} of the 204.8 pixel safe radius`);
   assert.ok(count(pixels, reddish) > 1000, 'the red cape shows on the maskable icon');
   assert.ok(count(pixels, green) > 1000, 'the green calendar shows on the maskable icon');
+
+  // Change only the first chunk type and its CRC, leaving the decoded pixels intact.
+  const missingHeader = readFileSync(new URL('public/icons/projects-512.png', repo));
+  missingHeader.write('tEST', 12, 'latin1');
+  const crcOffset = 16 + missingHeader.readUInt32BE(8);
+  missingHeader.writeUInt32BE(crc32(missingHeader.subarray(12, crcOffset)), crcOffset);
+  assert.throws(() => decodeIcon(missingHeader, 'projects-512.png'), /first chunk must be IHDR/);
 });
 
 test('paper text is dark on a white page in both themes: the fence sets the text and page colour itself', () => {
