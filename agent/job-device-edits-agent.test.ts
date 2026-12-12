@@ -372,6 +372,32 @@ async function fixture(t: TestContext) {
 
 const details = { customerName: 'Sample Customer', customerPhone: '555-0100', siteLabel: '100 Synthetic Street' };
 
+test('fresh CLI and MCP reads hide a stored unreachable marker on a legacy synced Job before any save', async (t) => {
+  const fx = await fixture(t);
+  const jobId = 'synthetic-legacy-synced';
+  const tab = fx.tab('legacy');
+  const legacy: LocalRecord = {
+    snapshot: { jobId, ...details, templateId: 'rough-bid-starter', draft: null, documents: [] },
+    baseRevision: 2, pending: null, conflict: null, tabNotice: null, saveState: 'synced', syncError: 'unreachable',
+    documentSync: {}, documentLocal: {}, pinnedPreview: null, localRevision: 2, stored: true, browserSaveError: false,
+    writerId: tab.writerId,
+  };
+  fx.memory.records.set(jobId, legacy);
+  tab.shelve(jobId);
+  await tab.settle();
+
+  const cli = await fx.read(fx.cli, `job/${jobId}`);
+  const mcp = await fx.read(fx.mcp, `job/${jobId}`);
+  for (const read of [cli, mcp]) {
+    assert.equal(read.availability, 'fresh');
+    assert.deepEqual([read.value.source, read.value.saveState, read.value.baseRevision], ['stored', 'synced', 2]);
+    assert.equal(read.value.syncError, null);
+    assert.equal(read.value.refusal, null);
+    assert.deepEqual(read.actions, []);
+  }
+  assert.deepEqual(await fx.memory.store.loadRecord(jobId), legacy);
+});
+
 test('a job only this browser has, with a file waiting to upload, survives a lost create answer and Retry sends it with its original hash', async (t) => {
   const fx = await fixture(t);
   const jobId = 'synthetic-local-job';
@@ -402,6 +428,7 @@ test('a job only this browser has, with a file waiting to upload, survives a los
   assert.equal(local.value.source, 'live');
   assert.equal(local.value.baseRevision, null);
   assert.equal(local.value.status, 'Saved in this browser. The local API is unreachable.');
+  assert.equal(local.value.syncError, 'unreachable');
   assert.deepEqual(local.value.documents.map(({ id, upload, bytesHere, sha256 }) => ({ id, upload, bytesHere, sha256 })),
     [{ id: document.id, upload: 'waiting', bytesHere: true, sha256: document.sha256 }]);
   assert.deepEqual(local.actions.map(({ action, label }) => [action, label]), [['retry', 'Try the local API again']]);
@@ -430,6 +457,9 @@ test('a job only this browser has, with a file waiting to upload, survives a los
   assert.equal(read.bytesBase64, Buffer.from(bytes).toString('base64'));
   const after = await fx.read(fx.mcp, a.subject(jobId));
   assert.deepEqual([after.value.saveState, after.value.baseRevision, after.value.documents[0]?.upload, after.actions], ['synced', 2, 'uploaded', []]);
+  assert.equal(after.value.syncError, null);
+  assert.equal((await fx.read(fx.cli, a.subject(jobId))).value.syncError, null);
+  assert.equal((await fx.memory.store.loadRecord(jobId))?.syncError, undefined);
 });
 
 test('two tabs: only the tab showing the comparison offers it, Keep this tab saves once through the CLI, and Use the other tab works through MCP', async (t) => {
