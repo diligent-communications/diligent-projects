@@ -218,8 +218,10 @@ test('all retained colours resolve to the before values, even with the opposite 
       'var(--theme-' + surface + ', var(--theme-' + fallback + '))', selector);
   }
 
+  // The home mark is the pigeon picture now, so the letter tile's two colours are gone.
   for (const key of ['schedule/schedule.css | .cal-grid td.is-weekend | background',
-    'schedule/schedule.css | .cal-count | color']) {
+    'schedule/schedule.css | .cal-count | color',
+    'design/ui.css | .home-mark | background', 'design/ui.css | .home-mark | color']) {
     assert.ok(before[key], key);
     assert.equal(after[key], undefined, key);
     delete before[key];

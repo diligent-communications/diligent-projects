@@ -1,6 +1,10 @@
-const CACHE = 'estimate-shell-v8';
-// The installed app's identity: its manifest and the icons the manifest names, kept for an offline start.
-const APP_FILES = ['/manifest.webmanifest', '/icons/projects.svg', '/icons/projects-192.png', '/icons/projects-512.png'];
+const CACHE = 'estimate-shell-v10';
+// The installed app's identity: its manifest and every icon the manifest and the pages name, kept for an offline start.
+const APP_FILES = [
+  '/manifest.webmanifest',
+  '/icons/projects-16.png', '/icons/projects-32.png', '/icons/projects-48.png',
+  '/icons/projects-192.png', '/icons/projects-512.png', '/icons/projects-maskable-512.png',
+];
 
 async function fresh(response) {
   const headers = new Headers(response.headers);

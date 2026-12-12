@@ -187,7 +187,7 @@ export function AppShell({ route, jobId, customer, stage, jobCount, title, meta,
           <header className="bar">
             <div className="sidebar-brand">
               {nav.back ? <NavLink entry={nav.back} className="nav-link settings-back" rail={layout.collapsed} />
-                : <a className="home" href="#/"><span className="home-mark" aria-hidden="true">P</span>Projects</a>}
+                : <a className="home" href="#/"><img className="home-mark" src="/icons/projects-48.png" alt="" width={20} height={20} />Projects</a>}
               {nav.back && layout.collapsed ? null : toggle}
             </div>
             <nav className="nav" aria-label={nav.back ? 'Settings sections' : 'Main'} id="projects-main-navigation">
