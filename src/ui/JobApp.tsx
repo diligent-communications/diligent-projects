@@ -3,7 +3,7 @@ import templateData from '../estimate/template.json';
 import { deriveDraft, freezeTemplate, readEstimateDraft, type EstimateDraft, type EstimateTemplate } from '../estimate/model';
 import { noPendingEstimateEdits, pendingEditsBlockPreview, prunePendingEdits, type PendingEstimateEdits } from '../estimate/quantity-input';
 import { listJobRecords, loadFile, loadRecord, saveFile } from '../jobs/browser-store';
-import { readJobs, visibleJobs, type JobListEntry } from '../jobs/list';
+import { reportJobListRefusal, requestJobList, visibleJobs, type JobListEntry, type JobListResult } from '../jobs/list';
 import { documentSizeError, isMediaType } from '../jobs/limits';
 import { customerFurnishedMovedText, editCustomerFurnished, reconcileSyncResult, recordAfterApiRefresh, recordAfterOnline, recordAfterOpenSave, recordAfterTabBroadcast, recordForOpenJob } from '../jobs/reconcile';
 import { broadcastStored, documentRemovalResult, fetchServerDocument, flushJob, jobBroadcastName, loadApiJob, persistRecord, readSavedCustomerFurnished, recordNeedsSync, refreshFromApi, removeSavedDocument, sha256Bytes } from '../jobs/sync';
@@ -153,26 +153,38 @@ export function JobApp() {
     let live = true;
     let reading = false;
     let savedRead = 0;
-    let lastDefinitiveRead = 0;
+    let lastPublishedRead = 0;
+    const pendingReads = new Set<number>();
+    let unpublished: { request: number; result: JobListResult } | null = null;
     let firstSaveReadPending = false;
     const readSavedJobs = async () => {
       if (document.visibilityState === 'hidden' || isHostedSyncPaused() || isHostedOffline()) return;
       firstSaveReadPending = false;
       const request = ++savedRead;
-      // A successful list or an actionable refusal supersedes older responses. A failed fetch does not.
-      const acceptResult = () => {
-        if (!live || request <= lastDefinitiveRead) return false;
-        lastDefinitiveRead = request;
-        return true;
-      };
-      const jobs = await readJobs(fetch, acceptResult);
+      pendingReads.add(request);
+      const result = await requestJobList();
+      pendingReads.delete(request);
       if (!live) return;
-      if (jobs && acceptResult()) setSavedJobs(jobs);
-      if (request === savedRead || request === lastDefinitiveRead) setListChecked(true);
+      if (result && request > lastPublishedRead && request > (unpublished?.request ?? 0)) {
+        unpublished = { request, result };
+      }
+      // Let a newer in-flight read settle before publishing rows or pausing the session.
+      // A timeout or other inconclusive response leaves the latest definitive result eligible.
+      const latest = unpublished;
+      if (latest && ![...pendingReads].some((pending) => pending > latest.request)) {
+        unpublished = null;
+        lastPublishedRead = latest.request;
+        if ('jobs' in latest.result) setSavedJobs(latest.result.jobs);
+        else reportJobListRefusal(latest.result.refusal);
+        setListChecked(true);
+      } else if (request === savedRead) {
+        setListChecked(true);
+      }
     };
     refreshAfterFirstSave.current = () => {
       // Supersede pre-save reads even when visibility or the session delays the new read.
-      lastDefinitiveRead = ++savedRead;
+      lastPublishedRead = ++savedRead;
+      unpublished = null;
       firstSaveReadPending = true;
       void readSavedJobs();
     };

@@ -5,6 +5,7 @@ import {
   readOptionalJsonBody,
   reportHostedSessionExpired,
   reportHostedSessionForbidden,
+  type HostedResponseClassification,
 } from '../ui/hosted-session.ts';
 
 export type JobListEntry = {
@@ -17,8 +18,11 @@ export type JobListEntry = {
   warranty?: JobWarranty;
 };
 
-/** The Jobs grid and the agent tools read the same catalog operation. Null leaves the last good list in place. */
-export async function readJobs(fetcher: typeof fetch = fetch, acceptRefusal: () => boolean = () => true): Promise<JobListEntry[] | null> {
+type JobListRefusal = Exclude<HostedResponseClassification, { kind: 'unexpected_redirect' }>;
+export type JobListResult = { jobs: JobListEntry[] } | { refusal: JobListRefusal };
+
+/** Read the catalog without publishing a refusal until the caller resolves overlapping reads. */
+export async function requestJobList(fetcher: typeof fetch = fetch): Promise<JobListResult | null> {
   try {
     const response = await fetcher('/api/operations/job.list', {
       method: 'POST',
@@ -31,17 +35,28 @@ export async function readJobs(fetcher: typeof fetch = fetch, acceptRefusal: () 
     if (preBody) {
       const body = await readOptionalJsonBody(response);
       const classified = classifyHostedResponseWithBody(response, body) ?? preBody;
-      if (classified.kind === 'unexpected_redirect' || !acceptRefusal()) return null;
-      if (classified.kind === 'auth_required') reportHostedSessionExpired(classified);
-      else reportHostedSessionForbidden(classified);
-      return null;
+      return classified.kind === 'unexpected_redirect' ? null : { refusal: classified };
     }
     if (!response.ok) return null;
     const answer = await response.json();
-    return answer?.ok === true && Array.isArray(answer.result?.jobs) ? answer.result.jobs : null;
+    return answer?.ok === true && Array.isArray(answer.result?.jobs) ? { jobs: answer.result.jobs } : null;
   } catch {
     return null;
   }
+}
+
+export function reportJobListRefusal(refusal: JobListRefusal) {
+  if (refusal.kind === 'auth_required') reportHostedSessionExpired(refusal);
+  else reportHostedSessionForbidden(refusal);
+}
+
+/** Read the Jobs catalog when there are no overlapping requests to order. */
+export async function readJobs(fetcher: typeof fetch = fetch): Promise<JobListEntry[] | null> {
+  const result = await requestJobList(fetcher);
+  if (!result) return null;
+  if ('jobs' in result) return result.jobs;
+  reportJobListRefusal(result.refusal);
+  return null;
 }
 
 /** The API supplies saved facts. A device record still has a row when its job isn't in that list. */

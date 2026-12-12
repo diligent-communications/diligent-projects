@@ -310,6 +310,7 @@ async function waitFor(check: () => boolean, timeoutMs = 2000) {
 for (const overlap of [
   'newer failure', 'older list', 'older Access denial', 'older forbidden', 'hidden return',
   'older refusal after newer failure', 'older list after newer refusal', 'older refusal after newer list',
+  'older refusal before newer list', 'older refusal before newer failure', 'older list before newer refusal',
 ] as const) {
   test(`the open Job gets its saved Stage after first save with overlapping reads (${overlap})`, async (t) => {
     hostedSession.resetHostedSessionForTests();
@@ -420,16 +421,32 @@ for (const overlap of [
       await answer(postSave, unauthorized());
       assert.equal(hostedSession.getHostedRuntimeStatus().kind, 'auth_required');
       assert.match(stage() ?? '', /Stage\s*Unavailable/);
+    } else if (overlap === 'older refusal before newer failure') {
+      await answer(postSave, unauthorized());
+      assert.equal(hostedSession.isHostedSessionActive(), true, 'a newer read can still resolve the overlap');
+      await answer(postSave + 1, unavailable());
+      assert.equal(hostedSession.getHostedRuntimeStatus().kind, 'auth_required');
+      assert.match(stage() ?? '', /Stage\s*Unavailable/);
     } else if (overlap === 'older list after newer refusal') {
       await answer(postSave + 1, forbidden());
       assert.equal(hostedSession.getHostedRuntimeStatus().kind, 'forbidden');
       await answer(postSave, savedList());
       assert.match(stage() ?? '', /Stage\s*Unavailable/, 'an older success cannot replace the last good list after a refusal');
+    } else if (overlap === 'older list before newer refusal') {
+      await answer(postSave, savedList());
+      assert.match(stage() ?? '', /Stage\s*Unavailable/, 'the list waits for the newer catalog read');
+      await answer(postSave + 1, forbidden());
+      assert.equal(hostedSession.getHostedRuntimeStatus().kind, 'forbidden');
+      assert.match(stage() ?? '', /Stage\s*Unavailable/, 'the refusal leaves the last trusted list in place');
     } else {
       if (overlap === 'newer failure') await answer(postSave + 1, unavailable());
       if (overlap === 'older refusal after newer list') {
         await answer(postSave + 1, savedList());
         await answer(postSave, forbidden());
+      } else if (overlap === 'older refusal before newer list') {
+        await answer(postSave, unauthorized());
+        assert.equal(hostedSession.isHostedSessionActive(), true, 'the older refusal does not pause the session while the newer read is pending');
+        await answer(postSave + 1, savedList());
       } else {
         await answer(postSave, savedList());
       }
