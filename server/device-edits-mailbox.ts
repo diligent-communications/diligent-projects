@@ -35,7 +35,11 @@ type Receipt = {
  * One browser profile enrolled by an explicit pairing handoff. The grant itself lives only in that profile's storage on
  * that origin; the mailbox keeps its SHA-256. A revoked profile stays listed so its ID is never handed out again.
  */
-type PairedProfile = { profileId: string; grantHash: string; origin: string; pairedAt: string; revokedAt?: string };
+type PairedProfile = {
+  profileId: string; grantHash: string; origin: string; pairedAt: string; revokedAt?: string;
+  // An exchange carries no server-verified send time. Keep closed IDs across restarts for the life of this grant.
+  closedSessions?: string[];
+};
 type Pairing = { installationId: string; profiles: PairedProfile[] };
 /** Files written before pairing existed have no `pairing`: no profile is enrolled, so none of their mirrors show. */
 type Mail = { published: Published[]; receipts: Receipt[]; pairing?: Pairing };
@@ -71,6 +75,8 @@ function readMail(path: string): Mail {
 function openMailbox(store: JobStore) {
   const path = join(store.directory, 'device-edits.json');
   const sessions = new Map<string, Session>();
+  // Profile-scoped fences survive failed writes in this listener. A process loss before commit loses these fences.
+  const pendingCloses = new Map<string, Set<string>>();
   /** Handoff digests to their expiry. Held in memory only: a listener restart ends every unused handoff. */
   const handoffs = new Map<string, number>();
 
@@ -85,6 +91,11 @@ function openMailbox(store: JobStore) {
     // Mirrors from a profile that is not enrolled now (written before pairing existed, or revoked) are dropped with the
     // next write. They are never shown in the meantime either (see `paired`).
     mail.published = mail.published.filter((entry) => paired(mail, entry.owner.profileId));
+    // The next ordinary write carries pending closes for still-enrolled profiles. Revocation retires their fences.
+    for (const [profileId, closed] of pendingCloses) {
+      const profile = paired(mail, profileId);
+      if (profile) profile.closedSessions = [...new Set([...(profile.closedSessions ?? []), ...closed])];
+    }
     const stage = stageDeviceMailbox(store.directory, JSON.stringify(mail));
     try {
       renameStoreFile(stage.path, path);
@@ -94,17 +105,18 @@ function openMailbox(store: JobStore) {
       stage.release();
       throw held && isSharingError(error) ? held(error) : error;
     }
+    pendingCloses.clear();
     stage.published();
   }
 
   /**
    * The device page's refusal when Windows still holds the mailbox after the shared retry's last attempt: nothing this
-   * write carried was recorded, so the page can send the same request again. The rename error stays on the server as
-   * the cause; the answer names no path. Accepting a choice keeps its own `device_choice_busy`.
+   * write carried was recorded on disk. The rename error stays on the server as the cause; the answer names no path.
+   * Accepting a choice keeps its own `device_choice_busy`.
    */
-  const pageBusy = (error: unknown) => Object.assign(new OperationFailure('device_mailbox_busy',
-    'The device mailbox was not updated because Windows is still using its file. Nothing was recorded. Send the same request again shortly.'),
-  { cause: error });
+  const pageBusy = (error: unknown, message =
+    'The device mailbox was not updated because Windows is still using its file. Nothing was recorded. Send the same request again shortly.') =>
+    Object.assign(new OperationFailure('device_mailbox_busy', message), { cause: error });
 
   /** The enrolled, unrevoked profile with this ID, if any. */
   function paired(mail: Mail, profileId: string) {
@@ -127,7 +139,12 @@ function openMailbox(store: JobStore) {
     if (known.revokedAt !== undefined) throw new OperationFailure('device_pairing_revoked', 'Agent access for this browser profile was turned off. Pair it again from this computer to turn it back on.');
     const session = sessions.get(auth.sessionId);
     if (session && session.profileId !== auth.profileId) throw new OperationFailure('wrong_session', 'This page session belongs to another profile.');
-    return { profileId: auth.profileId, sessionId: auth.sessionId };
+    return known;
+  }
+
+  function retireProfile(profile: PairedProfile, now: number) {
+    profile.revokedAt ??= new Date(now).toISOString();
+    delete profile.closedSessions;
   }
 
   /**
@@ -144,7 +161,7 @@ function openMailbox(store: JobStore) {
     const profile = mail.pairing?.profiles.find((entry) => entry.profileId === profileId);
     if (!profile) throw new OperationFailure('unknown_pairing', 'No paired browser profile has this ID.');
     if (profile.revokedAt === undefined) {
-      profile.revokedAt = new Date().toISOString();
+      retireProfile(profile, Date.now());
       persist(mail, pageBusy);
     }
     endSessions(profileId);
@@ -252,7 +269,10 @@ function openMailbox(store: JobStore) {
     exchange(auth: DevicePageAuth, scan: DeviceScan) {
       const now = Date.now();
       const mail = readMail(path);
-      const owner = authorize(mail, auth);
+      const profile = authorize(mail, auth);
+      if (pendingCloses.get(profile.profileId)?.has(auth.sessionId)
+        || profile.closedSessions?.includes(auth.sessionId)) return { command: null };
+      const owner = { profileId: auth.profileId, sessionId: auth.sessionId };
       let changed = false;
       const subjects = new Set<string>();
       if (scan.status === 'ready') {
@@ -280,14 +300,22 @@ function openMailbox(store: JobStore) {
       return { command: next?.command ?? null };
     },
     close(auth: DevicePageAuth) {
-      const owner = authorize(readMail(path), auth);
-      if (sessions.get(owner.sessionId)?.profileId === owner.profileId) sessions.delete(owner.sessionId);
+      const mail = readMail(path);
+      const profile = authorize(mail, auth);
+      sessions.delete(auth.sessionId);
+      if (!profile.closedSessions?.includes(auth.sessionId)) {
+        const closed = pendingCloses.get(profile.profileId) ?? new Set<string>();
+        closed.add(auth.sessionId);
+        pendingCloses.set(profile.profileId, closed);
+        persist(mail, (error) => pageBusy(error,
+          'This page session was closed in the running listener. Windows is still using the device mailbox file, so the close could not be saved.'));
+      }
       return {};
     },
-    claim(auth: DevicePageAuth, requestId: string) {
+    claim(owner: DevicePageAuth, requestId: string) {
       const now = Date.now();
       const mail = readMail(path);
-      const owner = authorize(mail, auth);
+      authorize(mail, owner);
       const receipt = mail.receipts.find((entry) => entry.command.requestId === requestId);
       if (!receipt || receipt.owner.profileId !== owner.profileId || receipt.owner.sessionId !== owner.sessionId) {
         throw new OperationFailure('wrong_session', 'This choice belongs to another page session.');
@@ -299,9 +327,10 @@ function openMailbox(store: JobStore) {
       persist(mail, pageBusy);
       return { claimed: true };
     },
-    report(auth: DevicePageAuth, requestId: string, phase: 'applied' | 'finish', outcome?: DeviceOutcome) {
+    report(owner: DevicePageAuth, requestId: string, phase: 'applied' | 'finish', outcome?: DeviceOutcome) {
       const mail = readMail(path);
-      const owner = authorize(mail, auth);
+      // A closed page may still deliver the outcome of a choice it claimed while it was live.
+      authorize(mail, owner);
       const receipt = mail.receipts.find((entry) => entry.command.requestId === requestId);
       if (!receipt || receipt.owner.profileId !== owner.profileId || receipt.owner.sessionId !== owner.sessionId) {
         throw new OperationFailure('wrong_session', 'This choice belongs to another page session.');
@@ -354,7 +383,7 @@ function openMailbox(store: JobStore) {
       const mail = readMail(path);
       mail.pairing ??= { installationId: randomUUID(), profiles: [] };
       const replaced = predecessor ? holder(mail, { ...predecessor, origin }) : undefined;
-      if (replaced && replaced.revokedAt === undefined) replaced.revokedAt = new Date(now).toISOString();
+      if (replaced) retireProfile(replaced, now);
       const grant = randomBytes(32).toString('base64url');
       const profile: PairedProfile = { profileId: `p-${randomUUID()}`, grantHash: digest(grant), origin, pairedAt: new Date(now).toISOString() };
       mail.pairing.profiles.push(profile);
