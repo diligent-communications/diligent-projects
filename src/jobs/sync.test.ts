@@ -362,6 +362,102 @@ test('a confirmed create with no follow-up clears stale sync metadata at revisio
   assert.deepEqual(await memory.store.loadRecord(jobId), saved);
 });
 
+test('a stale acknowledgement retires only errors belonging to the acknowledged write', async (t) => {
+  for (const scenario of ['corrected refusal', 'failed replay', 'failed later operation'] as const) {
+    await t.test(scenario, async (t) => {
+      resetSyncForTests();
+      const memory = createMemoryStore();
+      const jobId = 'SYN-ACK-ERROR-RACE';
+      const server = { job: { ...createServerJob(priced(jobId, 10)), revision: 4 } };
+      const sent = priced(jobId, 11);
+      const initial = scenario === 'corrected refusal' ? { ...sent, siteLabel: '' } : sent;
+      await memory.store.saveRecord(record(initial, {
+        writerId: 'tab-a', pending: { opId: 'op-first', snapshot: initial, submitted: true },
+      }), 'sync');
+
+      // Each browser tab owns its flush chain and uses the same browser store.
+      const tabB = await import(new URL('./sync.ts?ack-race-tab-b', import.meta.url).href) as typeof import('./sync.ts');
+      tabB.resetSyncForTests();
+      tabB.useJobStorage(memory.store);
+      let interleaving = false;
+      let staleWrite = false;
+      let correctedRefusal: LocalRecord['syncRefusal'];
+      const observed: { merged?: LocalRecord; failed?: LocalRecord } = {};
+      useJobStorage({
+        ...memory.store,
+        async saveRecord(next, purpose) {
+          if (!staleWrite && next.baseRevision === 5 && next.pending == null && purpose === 'sync') {
+            const before = (await memory.store.loadRecord(jobId))!;
+            const edited = await persistRecord(withLocalSnapshot(before, priced(jobId, 12)));
+            assert.ok(edited.stored);
+            assert.equal(edited.pending?.opId, before.pending?.opId);
+            if (scenario === 'corrected refusal') {
+              assert.equal(edited.syncError, 'rejected');
+              assert.deepEqual(edited.syncRefusal, correctedRefusal);
+            } else {
+              interleaving = true;
+              const failed = await tabB.flushJob(jobId);
+              interleaving = false;
+              assert.ok(failed?.pending?.submitted);
+              assert.equal(failed.saveState, 'offline');
+              assert.equal(failed.syncError, 'unreachable');
+              assert.equal(failed.baseRevision, scenario === 'failed replay' ? 4 : 5);
+              assert.equal(failed.pending.opId === 'op-first', scenario === 'failed replay');
+              observed.failed = failed;
+            }
+            const outcome = await memory.store.saveRecord(next, purpose);
+            staleWrite = outcome.status === 'stale';
+            return outcome;
+          }
+          const outcome = await memory.store.saveRecord(next, purpose);
+          if (outcome.status === 'stored' && staleWrite && next.baseRevision === 5 && next.pending?.submitted === false) {
+            observed.merged = outcome.record;
+          }
+          return outcome;
+        },
+      });
+
+      const writes: string[] = [];
+      t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+        const request = JSON.parse(String(init.body)) as { opId: string; baseRevision: number; snapshot: JobSnapshot };
+        writes.push(request.opId);
+        if (request.snapshot.siteLabel === '') {
+          return jsonResponse(409, { error: 'details_required', code: 'details_required', reason: 'Enter the site address.' });
+        }
+        if (interleaving && (scenario === 'failed replay' || request.opId !== 'op-first')) {
+          throw new TypeError('Reply unavailable');
+        }
+        const { job, result } = submitSnapshot(server.job, request, canonicalJson(request.snapshot));
+        server.job = job;
+        return jsonResponse(result.status === 'conflict' ? 409 : 200, result);
+      });
+
+      if (scenario === 'corrected refusal') {
+        const refused = await flushJob(jobId);
+        assert.equal(refused?.saveState, 'offline');
+        correctedRefusal = refused?.syncRefusal;
+        assert.equal(correctedRefusal?.code, 'details_required');
+        await persistRecord(withLocalSnapshot(refused!, sent));
+      }
+      const settled = await flushJob(jobId);
+      assert.equal(staleWrite, true);
+      if (scenario === 'failed later operation') {
+        assert.deepEqual(settled, observed.failed);
+        assert.deepEqual(writes, ['op-first', 'op-first', observed.failed?.pending?.opId]);
+        assert.equal(server.job.revision, 5);
+      } else {
+        const merged = observed.merged;
+        assert.ok(merged?.pending);
+        assert.deepEqual([merged.syncError, merged.syncRefusal, merged.saveState], [undefined, undefined, 'local']);
+        assert.equal(merged.baseRevision, 5);
+        assert.equal(quantityOf(merged.pending.snapshot), 12);
+        assert.equal(writes.at(-1), merged.pending.opId);
+        assert.deepEqual([settled?.baseRevision, settled?.pending, server.job.revision, quantityOf(server.job.snapshot)], [6, null, 6, 12]);
+      }
+    });
+  }
+});
+
 test('Use the API copy and Keep this browser copy both persist', async () => {
   resetSyncForTests();
   const memory = createMemoryStore();
