@@ -522,6 +522,10 @@ function mergeSyncWriteFields(stored: LocalRecord, attempted: LocalRecord): Loca
         localRevision,
       };
     }
+    // An edit can inherit the old connection error while the accepted write is being stored.
+    // An offline record still carries an outcome of its own.
+    const clearedUnreachable = stored.saveState === 'local' && stored.syncError === 'unreachable'
+      && attempted.syncError === undefined && (attempted.baseRevision ?? -1) > (stored.baseRevision ?? -1);
     return {
       ...stored,
       baseRevision: attempted.baseRevision ?? stored.baseRevision,
@@ -532,7 +536,9 @@ function mergeSyncWriteFields(stored: LocalRecord, attempted: LocalRecord): Loca
       },
       conflict: null,
       tabNotice: null,
-      saveState: 'local',
+      saveState: stored.saveState === 'offline' ? 'offline' : 'local',
+      syncError: clearedUnreachable ? undefined : stored.syncError,
+      syncRefusal: clearedUnreachable ? undefined : stored.syncRefusal,
       documentSync,
       documentLocal,
       localRevision: localRevision + 1,
