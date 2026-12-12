@@ -18,7 +18,7 @@ export type JobListEntry = {
 };
 
 /** The Jobs grid and the agent tools read the same catalog operation. Null leaves the last good list in place. */
-export async function readJobs(fetcher: typeof fetch = fetch): Promise<JobListEntry[] | null> {
+export async function readJobs(fetcher: typeof fetch = fetch, isCurrent: () => boolean = () => true): Promise<JobListEntry[] | null> {
   try {
     const response = await fetcher('/api/operations/job.list', {
       method: 'POST',
@@ -30,6 +30,7 @@ export async function readJobs(fetcher: typeof fetch = fetch): Promise<JobListEn
     const preBody = classifyHostedResponse(response);
     if (preBody) {
       const body = await readOptionalJsonBody(response);
+      if (!isCurrent()) return null;
       const classified = classifyHostedResponseWithBody(response, body) ?? preBody;
       if (classified.kind === 'auth_required') reportHostedSessionExpired(classified);
       else if (classified.kind === 'forbidden' || classified.kind === 'auth_misconfigured') reportHostedSessionForbidden(classified);

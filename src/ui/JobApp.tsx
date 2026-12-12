@@ -109,7 +109,7 @@ export function JobApp() {
   const [deviceRecords, setDeviceRecords] = useState<LocalRecord[]>([]);
   const [openRecords, setOpenRecords] = useState(new Map<string, LocalRecord>());
   const previousOpenRecords = useRef(openRecords);
-  const refreshSavedJobs = useRef<(() => Promise<void>) | null>(null);
+  const refreshSavedJobs = useRef<((afterFirstSave: boolean) => Promise<void>) | null>(null);
   const reportRecord = useCallback((record: LocalRecord) => {
     setOpenRecords((current) => new Map(current).set(record.snapshot.jobId, record));
   }, []);
@@ -153,13 +153,23 @@ export function JobApp() {
     let live = true;
     let reading = false;
     let savedRead = 0;
-    const readSavedJobs = async () => {
+    let lastSavedResult = 0;
+    const readSavedJobs = async (afterFirstSave = false) => {
       if (document.visibilityState === 'hidden' || isHostedSyncPaused() || isHostedOffline()) return;
       const request = ++savedRead;
-      const jobs = await readJobs();
-      if (!live || request !== savedRead) return;
-      if (jobs) setSavedJobs(jobs);
-      setListChecked(true);
+      // Reads started before the first save cannot tell us the newly saved Stage.
+      if (afterFirstSave) lastSavedResult = request - 1;
+      const isCurrent = () => live && request === savedRead;
+      const jobs = await readJobs(fetch, isCurrent);
+      if (!live) return;
+      // A later failed read leaves an earlier successful post-save result eligible.
+      if (jobs && request > lastSavedResult) {
+        lastSavedResult = request;
+        setSavedJobs(jobs);
+        setListChecked(true);
+      } else if (isCurrent()) {
+        setListChecked(true);
+      }
     };
     refreshSavedJobs.current = readSavedJobs;
     const refresh = () => {
@@ -200,7 +210,7 @@ export function JobApp() {
     // The first confirmed base can give the open job a saved Stage before the Jobs route is visited again.
     for (const [jobId, record] of openRecords) {
       if (previous.get(jobId)?.baseRevision === null && record.baseRevision !== null && !record.conflict && !record.tabNotice) {
-        void refreshSavedJobs.current?.();
+        void refreshSavedJobs.current?.(true);
         break;
       }
     }
