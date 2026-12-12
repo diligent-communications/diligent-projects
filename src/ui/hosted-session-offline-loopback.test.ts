@@ -307,7 +307,7 @@ async function waitFor(check: () => boolean, timeoutMs = 2000) {
   }
 }
 
-for (const overlap of ['newer failure', 'older list', 'older Access denial', 'older forbidden'] as const) {
+for (const overlap of ['newer failure', 'older list', 'older Access denial', 'older forbidden', 'hidden return'] as const) {
   test(`the open Job gets its saved Stage after first save with overlapping reads (${overlap})`, async (t) => {
     hostedSession.resetHostedSessionForTests();
     jobSync.resetSyncForTests();
@@ -368,6 +368,12 @@ for (const overlap of ['newer failure', 'older list', 'older Access denial', 'ol
       await act(async () => { reads[index]!(response); });
     };
     const focus = () => act(async () => { domWindow.dispatchEvent(new domWindow.Event('focus')); });
+    let visibility: DocumentVisibilityState = 'visible';
+    t.mock.getter(domDocument, 'visibilityState', () => visibility);
+    const show = (next: DocumentVisibilityState) => act(async () => {
+      visibility = next;
+      domDocument.dispatchEvent(new domWindow.Event('visibilitychange'));
+    });
 
     await act(async () => { mounted.render(createElement(JobApp)); });
     await answer(0, list([]));
@@ -381,10 +387,19 @@ for (const overlap of ['newer failure', 'older list', 'older Access denial', 'ol
       await focus();
       assert.equal(reads.length, 2, 'a pre-save list read is still waiting');
     }
+    if (overlap === 'hidden return') await show('hidden');
     const retry = footer()?.action;
     assert.equal(retry?.label, 'Try the local API again');
     await act(async () => { retry!.run(); });
     const postSave = overlap === 'newer failure' ? 1 : 2;
+    if (overlap === 'hidden return') {
+      await waitFor(() => footer()?.state === 'synced' && /Stage\s*Unavailable/.test(stage() ?? ''));
+      assert.equal(footer()?.state, 'synced', 'the first save settled while hidden');
+      assert.match(stage() ?? '', /Stage\s*Unavailable/);
+      assert.equal(reads.length, 2, 'the hidden Job still has only its pre-save reads');
+      await show('visible');
+      assert.equal(reads.length, 3, 'returning starts the post-save read before the old read answers');
+    }
     await waitFor(() => reads.length > postSave);
     assert.equal(reads.length, postSave + 1, 'first save requests the catalog on the same route');
     assert.match(stage() ?? '', /Stage\s*Unavailable/, 'the saved Stage awaits the authoritative catalog');
@@ -395,7 +410,7 @@ for (const overlap of ['newer failure', 'older list', 'older Access denial', 'ol
     await answer(postSave, list([{ ...snapshot, stage: 'prospect' }]));
     assert.match(stage() ?? '', /Stage\s*Prospect/, 'a successful post-save catalog read survives the overlap');
 
-    if (overlap === 'older list') await answer(1, list([]));
+    if (overlap === 'older list' || overlap === 'hidden return') await answer(1, list([]));
     if (overlap === 'older Access denial') await answer(1, json({ error: 'unauthorized' }, 401));
     if (overlap === 'older forbidden') await answer(1, json({ error: 'forbidden' }, 403));
     assert.match(stage() ?? '', /Stage\s*Prospect/);

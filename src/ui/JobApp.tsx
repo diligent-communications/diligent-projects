@@ -109,7 +109,7 @@ export function JobApp() {
   const [deviceRecords, setDeviceRecords] = useState<LocalRecord[]>([]);
   const [openRecords, setOpenRecords] = useState(new Map<string, LocalRecord>());
   const previousOpenRecords = useRef(openRecords);
-  const refreshSavedJobs = useRef<((afterFirstSave: boolean) => Promise<void>) | null>(null);
+  const refreshAfterFirstSave = useRef<(() => void) | null>(null);
   const reportRecord = useCallback((record: LocalRecord) => {
     setOpenRecords((current) => new Map(current).set(record.snapshot.jobId, record));
   }, []);
@@ -154,11 +154,11 @@ export function JobApp() {
     let reading = false;
     let savedRead = 0;
     let lastSavedResult = 0;
-    const readSavedJobs = async (afterFirstSave = false) => {
+    let firstSaveReadPending = false;
+    const readSavedJobs = async () => {
       if (document.visibilityState === 'hidden' || isHostedSyncPaused() || isHostedOffline()) return;
+      firstSaveReadPending = false;
       const request = ++savedRead;
-      // Reads started before the first save cannot tell us the newly saved Stage.
-      if (afterFirstSave) lastSavedResult = request - 1;
       const isCurrent = () => live && request === savedRead;
       const jobs = await readJobs(fetch, isCurrent);
       if (!live) return;
@@ -171,9 +171,18 @@ export function JobApp() {
         setListChecked(true);
       }
     };
-    refreshSavedJobs.current = readSavedJobs;
+    refreshAfterFirstSave.current = () => {
+      // Supersede pre-save reads even when visibility or the session delays the new read.
+      lastSavedResult = ++savedRead;
+      firstSaveReadPending = true;
+      void readSavedJobs();
+    };
     const refresh = () => {
-      if (reading || document.visibilityState === 'hidden') return;
+      if (document.visibilityState === 'hidden') return;
+      if (reading) {
+        if (firstSaveReadPending) void readSavedJobs();
+        return;
+      }
       reading = true;
       void Promise.allSettled([readSavedJobs(), listJobRecords().then((records) => {
         if (!live) return;
@@ -195,7 +204,7 @@ export function JobApp() {
     document.addEventListener('visibilitychange', refresh);
     return () => {
       live = false;
-      refreshSavedJobs.current = null;
+      refreshAfterFirstSave.current = null;
       window.clearInterval(timer);
       unsubResume();
       window.removeEventListener('focus', refresh);
@@ -210,7 +219,7 @@ export function JobApp() {
     // The first confirmed base can give the open job a saved Stage before the Jobs route is visited again.
     for (const [jobId, record] of openRecords) {
       if (previous.get(jobId)?.baseRevision === null && record.baseRevision !== null && !record.conflict && !record.tabNotice) {
-        void refreshSavedJobs.current?.(true);
+        refreshAfterFirstSave.current?.();
         break;
       }
     }
