@@ -192,7 +192,7 @@ function recordValue(record: LocalRecord) {
     localRevision: record.localRevision,
     pending: record.pending && { opId: record.pending.opId, submitted: record.pending.submitted },
     createAttempts: createAttempts(record).length,
-    syncError: record.syncError ?? null,
+    syncError: record.saveState === 'synced' ? null : record.syncError ?? null,
     refusal: record.saveState === 'offline' && (record.syncError === 'rejected' || record.syncError === 'forbidden') ? record.syncRefusal ?? null : null,
     device: record.snapshot,
     documents: record.snapshot.documents.map((document) => ({

@@ -108,6 +108,8 @@ export function JobApp() {
   const [listChecked, setListChecked] = useState(false);
   const [deviceRecords, setDeviceRecords] = useState<LocalRecord[]>([]);
   const [openRecords, setOpenRecords] = useState(new Map<string, LocalRecord>());
+  const previousOpenRecords = useRef(openRecords);
+  const refreshSavedJobs = useRef<(() => Promise<void>) | null>(null);
   const reportRecord = useCallback((record: LocalRecord) => {
     setOpenRecords((current) => new Map(current).set(record.snapshot.jobId, record));
   }, []);
@@ -150,17 +152,20 @@ export function JobApp() {
   useEffect(() => {
     let live = true;
     let reading = false;
+    let savedRead = 0;
+    const readSavedJobs = async () => {
+      if (document.visibilityState === 'hidden' || isHostedSyncPaused() || isHostedOffline()) return;
+      const request = ++savedRead;
+      const jobs = await readJobs();
+      if (!live || request !== savedRead) return;
+      if (jobs) setSavedJobs(jobs);
+      setListChecked(true);
+    };
+    refreshSavedJobs.current = readSavedJobs;
     const refresh = () => {
       if (reading || document.visibilityState === 'hidden') return;
       reading = true;
-      const jobsRead = isHostedSyncPaused() || isHostedOffline()
-        ? Promise.resolve()
-        : readJobs().then((jobs) => {
-          if (!live) return;
-          if (jobs) setSavedJobs(jobs);
-          setListChecked(true);
-        });
-      void Promise.allSettled([jobsRead, listJobRecords().then((records) => {
+      void Promise.allSettled([readSavedJobs(), listJobRecords().then((records) => {
         if (!live) return;
         setDeviceRecords(records);
         const pending = records.filter((record) => recordNeedsSync(recordAfterOnline(record)));
@@ -180,6 +185,7 @@ export function JobApp() {
     document.addEventListener('visibilitychange', refresh);
     return () => {
       live = false;
+      refreshSavedJobs.current = null;
       window.clearInterval(timer);
       unsubResume();
       window.removeEventListener('focus', refresh);
@@ -187,6 +193,18 @@ export function JobApp() {
       document.removeEventListener('visibilitychange', refresh);
     };
   }, [route.name]);
+
+  useEffect(() => {
+    const previous = previousOpenRecords.current;
+    previousOpenRecords.current = openRecords;
+    // The first confirmed base can give the open job a saved Stage before the Jobs route is visited again.
+    for (const [jobId, record] of openRecords) {
+      if (previous.get(jobId)?.baseRevision === null && record.baseRevision !== null && !record.conflict && !record.tabNotice) {
+        void refreshSavedJobs.current?.();
+        break;
+      }
+    }
+  }, [openRecords]);
 
   const [newJobOpen, setNewJobOpen] = useState(false);
   const newJobButton = useRef<HTMLButtonElement>(null);

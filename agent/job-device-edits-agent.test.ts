@@ -402,6 +402,7 @@ test('a job only this browser has, with a file waiting to upload, survives a los
   assert.equal(local.value.source, 'live');
   assert.equal(local.value.baseRevision, null);
   assert.equal(local.value.status, 'Saved in this browser. The local API is unreachable.');
+  assert.equal(local.value.syncError, 'unreachable');
   assert.deepEqual(local.value.documents.map(({ id, upload, bytesHere, sha256 }) => ({ id, upload, bytesHere, sha256 })),
     [{ id: document.id, upload: 'waiting', bytesHere: true, sha256: document.sha256 }]);
   assert.deepEqual(local.actions.map(({ action, label }) => [action, label]), [['retry', 'Try the local API again']]);
@@ -430,6 +431,9 @@ test('a job only this browser has, with a file waiting to upload, survives a los
   assert.equal(read.bytesBase64, Buffer.from(bytes).toString('base64'));
   const after = await fx.read(fx.mcp, a.subject(jobId));
   assert.deepEqual([after.value.saveState, after.value.baseRevision, after.value.documents[0]?.upload, after.actions], ['synced', 2, 'uploaded', []]);
+  assert.equal(after.value.syncError, null);
+  assert.equal((await fx.read(fx.cli, a.subject(jobId))).value.syncError, null);
+  assert.equal((await fx.memory.store.loadRecord(jobId))?.syncError, undefined);
 });
 
 test('two tabs: only the tab showing the comparison offers it, Keep this tab saves once through the CLI, and Use the other tab works through MCP', async (t) => {
