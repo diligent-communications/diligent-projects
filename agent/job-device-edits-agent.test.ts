@@ -372,6 +372,32 @@ async function fixture(t: TestContext) {
 
 const details = { customerName: 'Sample Customer', customerPhone: '555-0100', siteLabel: '100 Synthetic Street' };
 
+test('fresh CLI and MCP reads hide a stored unreachable marker on a legacy synced Job before any save', async (t) => {
+  const fx = await fixture(t);
+  const jobId = 'synthetic-legacy-synced';
+  const tab = fx.tab('legacy');
+  const legacy: LocalRecord = {
+    snapshot: { jobId, ...details, templateId: 'rough-bid-starter', draft: null, documents: [] },
+    baseRevision: 2, pending: null, conflict: null, tabNotice: null, saveState: 'synced', syncError: 'unreachable',
+    documentSync: {}, documentLocal: {}, pinnedPreview: null, localRevision: 2, stored: true, browserSaveError: false,
+    writerId: tab.writerId,
+  };
+  fx.memory.records.set(jobId, legacy);
+  tab.shelve(jobId);
+  await tab.settle();
+
+  const cli = await fx.read(fx.cli, `job/${jobId}`);
+  const mcp = await fx.read(fx.mcp, `job/${jobId}`);
+  for (const read of [cli, mcp]) {
+    assert.equal(read.availability, 'fresh');
+    assert.deepEqual([read.value.source, read.value.saveState, read.value.baseRevision], ['stored', 'synced', 2]);
+    assert.equal(read.value.syncError, null);
+    assert.equal(read.value.refusal, null);
+    assert.deepEqual(read.actions, []);
+  }
+  assert.deepEqual(await fx.memory.store.loadRecord(jobId), legacy);
+});
+
 test('a job only this browser has, with a file waiting to upload, survives a lost create answer and Retry sends it with its original hash', async (t) => {
   const fx = await fixture(t);
   const jobId = 'synthetic-local-job';

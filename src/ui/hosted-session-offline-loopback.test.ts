@@ -307,7 +307,10 @@ async function waitFor(check: () => boolean, timeoutMs = 2000) {
   }
 }
 
-for (const overlap of ['newer failure', 'older list', 'older Access denial', 'older forbidden', 'hidden return'] as const) {
+for (const overlap of [
+  'newer failure', 'older list', 'older Access denial', 'older forbidden', 'hidden return',
+  'older refusal after newer failure', 'older list after newer refusal', 'older refusal after newer list',
+] as const) {
   test(`the open Job gets its saved Stage after first save with overlapping reads (${overlap})`, async (t) => {
     hostedSession.resetHostedSessionForTests();
     jobSync.resetSyncForTests();
@@ -383,7 +386,9 @@ for (const overlap of ['newer failure', 'older list', 'older Access denial', 'ol
     assert.deepEqual(writes, ['/api/jobs'], 'the refused create left only the local Job');
     assert.equal(reads.length, 1, 'a refusal does not start a first-save read');
 
-    if (overlap !== 'newer failure') {
+    const preSaveOverlap = overlap === 'older list' || overlap === 'older Access denial'
+      || overlap === 'older forbidden' || overlap === 'hidden return';
+    if (preSaveOverlap) {
       await focus();
       assert.equal(reads.length, 2, 'a pre-save list read is still waiting');
     }
@@ -391,7 +396,7 @@ for (const overlap of ['newer failure', 'older list', 'older Access denial', 'ol
     const retry = footer()?.action;
     assert.equal(retry?.label, 'Try the local API again');
     await act(async () => { retry!.run(); });
-    const postSave = overlap === 'newer failure' ? 1 : 2;
+    const postSave = preSaveOverlap ? 2 : 1;
     if (overlap === 'hidden return') {
       await waitFor(() => footer()?.state === 'synced' && /Stage\s*Unavailable/.test(stage() ?? ''));
       assert.equal(footer()?.state, 'synced', 'the first save settled while hidden');
@@ -403,26 +408,47 @@ for (const overlap of ['newer failure', 'older list', 'older Access denial', 'ol
     await waitFor(() => reads.length > postSave);
     assert.equal(reads.length, postSave + 1, 'first save requests the catalog on the same route');
     assert.match(stage() ?? '', /Stage\s*Unavailable/, 'the saved Stage awaits the authoritative catalog');
-    if (overlap === 'newer failure') {
-      await focus();
-      await answer(2, json({ error: 'unavailable' }, 502));
-    }
-    await answer(postSave, list([{ ...snapshot, stage: 'prospect' }]));
-    assert.match(stage() ?? '', /Stage\s*Prospect/, 'a successful post-save catalog read survives the overlap');
+    const savedList = () => list([{ ...snapshot, stage: 'prospect' }]);
+    const unavailable = () => json({ error: 'unavailable' }, 502);
+    const unauthorized = () => json({ error: 'unauthorized' }, 401);
+    const forbidden = () => json({ error: 'forbidden' }, 403);
+    if (!preSaveOverlap) await focus();
 
-    if (overlap === 'older list' || overlap === 'hidden return') await answer(1, list([]));
-    if (overlap === 'older Access denial') await answer(1, json({ error: 'unauthorized' }, 401));
-    if (overlap === 'older forbidden') await answer(1, json({ error: 'forbidden' }, 403));
-    assert.match(stage() ?? '', /Stage\s*Prospect/);
-    assert.equal(hostedSession.isHostedSessionActive(), true, 'superseded responses leave the current session active');
+    if (overlap === 'older refusal after newer failure') {
+      await answer(postSave + 1, unavailable());
+      assert.equal(hostedSession.isHostedSessionActive(), true);
+      await answer(postSave, unauthorized());
+      assert.equal(hostedSession.getHostedRuntimeStatus().kind, 'auth_required');
+      assert.match(stage() ?? '', /Stage\s*Unavailable/);
+    } else if (overlap === 'older list after newer refusal') {
+      await answer(postSave + 1, forbidden());
+      assert.equal(hostedSession.getHostedRuntimeStatus().kind, 'forbidden');
+      await answer(postSave, savedList());
+      assert.match(stage() ?? '', /Stage\s*Unavailable/, 'an older success cannot replace the last good list after a refusal');
+    } else {
+      if (overlap === 'newer failure') await answer(postSave + 1, unavailable());
+      if (overlap === 'older refusal after newer list') {
+        await answer(postSave + 1, savedList());
+        await answer(postSave, forbidden());
+      } else {
+        await answer(postSave, savedList());
+      }
+      assert.match(stage() ?? '', /Stage\s*Prospect/, 'a successful post-save catalog read survives the overlap');
+
+      if (overlap === 'older list' || overlap === 'hidden return') await answer(1, list([]));
+      if (overlap === 'older Access denial') await answer(1, unauthorized());
+      if (overlap === 'older forbidden') await answer(1, forbidden());
+      assert.match(stage() ?? '', /Stage\s*Prospect/);
+      assert.equal(hostedSession.isHostedSessionActive(), true, 'superseded responses leave the current session active');
+
+      await focus();
+      const accessDenial = overlap === 'older Access denial';
+      await answer(3, accessDenial ? unauthorized() : forbidden());
+      assert.equal(hostedSession.getHostedRuntimeStatus().kind, accessDenial ? 'auth_required' : 'forbidden');
+      assert.match(stage() ?? '', /Stage\s*Prospect/, 'the refusal leaves the last good list in place');
+    }
     assert.equal(domWindow.location.hash, hash);
     assert.deepEqual(writes, ['/api/jobs', '/api/jobs'], 'the list refresh adds no business writes');
-    await focus();
-    const denial = overlap === 'older Access denial' ? 401 : 403;
-    await answer(3, json({ error: denial === 401 ? 'unauthorized' : 'forbidden' }, denial));
-    assert.equal(hostedSession.getHostedRuntimeStatus().kind, denial === 401 ? 'auth_required' : 'forbidden');
-    assert.match(stage() ?? '', /Stage\s*Prospect/, 'the refusal leaves the last good list in place');
-    assert.deepEqual(writes, ['/api/jobs', '/api/jobs']);
   });
 }
 

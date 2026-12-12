@@ -153,27 +153,26 @@ export function JobApp() {
     let live = true;
     let reading = false;
     let savedRead = 0;
-    let lastSavedResult = 0;
+    let lastDefinitiveRead = 0;
     let firstSaveReadPending = false;
     const readSavedJobs = async () => {
       if (document.visibilityState === 'hidden' || isHostedSyncPaused() || isHostedOffline()) return;
       firstSaveReadPending = false;
       const request = ++savedRead;
-      const isCurrent = () => live && request === savedRead;
-      const jobs = await readJobs(fetch, isCurrent);
+      // A successful list or an actionable refusal supersedes older responses. A failed fetch does not.
+      const acceptResult = () => {
+        if (!live || request <= lastDefinitiveRead) return false;
+        lastDefinitiveRead = request;
+        return true;
+      };
+      const jobs = await readJobs(fetch, acceptResult);
       if (!live) return;
-      // A later failed read leaves an earlier successful post-save result eligible.
-      if (jobs && request > lastSavedResult) {
-        lastSavedResult = request;
-        setSavedJobs(jobs);
-        setListChecked(true);
-      } else if (isCurrent()) {
-        setListChecked(true);
-      }
+      if (jobs && acceptResult()) setSavedJobs(jobs);
+      if (request === savedRead || request === lastDefinitiveRead) setListChecked(true);
     };
     refreshAfterFirstSave.current = () => {
       // Supersede pre-save reads even when visibility or the session delays the new read.
-      lastSavedResult = ++savedRead;
+      lastDefinitiveRead = ++savedRead;
       firstSaveReadPending = true;
       void readSavedJobs();
     };
