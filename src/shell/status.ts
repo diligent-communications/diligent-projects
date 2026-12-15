@@ -25,6 +25,8 @@ export type StatusItem = {
   action?: { label: string; run: () => void };
   /** Machine-readable state for checks and agents, as the old status lines carried it. */
   state: string;
+  /** The current Schedule confirmation's settled request, present briefly in the existing Saved slot. */
+  scheduleReceiptId?: string;
 };
 
 const order = ['hosted-session', 'estimate', 'schedule', 'draws', 'invoice', 'billing-settings'];
@@ -42,6 +44,7 @@ function visibleStatus(item: StatusItem): StatusItem {
     detail: item.tone === 'ok' ? detail : `${detail} ${item.detail}`,
     state: 'unsaved',
     tone: 'attention',
+    scheduleReceiptId: undefined,
   };
 }
 
@@ -57,7 +60,7 @@ function rank(key: string) {
 
 export function setStatusItem(item: StatusItem) {
   const before = items.get(item.key);
-  if (before && before.short === item.short && before.detail === item.detail && before.tone === item.tone && before.state === item.state && before.action?.label === item.action?.label && before.name === item.name) {
+  if (before && before.short === item.short && before.detail === item.detail && before.tone === item.tone && before.state === item.state && before.action?.label === item.action?.label && before.name === item.name && before.scheduleReceiptId === item.scheduleReceiptId) {
     // Same words: keep the new action's closure without waking the footer.
     items.set(item.key, item);
     snapshot = snapshot.map((one) => (one.key === item.key ? visibleStatus(item) : one));
@@ -118,6 +121,10 @@ export function usePendingSheetEdit(key: string | undefined, pending: boolean) {
   useLayoutEffect(() => {
     if (key && pending) return trackPendingSheetEdit(key);
   }, [key, pending]);
+}
+
+export function hasPendingSheetEdit(key: string) {
+  return pendingSheetEdits.has(key);
 }
 
 /** Shell status footer item when a hosted Cloudflare Access session needs sign-in, is refused, or mismatched. */
@@ -213,13 +220,15 @@ export function scheduleStatus(
   checkNow?: () => void,
   cellRefusal = '',
   hostedAuthAction?: StatusItem['action'],
+  receiptId?: string,
 ): StatusItem {
   const base = { key: 'schedule', name: 'Schedule', detail, state: record.saveState };
   if (cellRefusal) return { ...base, detail: `${cellRefusal} ${detail}`, state: 'unsaved', short: 'Not saved', tone: 'attention' };
   if (hostedAuthAction && (record.saveState === 'local' || record.saveState === 'uncertain')) {
     return { ...base, short: 'Sign in needed', tone: 'attention', action: hostedAuthAction };
   }
-  return deviceStatus(base, record.saveState, checkNow);
+  const status = deviceStatus(base, record.saveState, checkNow);
+  return receiptId && status.state === 'synced' ? { ...status, scheduleReceiptId: receiptId } : status;
 }
 
 function deviceStatus(base: Pick<StatusItem, 'key' | 'name' | 'detail' | 'state'>, state: LocalSchedule['saveState'], checkNow?: () => void): StatusItem {
@@ -294,13 +303,27 @@ export function invoiceDraftStatus({ sending, problem, unsaved, revision }: { se
  */
 let counts: Readonly<Record<string, number>> = {};
 const countListeners = new Set<() => void>();
+const countMotion = new Map<string, { from: number }>();
 
-export function setTabCount(key: string, count: number | null) {
+export function setTabCount(key: string, count: number | null, motionFrom?: number) {
   if (count === null ? !(key in counts) : counts[key] === count) return;
   const next = { ...counts };
+  if (motionFrom !== undefined && counts[key] === motionFrom) countMotion.set(key, { from: motionFrom });
+  else countMotion.delete(key);
   if (count === null) delete next[key];
   else next[key] = count;
   counts = next;
+  for (const listener of countListeners) listener();
+}
+
+export function tabCountMotion(key: string) {
+  return countMotion.get(key);
+}
+
+export function clearTabCountMotion(key: string, expected?: { from: number }) {
+  if (expected && countMotion.get(key) !== expected) return;
+  if (!countMotion.delete(key)) return;
+  counts = { ...counts };
   for (const listener of countListeners) listener();
 }
 

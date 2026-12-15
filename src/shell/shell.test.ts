@@ -212,10 +212,12 @@ test("the schedule's save state is a footer item, with Check now while a save is
   };
   assert.deepEqual(words('synced'), ['Saved', 'ok', null]);
   const synced = { ...base, saveState: 'synced' } as LocalSchedule;
-  const cellRefused = scheduleStatus(synced, 'Saved revision 2.', undefined, 'Days must be 1 or more.');
+  const cellRefused = scheduleStatus(synced, 'Saved revision 2.', undefined, 'Days must be 1 or more.', undefined, 'schedule-receipt');
   assert.deepEqual([cellRefused.short, cellRefused.state, cellRefused.tone], ['Not saved', 'unsaved', 'attention']);
+  assert.equal(cellRefused.scheduleReceiptId, undefined);
   assert.match(cellRefused.detail, /Days must be 1 or more/);
   assert.equal(scheduleStatus(synced, 'Saved revision 2.').short, 'Saved', 'Revert exposes the saved schedule again');
+  assert.equal(scheduleStatus(synced, 'Saved revision 2.', undefined, '', undefined, 'schedule-receipt').scheduleReceiptId, 'schedule-receipt');
   assert.deepEqual(words('local'), ['Not sent', 'busy', null]);
   assert.deepEqual(words('sending'), ['Sending', 'busy', 'Check now']);
   assert.deepEqual(words('uncertain'), ['Not confirmed', 'attention', 'Check now']);
@@ -353,7 +355,7 @@ test('the shell draws the navigation, one header line, the job tabs, the helper 
   status.setStatusItem({ key: 'estimate', name: 'Estimate', short: 'Waiting to send', detail: 'The local API is unreachable.', tone: 'attention', state: 'offline' });
   const otherJob = 'SYN-JOB-2';
   status.setTabCount(`schedule:${jobId}`, 2);
-  status.setTabCount(`schedule:${otherJob}`, 5);
+  status.setTabCount(`schedule:${otherJob}`, 18);
   const render = (id: string, customer?: string) => renderToStaticMarkup(createElement(AppShell, {
     route: { name: 'estimate', jobId: id },
     jobId: id,
@@ -370,18 +372,18 @@ test('the shell draws the navigation, one header line, the job tabs, the helper 
   status.removeStatusItem('estimate');
   status.setTabCount(`schedule:${jobId}`, null);
   status.setTabCount(`schedule:${otherJob}`, null);
-  assert.equal((html.match(/<header class="view-head">/g) ?? []).length, 1, 'one header line');
+  assert.equal((html.match(/<header class="view-head" data-fit-header="true">/g) ?? []).length, 1, 'one adaptive header line');
   assert.match(html, /<nav class="nav" aria-label="Main" id="projects-main-navigation">/);
   assert.match(html, /<a class="back" href="#\/">/, 'a way back to Jobs');
   // The same heading supplies the job's identity at both widths.
-  assert.match(html, /<h1 class="view-job-heading"><span class="view-job-identity"><span>SYN-JOB-1<\/span><\/span><span class="view-job-screen">SYN-JOB-1<\/span><\/h1>/);
-  assert.match(html, /<button type="button" class="button button-plain view-more"[^>]*>[\s\S]*?<\/button><div class="view-tail"><div class="view-meta"><span class="view-job-mobile"><span>SYN-JOB-1<\/span><\/span>Sample Customer<\/div><div class="view-actions">/);
+  assert.match(html, /<h1 class="view-job-heading" tabindex="-1"><span class="view-job-identity"><span>SYN-JOB-1<\/span><\/span><span class="view-job-screen">SYN-JOB-1<\/span><\/h1>/);
+  assert.match(html, /<button type="button" class="button button-plain view-more" aria-controls="([^"]+)"[^>]*>[\s\S]*?<\/button><div class="view-tail" id="\1"><div class="view-meta"><span class="view-job-mobile"><span>SYN-JOB-1<\/span><\/span>Sample Customer<\/div><div class="view-actions">/);
   assert.match(other, /<span class="view-job-identity"><span>SYN-JOB-2<\/span><span class="view-job-customer">ABCDEFGHIJKLMNOPQRSTUVWX<\/span><\/span>/);
   assert.match(html, /<nav class="job-tabs" aria-label="Job">/);
   assert.match(html, /<a class="job-tab" href="#\/job\/SYN-JOB-1\/estimate" aria-current="page" data-nav="estimate">/);
   assert.match(html, /<span class="job-tab is-muted" aria-disabled="true" data-nav="draws">/, 'Draws is muted before acceptance');
   assert.match(html, /data-nav="schedule">[\s\S]*?<span class="count">2<\/span>/);
-  assert.match(other, /href="#\/job\/SYN-JOB-2\/schedule"[^>]*data-nav="schedule">[\s\S]*?<span class="count">5<\/span>/);
+  assert.match(other, /href="#\/job\/SYN-JOB-2\/schedule"[^>]*data-nav="schedule">[\s\S]*?<span class="count">18<\/span>/);
   assert.match(html, /<aside class="helper-pane" id="projects-helper-pane" aria-label="Helper" hidden=""><\/aside>/, 'the helper pane slot is there, empty');
   assert.match(html, /<footer class="status-bar" aria-label="Status">/);
   assert.match(html, /class="status-item status-attention"[^>]*data-status-item="estimate" data-save-state="offline"/);
@@ -411,6 +413,7 @@ test('a Billing screen fills the header line itself and has no tabs; an invoice 
     title: null,
     children: createElement('p', null, 'invoice'),
   }));
+  assert.match(invoiceHtml, /<header class="view-head" data-fit-header="true">/);
   assert.match(invoiceHtml, /<a class="back" href="#\/billing">[\s\S]*?<span>Invoices<\/span><\/a>/, 'an invoice screen links back to Invoices');
 
   const emptyHead = renderToStaticMarkup(createElement(AppShell, {

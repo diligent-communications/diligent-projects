@@ -100,6 +100,7 @@ function EstimatePercentFact({ label, inputLabel, bps, locked, saveValue }: {
   const [text, setText] = useState<string | null>(null);
   const [error, setError] = useState('');
   const toggle = useRef<HTMLButtonElement>(null);
+  const errorId = useId();
   function close() {
     setText(null);
     setError('');
@@ -116,15 +117,21 @@ function EstimatePercentFact({ label, inputLabel, bps, locked, saveValue }: {
     }
   }
   return locked ? <span>{label}</span> : <span className="estimate-percent-fact">
-      <button type="button" ref={toggle} className="button button-plain" hidden={text !== null}
+      {text === null ? <button type="button" ref={toggle} className="button button-plain"
         onClick={(event) => { event.stopPropagation(); setText(bps === null ? '' : String(bps / 100)); }}>{label}</button>
-      {text !== null ? <form onSubmit={(event) => { event.preventDefault(); save(); }} onClick={(event) => event.stopPropagation()}>
-        <input aria-label={inputLabel} inputMode="decimal" aria-invalid={Boolean(error)} value={text} autoFocus
-          onFocus={(event) => event.currentTarget.select()} onChange={(event) => { setText(event.target.value); setError(''); }}
-          onKeyDown={(event) => { if (event.key === 'Escape') { event.stopPropagation(); close(); } }} />
+      : <form onSubmit={(event) => { event.preventDefault(); save(); }} onClick={(event) => event.stopPropagation()}
+        onKeyDown={(event) => {
+          if (event.key !== 'Escape') return;
+          event.preventDefault();
+          event.stopPropagation();
+          close();
+        }}>
+        <input aria-label={inputLabel} inputMode="decimal" aria-invalid={Boolean(error)} aria-describedby={error ? errorId : undefined}
+          value={text} autoFocus onFocus={(event) => event.currentTarget.select()}
+          onChange={(event) => { setText(event.target.value); setError(''); }} />
         <button type="submit" className="button button-plain">Save</button>
-        {error ? <CellMessage onRevert={close}>{error}</CellMessage> : null}
-      </form> : null}
+        {error ? <span className="estimate-percent-error" id={errorId}><CellMessage onRevert={close}>{error}</CellMessage></span> : null}
+      </form>}
     </span>;
 }
 
@@ -1251,6 +1258,7 @@ export function EstimateScreen({
         open={Boolean(paneLine || paneItem || paneCategory || paneProposal)}
         rowKey={paneLine?.key ?? paneItem?.key}
         firstFigure={paneLine ? 'unitCost' : 'cost'}
+        keepFocusedEditorVisible
         title={<span className="estimate-helper-title">{paneLine ? 'Line' : paneItem ? 'Item' : paneCategory ? 'Category'
           : paneProposal?.kind === 'proposal-overview' ? 'Project overview'
           : paneProposal?.kind === 'proposal-row' ? paneProposal.row.text : 'Plans'}</span>}

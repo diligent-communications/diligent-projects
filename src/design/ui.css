@@ -167,6 +167,33 @@ html:has(.app-shell) body {
   }
 }
 
+/* At compact desktop widths, scroll Estimate below the navigation, work header, and tabs. */
+@media screen and (min-width: 601px) and (width < 1000px) and (pointer: fine) {
+  .app-shell[data-route="estimate"] {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+
+  .app-shell[data-route="estimate"] > .app-main {
+    display: flex;
+    flex-direction: column;
+    padding-bottom: 0;
+  }
+
+  .app-shell[data-route="estimate"] > .app-main > :is(.view-head, .job-tabs) {
+    flex: none;
+  }
+
+  .app-shell[data-route="estimate"] > .app-main > .app-content {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    padding-bottom: var(--base-size-32);
+    scrollbar-gutter: stable;
+  }
+}
+
 @media screen and (max-width: 600px) {
   /* Draws measures its two-column grid before the populated sheet makes the shell scroll. */
   .app-shell:has(.draws-screen) { scrollbar-gutter: stable; }
@@ -564,8 +591,7 @@ body:has(.shell-resize-overlay) { user-select: none; }
   margin-left: auto;
 }
 
-/* The header line never wraps: when the helper pane leaves it little room, the customer name yields before a
-   screen's own facts or pickers do, and the name and actions stay whole. */
+/* The full header line keeps the screen's facts and actions together. */
 @media (min-width: 601px) {
   .view-head {
     flex-wrap: nowrap;
@@ -610,7 +636,6 @@ body:has(.shell-resize-overlay) { user-select: none; }
 
 /* Desktop keeps job identity and the screen name together. The phone's facts stay in More. */
 .view-job-identity { display: none; }
-.view-job-mobile > span + span { margin-inline-start: var(--base-size-8); }
 
 @media (min-width: 601px) {
   .view-head .view-job-heading,
@@ -640,8 +665,7 @@ body:has(.shell-resize-overlay) { user-select: none; }
   .view-meta:has(> .view-job-mobile:only-child) { display: none; }
 }
 
-/* The slot a screen draws its own header line into, and the facts and actions after the name: both lay out as part
-   of the header line itself. More is for a phone only. */
+/* The slot and tail take part in the header line when the More sheet is closed. */
 .view-head-slot,
 .view-tail {
   display: contents;
@@ -649,6 +673,68 @@ body:has(.shell-resize-overlay) { user-select: none; }
 
 .view-head .view-more {
   display: none;
+}
+
+.view-head[data-measuring] .view-meta {
+  flex: none;
+  overflow: visible;
+}
+
+.view-head[data-fit-header] .view-job-identity > .view-job-customer {
+  min-width: 0;
+}
+
+/* Use the same More sheet on desktop when the assembled header has insufficient room for its full row. */
+@media (min-width: 601px) {
+  .view-head[data-compact]:not([data-measuring]) .view-more {
+    display: inline-flex;
+    order: 2;
+    flex: none;
+  }
+
+  .view-head[data-compact]:not([data-measuring]):has(.view-tail[data-open]) .view-more {
+    margin-inline-start: auto;
+  }
+
+  .view-head[data-compact]:not([data-measuring]) h1 {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .view-head[data-compact]:not([data-measuring]) .view-job-identity > :first-child {
+    flex: 0 0 auto;
+    max-width: min(100%, 20ch);
+  }
+
+  .view-head[data-compact]:not([data-measuring]) .view-tail:not([data-open]) .view-meta > :not(.view-select),
+  .view-head[data-compact]:not([data-measuring]) .view-tail:not([data-open]) .view-actions > :not(.button-main, [data-head-primary], dialog) {
+    display: none;
+  }
+
+  .view-head[data-compact="roomy"]:not([data-measuring]) .view-tail:not([data-open]) .view-meta > :is(.estimate-item-count, .estimate-head-figures),
+  .view-head[data-compact]:not([data-measuring]) .view-tail:not([data-open]) .view-meta > .status-word:is([data-status], :only-child) {
+    display: inline-flex;
+  }
+
+  .view-head[data-compact="roomy"]:not([data-measuring]) .view-tail:not([data-open]) .estimate-head-figures > :not(:last-child) {
+    display: none;
+  }
+
+  .view-head[data-compact]:not([data-measuring]) .view-tail:not([data-open]) .view-meta {
+    display: none;
+    flex: 0 0 auto;
+    overflow: visible;
+  }
+
+  .view-head[data-compact]:not([data-measuring]) .view-tail:not([data-open]) .view-actions:not(:has(> :is(.button-main, [data-head-primary], dialog[open]))) {
+    display: none;
+  }
+
+  .view-head[data-compact]:not([data-measuring]) .view-tail:not([data-open]) .view-meta:has(> .view-select, > .status-word:is([data-status], :only-child)),
+  .view-head[data-compact="roomy"]:not([data-measuring]) .view-tail:not([data-open]) .view-meta:has(> .estimate-item-count) {
+    display: flex;
+  }
 }
 
 /* The phone header keeps one block with job identity beneath the screen name. More holds the other actions. */
@@ -665,6 +751,21 @@ body:has(.shell-resize-overlay) { user-select: none; }
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .view-head[data-fit-header] h1 {
+    overflow: visible;
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+
+  .view-head[data-fit-header] .view-job-identity > :first-child {
+    max-width: 100%;
+    word-break: break-all;
+  }
+
+  .view-head[data-fit-header] .view-job-customer {
     white-space: nowrap;
   }
 
@@ -701,7 +802,7 @@ body:has(.shell-resize-overlay) { user-select: none; }
     white-space: nowrap;
   }
 
-  .view-head:has(.view-meta > :not(.status-word, [data-void-detail]), .view-actions > :not(.button-main, dialog)) .view-more {
+  .view-head:has(.view-meta > :not(.status-word, [data-void-detail]), .view-actions > :not(.button-main, [data-head-primary="phone"], dialog)) .view-more {
     display: inline-flex;
     min-width: var(--base-size-44);
     order: 2;
@@ -717,7 +818,7 @@ body:has(.shell-resize-overlay) { user-select: none; }
      action opens (Accept estimate) is never hidden with it: an open modal that is not drawn would lock the page. */
   .view-tail:not([data-open]) .view-meta > :not(.status-word),
   .view-tail:not([data-open]) .view-meta:not(:has(> .status-word)),
-  .view-tail:not([data-open]) .view-actions > :not(.button-main, dialog) {
+  .view-tail:not([data-open]) .view-actions > :not(.button-main, [data-head-primary="phone"], dialog) {
     display: none;
   }
 
@@ -731,37 +832,71 @@ body:has(.shell-resize-overlay) { user-select: none; }
     flex-wrap: nowrap;
   }
 
-  .view-tail[data-open] {
-    position: fixed;
-    right: 0;
-    bottom: var(--status-room);
-    left: 0;
-    z-index: 35;
-    display: flex;
-    flex-direction: column;
-    align-items: stretch;
-    gap: var(--base-size-12);
-    max-height: 75dvh;
-    overflow-y: auto;
-    padding: var(--base-size-16);
-    border-top: var(--borderWidth-thin) solid var(--theme-border);
-    border-radius: var(--borderRadius-large) var(--borderRadius-large) 0 0;
-    background: var(--theme-menu);
-    box-shadow: var(--shadow-large);
+}
+
+@media (max-width: 405px) {
+  /* Draft is already in the title. Its chip can move to More when the title needs the space. */
+  .view-head[data-fit-header] .view-tail:not([data-open]) .view-meta:has(> [data-status="draft"]) {
+    display: none;
+  }
+}
+
+/* The phone and the constrained desktop use one disclosure. */
+.view-head:not([data-measuring]) .view-tail[data-open] {
+  position: fixed;
+  right: 0;
+  bottom: var(--status-room);
+  left: 0;
+  z-index: 35;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--base-size-12);
+  max-height: 75dvh;
+  overflow-y: auto;
+  padding: var(--base-size-16);
+  border-top: var(--borderWidth-thin) solid var(--theme-border);
+  border-radius: var(--borderRadius-large) var(--borderRadius-large) 0 0;
+  background: var(--theme-menu);
+  box-shadow: var(--shadow-large);
+}
+
+.view-head:not([data-measuring]) .view-tail[data-open] .view-meta {
+  font-size: var(--base-text-size-sm);
+  display: flex;
+  flex-wrap: wrap;
+  overflow: visible;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.view-head:not([data-measuring]) .view-tail[data-open] .view-meta > * { max-width: 100%; }
+.view-head:not([data-measuring]) .view-tail[data-open] .view-job-mobile {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 var(--base-size-8);
+}
+
+.view-tail[data-open] .view-job-mobile > span { white-space: normal; }
+
+.view-head:not([data-measuring]) .view-tail[data-open] .view-actions {
+  flex-direction: column;
+  align-items: stretch;
+  margin-left: 0;
+}
+
+.view-head:not([data-measuring]) .view-tail[data-open] .view-actions > :not(dialog) {
+  width: 100%;
+}
+
+@media (min-width: 601px) {
+  .view-head[data-compact] .view-tail[data-open] {
+    left: auto;
+    width: min(34rem, 100%);
   }
 
-  .view-tail[data-open] .view-meta {
-    font-size: var(--base-text-size-sm);
-  }
-
-  .view-tail[data-open] .view-actions {
-    flex-direction: column;
-    align-items: stretch;
-    margin-left: 0;
-  }
-
-  .view-tail[data-open] .view-actions > :not(dialog) {
-    width: 100%;
+  .app-shell[data-helper="open"][data-helper-placement="beside"] .view-head[data-compact] .view-tail[data-open] {
+    right: var(--helper-panel-width, var(--helper-width));
   }
 }
 
@@ -833,7 +968,8 @@ body:has(.shell-resize-overlay) { user-select: none; }
   }
 
   .job-tab {
-    flex: 1;
+    flex: 1 1 var(--base-size-44);
+    min-width: max-content;
     justify-content: center;
     min-height: var(--base-size-44);
     padding: 0 var(--base-size-2);
@@ -1565,14 +1701,19 @@ body:has(.shell-resize-overlay) { user-select: none; }
 }
 
 @media (min-width: 601px) and (max-width: 1199px) {
-  /* Under the header line, so the screen's actions stay in reach. */
   .helper-pane {
     position: fixed;
-    top: var(--shell-header-room);
+    top: var(--helper-chrome-bottom, var(--shell-header-room));
     right: 0;
     bottom: var(--status-room);
     z-index: 30;
     box-shadow: var(--shadow-small);
+  }
+
+  /* Only Estimate moves the Helper around a focused editor. */
+  .app-shell[data-route="estimate"] > .helper-pane {
+    top: max(var(--helper-chrome-bottom, var(--shell-header-room)), var(--helper-editor-top, 0px));
+    bottom: max(var(--status-room), var(--helper-editor-bottom, 0px));
   }
 }
 

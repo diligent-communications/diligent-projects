@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { Window } from 'happy-dom';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer, type ViteDevServer } from 'vite';
@@ -196,6 +197,49 @@ const draftInvoiceView = {
   replacesNumber: null,
   replacedByNumber: null,
 };
+
+test('the real Draft invoice header keeps its title readable beside Issue and More at narrow widths', async (t) => {
+  const { AppShell } = await load<typeof import('../shell/AppShell.tsx')>('/src/shell/AppShell.tsx');
+  const { DraftEditor } = await load<InvoiceScreenModule>('/src/billing/InvoiceScreen.tsx');
+  const shell = renderToStaticMarkup(createElement(AppShell, {
+    route: { name: 'billing', view: { name: 'invoice', invoiceId: draftInvoiceView.invoice.invoiceId } },
+    jobId: draftInvoiceView.invoice.draft.jobId, customer: null, stage: { hasEstimate: false, accepted: false }, jobCount: 0,
+    title: null, children: null,
+  }));
+  const draft = renderToStaticMarkup(createElement(DraftEditor, {
+    view: draftInvoiceView, jobIds: [], onView: () => undefined, onReload: () => undefined,
+    send: async () => { throw new Error('unexpected invoice write'); },
+  }));
+  const window = new Window({ settings: { enableJavaScriptEvaluation: false } });
+  t.after(async () => window.close());
+  const { document } = window;
+  const style = document.createElement('style');
+  style.textContent = readFileSync(new URL('../design/ui.css', import.meta.url), 'utf8');
+  document.head.append(style);
+  document.body.innerHTML = shell;
+  const header = document.querySelector<InstanceType<typeof window.HTMLElement>>('.view-head[data-fit-header]')!;
+  const markup = document.createElement('template');
+  markup.innerHTML = draft;
+  // The live ViewHead portals these same children into the AppShell header slot.
+  header.querySelector('.view-head-slot')!.replaceWith(...markup.content.querySelector('.view-head')!.childNodes);
+  const title = header.querySelector<InstanceType<typeof window.HTMLElement>>('h1')!;
+  const meta = header.querySelector<InstanceType<typeof window.HTMLElement>>('.view-meta')!;
+  const issue = header.querySelector<InstanceType<typeof window.HTMLElement>>('.view-actions > .button-main')!;
+  const more = header.querySelector<InstanceType<typeof window.HTMLElement>>('.view-more')!;
+  assert.equal(title.textContent, 'Draft invoice');
+  assert.match(issue.textContent ?? '', /^Issue invoice/);
+  assert.equal(more.getAttribute('aria-label'), 'More');
+  assert.ok(header.querySelector('[aria-label="Draft"]'));
+
+  for (const width of [360, 390]) {
+    window.happyDOM.setViewport({ width, height: 844 });
+    assert.equal(window.getComputedStyle(title).whiteSpace, 'normal', 'the title can wrap instead of ellipsizing');
+    assert.equal(window.getComputedStyle(title).overflow, 'visible');
+    assert.equal(window.getComputedStyle(meta).display, 'none', 'the duplicate Draft chip yields the title space');
+    assert.notEqual(window.getComputedStyle(issue).display, 'none');
+    assert.notEqual(window.getComputedStyle(more).display, 'none');
+  }
+});
 
 test('a draft preview shows "Assigned when issued" and withholds the total until a tax rate is chosen', async () => {
   const { PaperPreview } = await load<typeof import('../documents/PaperPreview.tsx')>('/src/documents/PaperPreview.tsx');

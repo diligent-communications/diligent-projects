@@ -36,11 +36,11 @@ function ColourRow({ id, label, description, colour, alpha, overridden, warnings
     <SettingsRow id={id} title={label} inputId={inputId} description={description}>
       <span className="theme-colour-picker">
         <span aria-hidden="true" ref={(element) => { if (element) element.style.backgroundColor = colour; }} />
-        <input type="color" disabled={disabled} aria-label={`${label} colour`} aria-describedby={descriptions}
+        <input type="color" disabled={disabled} aria-label={`${label} colour picker`} aria-describedby={descriptions}
           value={colour.slice(0, 7)} onInput={(event) => apply(event.currentTarget.value + colour.slice(7))} />
       </span>
-      <input className="form-input theme-hex" id={inputId} disabled={disabled} aria-label={`${label} colour`} autoComplete="off" spellCheck={false}
-        aria-invalid={Boolean(error || partial !== undefined)} aria-describedby={descriptions}
+      <input className="form-input theme-hex" id={inputId} disabled={disabled} aria-label={`${label} colour hex value`} autoComplete="off" spellCheck={false}
+        aria-invalid={partial !== undefined} aria-describedby={descriptions}
         value={partial ?? colour} onChange={(event) => {
           const hex = event.currentTarget.value;
           if (colourMatches(hex, alpha)) apply(hex);
@@ -50,7 +50,7 @@ function ColourRow({ id, label, description, colour, alpha, overridden, warnings
         <button type="button" className="button" disabled={disabled} aria-label={`Reset ${label}`} onClick={() => apply()}>Reset</button></>}
     </SettingsRow>
     {(warnings?.length || error) && <div className="theme-colour-notes" id={notesId}>
-      {error && <p className="field-error" role="alert">{error}</p>}
+      {error && <p className="field-error" role="alert">Previous {label} colour restored. {error}</p>}
       {firstWarnings?.map(renderWarning)}
       {remainingWarnings && remainingWarnings.length > 0 && <details className="theme-warning-more">
         <summary className="theme-advice">and {remainingWarnings.length} more</summary>

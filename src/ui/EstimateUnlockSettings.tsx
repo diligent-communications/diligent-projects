@@ -16,6 +16,7 @@ export function EstimateUnlockSettings({ jobId, lock, onChange }: {
   const [reason, setReason] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const restoreOpenerFocus = useRef(false);
   const attempt = useRef<{ reason: string; baseRevision: number; requestId: string } | null>(null);
 
   useEffect(() => {
@@ -66,9 +67,10 @@ export function EstimateUnlockSettings({ jobId, lock, onChange }: {
               event.preventDefault();
             }}>
               <div className="inline-confirm" role="group" aria-label="Unlock estimate?">
-                <input className="form-input" id="estimate-unlock-reason" aria-label="Reason" placeholder="Reason"
+                <input className="form-input" id="estimate-unlock-reason" aria-label="Reason" placeholder="Reason" autoFocus
                   value={reason} required maxLength={maxUnlockReasonLength} onChange={(event) => setReason(event.target.value)} disabled={busy} />
                 <button type="button" className="button" disabled={busy} onClick={() => {
+                  restoreOpenerFocus.current = true;
                   setConfirm(false);
                   setReason('');
                   setError('');
@@ -77,7 +79,12 @@ export function EstimateUnlockSettings({ jobId, lock, onChange }: {
                   onClick={() => { void unlock(); }}>{busy ? 'Unlocking…' : 'Unlock estimate'}</button>
               </div>
             </form>
-          ) : <button type="button" className="button" aria-describedby="setting-unlock-description" onClick={() => setConfirm(true)}>Unlock estimate</button>}
+          ) : <button type="button" className="button" aria-describedby="setting-unlock-description"
+            ref={(button) => {
+              if (!button || !restoreOpenerFocus.current) return;
+              restoreOpenerFocus.current = false;
+              button.focus();
+            }} onClick={() => setConfirm(true)}>Unlock estimate</button>}
           {error ? <span role="alert" className="field-error">{error}</span> : null}
         </SettingsRow>
         <details className="settings-history">

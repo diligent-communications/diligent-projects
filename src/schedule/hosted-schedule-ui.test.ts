@@ -5,13 +5,14 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { after, before, test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { Window, type HTMLButtonElement, type HTMLInputElement } from 'happy-dom';
+import { Window, type Element, type HTMLButtonElement, type HTMLInputElement, type HTMLSelectElement } from 'happy-dom';
 import { act, createElement } from 'react';
 import { createServer, type ViteDevServer } from 'vite';
 import type { HostedEnv, R2BucketLike, SqlCursorLike, SqlValue, TransactionalStorageLike } from '../../cloudflare/types.ts';
 import { handleHostedFetch, handleWorkspaceApiRequest } from '../../cloudflare/workspace-handler.ts';
 import { createHostedWorkspaceStore } from '../../cloudflare/workspace-store.ts';
 import { taskById, type ScheduleDocument } from './model.ts';
+import { applyScheduleEdit } from './engine.ts';
 import { editLocal, localFromServer, markSending, type LocalSchedule } from './offline-draft.ts';
 import { createScheduleDraftStorage } from './storage.ts';
 import { resetHostedSessionForTests } from '../ui/hosted-session.ts';
@@ -27,6 +28,8 @@ const browserGlobals = {
   IS_REACT_ACT_ENVIRONMENT: true,
   MutationObserver: window.MutationObserver,
   ResizeObserver: window.ResizeObserver,
+  Element: window.Element,
+  Node: window.Node,
   HTMLElement: window.HTMLElement,
   requestAnimationFrame: window.requestAnimationFrame.bind(window),
   cancelAnimationFrame: window.cancelAnimationFrame.bind(window),
@@ -208,7 +211,19 @@ async function hostedFixture(t: TestContext) {
     if (!forceUnauthorized) headers.set('cf-access-jwt-assertion', ownerJwt);
     return handleHostedFetch(new Request(fullUrl, { ...init, headers }), makeEnv(), authOptions);
   };
-  t.mock.method(globalThis, 'fetch', hostedFetch);
+  const saveRequests: string[] = [];
+  let saveGate: Promise<void> | undefined;
+  t.mock.method(globalThis, 'fetch', async (url: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    if (String(url).endsWith('/schedule.save')) {
+      saveRequests.push(JSON.parse(String(init?.body)).input.requestId);
+      const gate = saveGate;
+      saveGate = undefined;
+      const response = await hostedFetch(url, init);
+      await gate;
+      return response;
+    }
+    return hostedFetch(url, init);
+  });
 
   const callOp = async (op: string, input: Record<string, unknown>) => {
     const res = await hostedFetch(`/api/operations/${op}`, {
@@ -222,6 +237,12 @@ async function hostedFixture(t: TestContext) {
   return {
     storage: createScheduleDraftStorage(window.localStorage),
     callOp,
+    saveRequests,
+    holdSave() {
+      let release!: () => void;
+      saveGate = new Promise<void>((resolve) => { release = resolve; });
+      return release;
+    },
     setUnauthorized(value: boolean) { forceUnauthorized = value; },
     restartStore() {
       sqlite.close();
@@ -278,6 +299,243 @@ function mountRoute(t: TestContext, jobId: string) {
   };
 }
 
+async function openReviewSchedule(t: TestContext, pinFirst = false) {
+  window.happyDOM.setViewport({ width: 1440, height: 900 });
+  const fx = await hostedFixture(t);
+  const jobId = 'SYN-UI-REVIEW';
+  assert.equal((await fx.callOp('job.create', { jobId, customerName: 'Synthetic Review', siteLabel: '754 Sample Way' })).status, 200);
+  assert.equal((await fx.callOp('schedule.start', { jobId, requestId: 'review-start', anchorDate: '2027-03-01' })).status, 200);
+  if (pinFirst) {
+    const independent = applyScheduleEdit(fx.readSchedule(jobId)!.document, { kind: 'link', taskId: 'excavation', predecessorId: null, lagDays: 0, scheduleMode: 'dependency' });
+    const schedule = applyScheduleEdit(independent, { kind: 'setScheduleMode', taskId: 'site-layout', scheduleMode: 'pinned' });
+    assert.equal((await fx.callOp('schedule.save', { jobId, requestId: 'review-pin', baseRevision: 1, schedule })).status, 200);
+  }
+  const revision = fx.readSchedule(jobId)!.revision;
+  const screen = mountRoute(t, jobId);
+  await screen.render();
+  await settle();
+  const control = <T extends Element = HTMLButtonElement>(selector: string) => {
+    const element = screen.container.querySelector<T>(selector);
+    assert.ok(element, selector);
+    return element;
+  };
+  const click = async (selector: string) => {
+    await act(async () => { control(selector).click(); });
+    await settle();
+  };
+  const pickFollows = async () => {
+    await act(async () => { control('.confirm-toggle[aria-label="Site layout and stakes: tentative"]').focus(); });
+    await settle();
+    const select = control<HTMLSelectElement>('select[aria-label="Site layout and stakes follows"]');
+    await act(async () => {
+      select.value = 'framing';
+      select.dispatchEvent(new window.Event('change', { bubbles: true }));
+    });
+    assert.equal(select.value, 'framing');
+    return select;
+  };
+  return { fx, jobId, revision, screen, control, click, pickFollows };
+}
+
+test('review blocker: a same-valued return edit cannot claim another confirmation receipt', async (t) => {
+  const { fx, jobId, revision, screen, click } = await openReviewSchedule(t);
+  const release = fx.holdSave();
+  await click('.confirm-toggle[aria-label="Site layout and stakes: tentative"]');
+  await click('.confirm-toggle[aria-label="Excavation: tentative"]');
+  await click('.confirm-toggle[aria-label="Excavation: confirmed"]');
+  await act(async () => release());
+  const saved = fx.readSchedule(jobId)!;
+  assert.equal(saved.revision, revision + 1);
+  assert.equal(taskById(saved.document, 'site-layout').confirmed, true);
+  assert.equal(taskById(saved.document, 'excavation').confirmed, false);
+  assert.equal(fx.saveRequests.length, 1);
+  assert.equal(Boolean(screen.container.querySelector('.schedule-save-check')), false);
+});
+
+test('a second click on the rendered Schedule switch reverses the intent without replaying the first', async (t) => {
+  const { fx, jobId, revision, screen, control } = await openReviewSchedule(t);
+  const toggle = control('.confirm-toggle[aria-label="Site layout and stakes: tentative"]');
+  const firstCount = Number(control('[data-nav="schedule"] .count').textContent);
+  const live = () => screen.container.querySelector('[data-schedule-count-live]')?.textContent;
+  const count = () => {
+    const badge = control<InstanceType<typeof window.HTMLElement>>('[data-nav="schedule"] .count');
+    return Number(badge.querySelector('.visually-hidden')?.textContent ?? badge.textContent);
+  };
+  const click = (detail: number) => toggle.dispatchEvent(new window.MouseEvent('click', { bubbles: true, detail }));
+  const release = fx.holdSave();
+  try {
+    await act(async () => {
+      toggle.focus();
+      click(1);
+      assert.equal(toggle.getAttribute('aria-checked'), 'false');
+      click(2);
+    });
+    assert.equal(toggle.getAttribute('aria-checked'), 'true');
+    assert.equal(count(), firstCount - 1);
+    assert.equal(live(), `${firstCount - 1} tasks need confirmation`);
+    assert.equal(fx.saveRequests.length, 1);
+    assert.equal(control<InstanceType<typeof window.HTMLElement>>('[data-status-item="schedule"]').dataset.saveState, 'sending');
+
+    await act(async () => { click(2); });
+    assert.equal(toggle.getAttribute('aria-checked'), 'false');
+    assert.equal(document.activeElement, toggle);
+    assert.equal(count(), firstCount);
+    assert.equal(live(), `${firstCount} tasks need confirmation`);
+    assert.equal(fx.saveRequests.length, 1, 'the reversal waits behind the in-flight write');
+
+  } finally {
+    await act(async () => release());
+  }
+  await settle();
+  const saved = fx.readSchedule(jobId)!;
+  assert.equal(saved.revision, revision + 2);
+  assert.equal(taskById(saved.document, 'site-layout').confirmed, false);
+  assert.equal(fx.saveRequests.length, 2);
+  assert.equal(new Set(fx.saveRequests).size, 2);
+  assert.equal((fx.storage.peek(jobId) as LocalSchedule).pending, null);
+  assert.equal(control<InstanceType<typeof window.HTMLElement>>('[data-status-item="schedule"]').dataset.saveState, 'synced');
+  assert.equal(count(), firstCount);
+  assert.equal(live(), `${firstCount} tasks need confirmation`);
+});
+
+for (const prompt of [false, true]) {
+  test(`review blocker: an unapplied Follows ${prompt ? 'prompt' : 'selection'} suppresses save feedback`, async (t) => {
+    const { fx, jobId, revision, screen, control, click, pickFollows } = await openReviewSchedule(t, true);
+    const release = fx.holdSave();
+    await click('.confirm-toggle[aria-label="Excavation: tentative"]');
+    const select = await pickFollows();
+    if (prompt) await click('.link-pending .button-main');
+    assert.ok(screen.container.querySelector(prompt ? '.link-confirm' : '.link-pending'));
+    await act(async () => release());
+    assert.equal(fx.readSchedule(jobId)!.revision, revision + 1);
+    assert.equal(fx.saveRequests.length, 1);
+    assert.equal(select.value, 'framing');
+    assert.equal(control('[data-status-item="schedule"]').dataset.saveState, 'unsaved');
+    assert.equal(Boolean(screen.container.querySelector('.schedule-save-check')), false);
+  });
+}
+
+test('review blocker: automatic row focus preserves the filtered task’s unapplied prompt', async (t) => {
+  const { fx, jobId, revision, screen, control, click, pickFollows } = await openReviewSchedule(t, true);
+  await click('.filter-toggle');
+  const select = await pickFollows();
+  await click('.link-pending .button-main');
+  await act(async () => {
+    const confirmation = control('.confirm-toggle[aria-label="Site layout and stakes: tentative"]');
+    confirmation.focus();
+    confirmation.click();
+  });
+  await settle();
+  assert.equal(document.activeElement?.getAttribute('aria-label'), 'Excavation: tentative');
+  assert.equal(fx.readSchedule(jobId)!.revision, revision + 1);
+  assert.equal(fx.saveRequests.length, 1);
+  assert.equal(screen.container.querySelector('.link-confirm')?.getAttribute('aria-label'), 'Change what Site layout and stakes follows?');
+  assert.ok(control<HTMLSelectElement>('select[aria-label="Site layout and stakes follows"]') === select);
+  assert.equal(select.value, 'framing');
+  assert.equal(control('[data-status-item="schedule"]').dataset.saveState, 'unsaved');
+});
+
+test('round two: returning a retained Follows picker to its saved value preserves focus', async (t) => {
+  const { fx, jobId, revision, control, click, pickFollows, screen } = await openReviewSchedule(t, true);
+  await click('.filter-toggle');
+  const picker = await pickFollows();
+  await click('.link-pending .button-main');
+  await act(async () => {
+    const confirmation = control('.confirm-toggle[aria-label="Site layout and stakes: tentative"]');
+    confirmation.focus();
+    confirmation.click();
+  });
+  await settle();
+  assert.equal(document.activeElement?.getAttribute('aria-label'), 'Excavation: tentative');
+  assert.equal(control('[data-status-item="schedule"]').dataset.saveState, 'unsaved');
+
+  await act(async () => {
+    picker.focus();
+    picker.value = '';
+    picker.dispatchEvent(new window.Event('change', { bubbles: true }));
+  });
+  assert.ok(document.activeElement === picker, 'the clean picker keeps focus');
+  assert.equal(control('[data-status-item="schedule"]').dataset.saveState, 'synced');
+  assert.equal(screen.container.querySelector('.link-pending, .link-confirm') === null, true);
+
+  const filter = control('.filter-toggle');
+  await act(async () => { filter.focus(); });
+  assert.ok(document.activeElement === filter, 'external focus keeps precedence');
+  assert.equal(picker.isConnected, false);
+  const saved = fx.readSchedule(jobId)!;
+  assert.equal(saved.revision, revision + 1);
+  assert.equal(taskById(saved.document, 'site-layout').predecessorId, null);
+  assert.equal(fx.saveRequests.length, 1);
+});
+
+test('review blocker: digit effects retire even when their animation event is unavailable', async (t) => {
+  const { screen, control } = await openReviewSchedule(t);
+  await act(async () => { control('.confirm-toggle[aria-label="Site layout and stakes: tentative"]').click(); });
+  assert.equal(screen.container.querySelector('.schedule-count-digit')?.textContent, '7');
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 180)); });
+  assert.equal(Boolean(screen.container.querySelector('.schedule-count-digit')), false);
+  assert.equal(control('[data-nav="schedule"] .count').textContent, '17');
+});
+
+function mockReducedMotion(t: TestContext, initial: boolean) {
+  let reduce = initial;
+  const media = Object.assign(new window.EventTarget(), { getReduced: () => reduce });
+  Object.defineProperty(media, 'matches', { get: media.getReduced });
+  const matchMedia = window.matchMedia.bind(window);
+  t.mock.method(window, 'matchMedia', (query: string) => query === '(prefers-reduced-motion: reduce)' ? media : matchMedia(query));
+  return (matches: boolean) => act(async () => {
+    reduce = matches;
+    const event = Object.assign(new window.Event('change'), { matches });
+    media.dispatchEvent(event);
+  });
+}
+
+test('a reduced-motion preference retires a Schedule digit effect for good', async (t) => {
+  const setReduced = mockReducedMotion(t, true);
+  const { screen, control } = await openReviewSchedule(t);
+  const hasEffect = () => Boolean(screen.container.querySelector('.schedule-count-digit'));
+  await act(async () => { control('.confirm-toggle[aria-label="Site layout and stakes: tentative"]').click(); });
+  assert.equal(hasEffect(), false, 'no effect is armed when reduced motion is already on');
+  await setReduced(false);
+  assert.equal(hasEffect(), false);
+  await act(async () => { control('.confirm-toggle[aria-label="Excavation: tentative"]').click(); });
+  assert.equal(hasEffect(), true);
+  await setReduced(true);
+  assert.equal(hasEffect(), false, 'reducing motion cancels an active effect');
+  await setReduced(false);
+  assert.equal(hasEffect(), false, 'restoring motion does not restart the old effect');
+  assert.equal(control('[data-nav="schedule"] .count').textContent, '16');
+});
+
+for (const initial of [true, false]) {
+  test(`round two: a Saved check ${initial ? 'received with reduced motion' : 'interrupted by reduced motion'} cannot play later`, async (t) => {
+    const setReduced = mockReducedMotion(t, initial);
+    const { fx, jobId, revision, screen, control, click } = await openReviewSchedule(t);
+    const hasCheck = () => Boolean(screen.container.querySelector('.schedule-save-check'));
+    const scheduleStatus = () => control('[data-status-item="schedule"]');
+    const release = fx.holdSave();
+    await click('.confirm-toggle[aria-label="Site layout and stakes: tentative"]');
+    await act(async () => release());
+    assert.equal(scheduleStatus().dataset.saveState, 'synced');
+    assert.match(scheduleStatus().textContent ?? '', /Saved/);
+    if (!initial) {
+      assert.equal(hasCheck(), true, 'the first receipt earned an effect before interruption');
+      await setReduced(true);
+    }
+    await setReduced(false);
+    assert.equal(hasCheck(), false, 'the earlier receipt must stay retired when motion resumes');
+    assert.match(scheduleStatus().textContent ?? '', /Saved/);
+
+    const releaseNext = fx.holdSave();
+    await click('.confirm-toggle[aria-label="Excavation: tentative"]');
+    await act(async () => releaseNext());
+    assert.equal(hasCheck(), true, 'a later receipt can earn its own effect');
+    assert.equal(fx.readSchedule(jobId)!.revision, revision + 2);
+    assert.equal(new Set(fx.saveRequests).size, 2);
+    assert.equal(fx.saveRequests.length, 2);
+  });
+}
+
 test('desktop hosted Schedule UI: empty state -> Start schedule -> edit/confirm/done -> conflict Keep my copy -> draft recovery -> SQLite restart reopen', async (t) => {
   window.happyDOM.setViewport({ width: 1318, height: 900 });
   const fx = await hostedFixture(t);
@@ -315,12 +573,27 @@ test('desktop hosted Schedule UI: empty state -> Start schedule -> edit/confirm/
 
   const confirmFoundation = screen.container.querySelector('button[aria-label="Foundation walls: tentative"]') as unknown as HTMLButtonElement;
   assert.ok(confirmFoundation, 'desktop sheet should render Confirmed toggle');
-  await act(async () => { confirmFoundation.click(); });
+  const filter = screen.container.querySelector<HTMLButtonElement>('.filter-toggle')!;
+  await act(async () => { filter.click(); });
+  await settle();
+  assert.equal(filter.textContent, 'Needs confirmation 17');
+  await act(async () => {
+    confirmFoundation.focus();
+    confirmFoundation.click();
+    confirmFoundation.click();
+  });
   await settle();
 
   const savedAfterEdits = fx.readSchedule(jobId)!;
+  assert.equal(savedAfterEdits.revision, saved1.revision + 2, 'Done and Confirm each save once');
   assert.equal(taskById(savedAfterEdits.document, 'excavation').complete, true);
   assert.equal(taskById(savedAfterEdits.document, 'foundation').confirmed, true);
+  assert.equal(filter.textContent, 'Needs confirmation 16');
+  const badge = screen.container.querySelector('[data-nav="schedule"] .count')!;
+  assert.equal(badge.querySelector('.visually-hidden')?.textContent ?? badge.textContent, '16');
+  assert.equal(screen.container.querySelector('[data-schedule-count-live]')?.textContent, '16 tasks need confirmation');
+  assert.equal(screen.container.querySelector('button[aria-label^="Foundation walls:"]'), null);
+  assert.equal(document.activeElement?.getAttribute('aria-label'), 'Slab pour: tentative');
 
   // 3. Conflict recovery: simulate a competing server save while the browser has an unsent edit, then choose Keep my copy.
   await screen.unmount();

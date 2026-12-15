@@ -308,7 +308,22 @@ test("Schedule's sheet is the grid at every desktop width and fits under the hel
   const schedule = withoutComments(read('../schedule/schedule.css'));
   assert.match(schedule, /\.estimate-app\.schedule-shell \{\s*max-width: none;\s*\}/, 'the sheet takes the full width, as Estimate');
   const queries = Array.from(schedule.matchAll(/@media ([^{]+)\{/g), ([, query]) => query!.trim());
-  assert.deepEqual([...new Set(queries)].sort(), ['(max-width: 600px)', '(max-width: 600px), (pointer: coarse)', '(min-width: 601px)', 'screen and (min-width: 1000px) and (pointer: fine)'], 'the extra desktop breakpoint is for calendar height');
+  assert.deepEqual([...new Set(queries)].sort(), [
+    '(max-width: 600px)',
+    '(max-width: 600px), (pointer: coarse)',
+    '(min-width: 601px)',
+    '(prefers-reduced-motion: no-preference)',
+    '(prefers-reduced-motion: reduce)',
+    'screen and (min-width: 1000px) and (pointer: fine)',
+  ], 'the extra desktop breakpoint is for calendar height');
+  const motionDeclarations = Array.from(
+    schedule.matchAll(/^@media \(prefers-reduced-motion: (no-preference|reduce)\) \{([\s\S]*?)^\}/gm),
+    ([, preference, body]) => [preference, [...body!.matchAll(/(?:^|[;{])\s*([\w-]+)\s*:/g)].map(([, property]) => property)],
+  );
+  assert.deepEqual(motionDeclarations, [
+    ['no-preference', ['animation', 'animation', 'opacity', 'transform', 'opacity', 'transform']],
+    ['reduce', ['transition']],
+  ], 'motion preferences introduce no layout declarations');
   const desktopCalendar = schedule.slice(schedule.indexOf('@media screen and (min-width: 1000px)'), schedule.indexOf('.cal-entry-date'));
   assert.match(desktopCalendar, /\.app-content:has\(\.schedule-calendar\)/, 'calendar alone uses the shell content height');
   assert.doesNotMatch(desktopCalendar, /sheet-grid|schedule-table/);
@@ -323,9 +338,10 @@ test("Schedule's sheet is the grid at every desktop width and fits under the hel
   assert.ok(scheduleColumns.find((column) => column.key === 'task')!.width >= 280, 'Task keeps the desktop name floor');
 });
 
-test('the phone header never hides a dialog its actions open: an open modal that is not drawn would lock the page', () => {
+test('the compact header never hides a dialog its actions open: an open modal that is not drawn would lock the page', () => {
   const ui = withoutComments(read('ui.css'));
-  assert.match(ui, /\.view-head:has\(\.view-meta > :not\(\.status-word, \[data-void-detail\]\), \.view-actions > :not\(\.button-main, dialog\)\) \.view-more/);
+  assert.match(ui, /\.view-head:has\(\.view-meta > :not\(\.status-word, \[data-void-detail\]\), \.view-actions > :not\(\.button-main, \[data-head-primary="phone"\], dialog\)\) \.view-more/);
+  assert.match(ui, /\.view-actions:not\(:has\(> :is\(\.button-main, \[data-head-primary\], dialog\[open\]\)\)\)/);
   assert.doesNotMatch(ui, /:has\([^)]*:has\(/, 'CSS forbids nested :has() selectors');
   const rules = Array.from(ui.matchAll(/([^{}]+)\{([^{}]*)\}/g), ([, selector, body]) => ({ selector: selector!.trim(), body: body! }));
   const hiding = rules.filter((rule) => /display:\s*none/.test(rule.body) && /\.view-actions\s*>/.test(rule.selector));
