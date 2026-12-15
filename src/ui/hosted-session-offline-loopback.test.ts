@@ -307,6 +307,168 @@ async function waitFor(check: () => boolean, timeoutMs = 2000) {
   }
 }
 
+for (const overlap of [
+  'newer failure', 'older list', 'older Access denial', 'older forbidden', 'hidden return',
+  'older refusal after newer failure', 'older list after newer refusal', 'older refusal after newer list',
+  'older refusal before newer list', 'older refusal before newer failure', 'older list before newer refusal',
+] as const) {
+  test(`the open Job gets its saved Stage after first save with overlapping reads (${overlap})`, async (t) => {
+    hostedSession.resetHostedSessionForTests();
+    jobSync.resetSyncForTests();
+    idb.databases.clear();
+    domWindow.localStorage.clear();
+    setBrowserOnline(true);
+    const jobId = 'SYN-FIRST-SAVE';
+    const hash = `#/job/${jobId}`;
+    domWindow.location.hash = hash;
+    hostedSession.applyHostedSessionProbe(
+      { status: 'open', mode: 'cloudflare_access', email: 'owner@synthetic.example', workspaceId: 'ws-first-save' },
+      domWindow.location.origin, domWindow.localStorage,
+    );
+    const snapshot: JobSnapshot = {
+      jobId, customerName: 'Synthetic Alder', customerPhone: '555-0136',
+      siteLabel: '36 Imaginary Way', templateId: starterTemplate.id, draft: null, documents: [],
+    };
+    await jobSync.persistRecord({
+      snapshot, baseRevision: null, pending: null, conflict: null, tabNotice: null,
+      saveState: 'local', documentSync: {}, documentLocal: {}, pinnedPreview: null,
+      localRevision: 1, stored: false, browserSaveError: false, writerId: 'tab-first-save',
+    });
+    const json = (body: unknown, status = 200) => Response.json(body, { status });
+    const list = (jobs: unknown[]) => json({ ok: true, result: { jobs } });
+    const reads: Array<(response: Response) => void> = [];
+    const writes: string[] = [];
+    let saved = false;
+    t.mock.method(globalThis, 'fetch', (async (input, init) => {
+      const url = String(input);
+      if (url === '/api/operations/job.list') {
+        return new Promise<Response>((resolve) => reads.push(resolve));
+      }
+      if (init?.method === 'POST' && url.startsWith('/api/jobs')) {
+        writes.push(url);
+        if (writes.length === 1) return json({ error: 'create_refused' }, 422);
+        saved = true;
+        return json({ revision: 1, snapshot });
+      }
+      if (url === `/api/jobs/${jobId}` && saved) return json({ revision: 1, snapshot });
+      return json({ error: 'unknown_job' }, 404);
+    }) as typeof fetch);
+    const status = await vite.ssrLoadModule('/src/shell/status.ts') as typeof import('../shell/status.ts');
+    const footer = () => status.statusItems().find(({ key }) => key === 'estimate');
+    const container = domDocument.createElement('div');
+    domDocument.body.append(container);
+    const mounted = createRoot(container as unknown as HTMLElement);
+    t.after(async () => {
+      await act(async () => { mounted.unmount(); });
+      for (const answer of reads) answer(list([]));
+      container.remove();
+      hostedSession.resetHostedSessionForTests();
+      jobSync.resetSyncForTests();
+    });
+    const stage = () => container.querySelector('nav[aria-label="Job facts"] a')?.textContent;
+    const answer = async (index: number, response: Response) => {
+      await waitFor(() => reads.length > index);
+      assert.ok(reads[index], `saved-list read ${index + 1} started`);
+      await act(async () => { reads[index]!(response); });
+    };
+    const focus = () => act(async () => { domWindow.dispatchEvent(new domWindow.Event('focus')); });
+    let visibility: DocumentVisibilityState = 'visible';
+    t.mock.getter(domDocument, 'visibilityState', () => visibility);
+    const show = (next: DocumentVisibilityState) => act(async () => {
+      visibility = next;
+      domDocument.dispatchEvent(new domWindow.Event('visibilitychange'));
+    });
+
+    await act(async () => { mounted.render(createElement(JobApp)); });
+    await answer(0, list([]));
+    await waitFor(() => footer()?.state === 'offline');
+    assert.match(footer()?.detail ?? '', /local API rejected the save/);
+    assert.match(stage() ?? '', /Stage\s*Prospect/);
+    assert.deepEqual(writes, ['/api/jobs'], 'the refused create left only the local Job');
+    assert.equal(reads.length, 1, 'a refusal does not start a first-save read');
+
+    const preSaveOverlap = overlap === 'older list' || overlap === 'older Access denial'
+      || overlap === 'older forbidden' || overlap === 'hidden return';
+    if (preSaveOverlap) {
+      await focus();
+      assert.equal(reads.length, 2, 'a pre-save list read is still waiting');
+    }
+    if (overlap === 'hidden return') await show('hidden');
+    const retry = footer()?.action;
+    assert.equal(retry?.label, 'Try the local API again');
+    await act(async () => { retry!.run(); });
+    const postSave = preSaveOverlap ? 2 : 1;
+    if (overlap === 'hidden return') {
+      await waitFor(() => footer()?.state === 'synced' && /Stage\s*Unavailable/.test(stage() ?? ''));
+      assert.equal(footer()?.state, 'synced', 'the first save settled while hidden');
+      assert.match(stage() ?? '', /Stage\s*Unavailable/);
+      assert.equal(reads.length, 2, 'the hidden Job still has only its pre-save reads');
+      await show('visible');
+      assert.equal(reads.length, 3, 'returning starts the post-save read before the old read answers');
+    }
+    await waitFor(() => reads.length > postSave);
+    assert.equal(reads.length, postSave + 1, 'first save requests the catalog on the same route');
+    assert.match(stage() ?? '', /Stage\s*Unavailable/, 'the saved Stage awaits the authoritative catalog');
+    const savedList = () => list([{ ...snapshot, stage: 'prospect' }]);
+    const unavailable = () => json({ error: 'unavailable' }, 502);
+    const unauthorized = () => json({ error: 'unauthorized' }, 401);
+    const forbidden = () => json({ error: 'forbidden' }, 403);
+    if (!preSaveOverlap) await focus();
+
+    if (overlap === 'older refusal after newer failure') {
+      await answer(postSave + 1, unavailable());
+      assert.equal(hostedSession.isHostedSessionActive(), true);
+      await answer(postSave, unauthorized());
+      assert.equal(hostedSession.getHostedRuntimeStatus().kind, 'auth_required');
+      assert.match(stage() ?? '', /Stage\s*Unavailable/);
+    } else if (overlap === 'older refusal before newer failure') {
+      await answer(postSave, unauthorized());
+      assert.equal(hostedSession.isHostedSessionActive(), true, 'a newer read can still resolve the overlap');
+      await answer(postSave + 1, unavailable());
+      assert.equal(hostedSession.getHostedRuntimeStatus().kind, 'auth_required');
+      assert.match(stage() ?? '', /Stage\s*Unavailable/);
+    } else if (overlap === 'older list after newer refusal') {
+      await answer(postSave + 1, forbidden());
+      assert.equal(hostedSession.getHostedRuntimeStatus().kind, 'forbidden');
+      await answer(postSave, savedList());
+      assert.match(stage() ?? '', /Stage\s*Unavailable/, 'an older success cannot replace the last good list after a refusal');
+    } else if (overlap === 'older list before newer refusal') {
+      await answer(postSave, savedList());
+      assert.match(stage() ?? '', /Stage\s*Unavailable/, 'the list waits for the newer catalog read');
+      await answer(postSave + 1, forbidden());
+      assert.equal(hostedSession.getHostedRuntimeStatus().kind, 'forbidden');
+      assert.match(stage() ?? '', /Stage\s*Unavailable/, 'the refusal leaves the last trusted list in place');
+    } else {
+      if (overlap === 'newer failure') await answer(postSave + 1, unavailable());
+      if (overlap === 'older refusal after newer list') {
+        await answer(postSave + 1, savedList());
+        await answer(postSave, forbidden());
+      } else if (overlap === 'older refusal before newer list') {
+        await answer(postSave, unauthorized());
+        assert.equal(hostedSession.isHostedSessionActive(), true, 'the older refusal does not pause the session while the newer read is pending');
+        await answer(postSave + 1, savedList());
+      } else {
+        await answer(postSave, savedList());
+      }
+      assert.match(stage() ?? '', /Stage\s*Prospect/, 'a successful post-save catalog read survives the overlap');
+
+      if (overlap === 'older list' || overlap === 'hidden return') await answer(1, list([]));
+      if (overlap === 'older Access denial') await answer(1, unauthorized());
+      if (overlap === 'older forbidden') await answer(1, forbidden());
+      assert.match(stage() ?? '', /Stage\s*Prospect/);
+      assert.equal(hostedSession.isHostedSessionActive(), true, 'superseded responses leave the current session active');
+
+      await focus();
+      const accessDenial = overlap === 'older Access denial';
+      await answer(3, accessDenial ? unauthorized() : forbidden());
+      assert.equal(hostedSession.getHostedRuntimeStatus().kind, accessDenial ? 'auth_required' : 'forbidden');
+      assert.match(stage() ?? '', /Stage\s*Prospect/, 'the refusal leaves the last good list in place');
+    }
+    assert.equal(domWindow.location.hash, hash);
+    assert.deepEqual(writes, ['/api/jobs', '/api/jobs'], 'the list refresh adds no business writes');
+  });
+}
+
 test('local loopback mode with navigator.onLine=false keeps Jobs list reads, Jobs/Estimate flushes, and Schedule/Draws controllers running', async (t) => {
   hostedSession.resetHostedSessionForTests();
   jobSync.resetSyncForTests();

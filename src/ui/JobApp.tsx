@@ -3,7 +3,7 @@ import templateData from '../estimate/template.json';
 import { deriveDraft, freezeTemplate, readEstimateDraft, type EstimateDraft, type EstimateTemplate } from '../estimate/model';
 import { noPendingEstimateEdits, pendingEditsBlockPreview, prunePendingEdits, type PendingEstimateEdits } from '../estimate/quantity-input';
 import { listJobRecords, loadFile, loadRecord, saveFile } from '../jobs/browser-store';
-import { readJobs, visibleJobs, type JobListEntry } from '../jobs/list';
+import { reportJobListRefusal, requestJobList, visibleJobs, type JobListEntry, type JobListResult } from '../jobs/list';
 import { documentSizeError, isMediaType } from '../jobs/limits';
 import { customerFurnishedMovedText, editCustomerFurnished, reconcileSyncResult, recordAfterApiRefresh, recordAfterOnline, recordAfterOpenSave, recordAfterTabBroadcast, recordForOpenJob } from '../jobs/reconcile';
 import { broadcastStored, documentRemovalResult, fetchServerDocument, flushJob, jobBroadcastName, loadApiJob, persistRecord, readSavedCustomerFurnished, recordNeedsSync, refreshFromApi, removeSavedDocument, sha256Bytes } from '../jobs/sync';
@@ -108,6 +108,8 @@ export function JobApp() {
   const [listChecked, setListChecked] = useState(false);
   const [deviceRecords, setDeviceRecords] = useState<LocalRecord[]>([]);
   const [openRecords, setOpenRecords] = useState(new Map<string, LocalRecord>());
+  const previousOpenRecords = useRef(openRecords);
+  const refreshAfterFirstSave = useRef<(() => void) | null>(null);
   const reportRecord = useCallback((record: LocalRecord) => {
     setOpenRecords((current) => new Map(current).set(record.snapshot.jobId, record));
   }, []);
@@ -150,17 +152,50 @@ export function JobApp() {
   useEffect(() => {
     let live = true;
     let reading = false;
+    let savedRead = 0;
+    let lastPublishedRead = 0;
+    const pendingReads = new Set<number>();
+    let unpublished: { request: number; result: JobListResult } | null = null;
+    let firstSaveReadPending = false;
+    const readSavedJobs = async () => {
+      if (document.visibilityState === 'hidden' || isHostedSyncPaused() || isHostedOffline()) return;
+      firstSaveReadPending = false;
+      const request = ++savedRead;
+      pendingReads.add(request);
+      const result = await requestJobList();
+      pendingReads.delete(request);
+      if (!live) return;
+      if (result && request > lastPublishedRead && request > (unpublished?.request ?? 0)) {
+        unpublished = { request, result };
+      }
+      // Let a newer in-flight read settle before publishing rows or pausing the session.
+      // A timeout or other inconclusive response leaves the latest definitive result eligible.
+      const latest = unpublished;
+      if (latest && ![...pendingReads].some((pending) => pending > latest.request)) {
+        unpublished = null;
+        lastPublishedRead = latest.request;
+        if ('jobs' in latest.result) setSavedJobs(latest.result.jobs);
+        else reportJobListRefusal(latest.result.refusal);
+        setListChecked(true);
+      } else if (request === savedRead) {
+        setListChecked(true);
+      }
+    };
+    refreshAfterFirstSave.current = () => {
+      // Supersede pre-save reads even when visibility or the session delays the new read.
+      lastPublishedRead = ++savedRead;
+      unpublished = null;
+      firstSaveReadPending = true;
+      void readSavedJobs();
+    };
     const refresh = () => {
-      if (reading || document.visibilityState === 'hidden') return;
+      if (document.visibilityState === 'hidden') return;
+      if (reading) {
+        if (firstSaveReadPending) void readSavedJobs();
+        return;
+      }
       reading = true;
-      const jobsRead = isHostedSyncPaused() || isHostedOffline()
-        ? Promise.resolve()
-        : readJobs().then((jobs) => {
-          if (!live) return;
-          if (jobs) setSavedJobs(jobs);
-          setListChecked(true);
-        });
-      void Promise.allSettled([jobsRead, listJobRecords().then((records) => {
+      void Promise.allSettled([readSavedJobs(), listJobRecords().then((records) => {
         if (!live) return;
         setDeviceRecords(records);
         const pending = records.filter((record) => recordNeedsSync(recordAfterOnline(record)));
@@ -180,6 +215,7 @@ export function JobApp() {
     document.addEventListener('visibilitychange', refresh);
     return () => {
       live = false;
+      refreshAfterFirstSave.current = null;
       window.clearInterval(timer);
       unsubResume();
       window.removeEventListener('focus', refresh);
@@ -187,6 +223,18 @@ export function JobApp() {
       document.removeEventListener('visibilitychange', refresh);
     };
   }, [route.name]);
+
+  useEffect(() => {
+    const previous = previousOpenRecords.current;
+    previousOpenRecords.current = openRecords;
+    // The first confirmed base can give the open job a saved Stage before the Jobs route is visited again.
+    for (const [jobId, record] of openRecords) {
+      if (previous.get(jobId)?.baseRevision === null && record.baseRevision !== null && !record.conflict && !record.tabNotice) {
+        refreshAfterFirstSave.current?.();
+        break;
+      }
+    }
+  }, [openRecords]);
 
   const [newJobOpen, setNewJobOpen] = useState(false);
   const newJobButton = useRef<HTMLButtonElement>(null);
