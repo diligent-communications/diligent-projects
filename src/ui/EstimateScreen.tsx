@@ -1258,6 +1258,7 @@ export function EstimateScreen({
         open={Boolean(paneLine || paneItem || paneCategory || paneProposal)}
         rowKey={paneLine?.key ?? paneItem?.key}
         firstFigure={paneLine ? 'unitCost' : 'cost'}
+        scrollFocusedEditor
         title={<span className="estimate-helper-title">{paneLine ? 'Line' : paneItem ? 'Item' : paneCategory ? 'Category'
           : paneProposal?.kind === 'proposal-overview' ? 'Project overview'
           : paneProposal?.kind === 'proposal-row' ? paneProposal.row.text : 'Plans'}</span>}

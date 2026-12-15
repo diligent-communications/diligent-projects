@@ -1,5 +1,5 @@
 /** Keep the active row exposed and keep a panel edge from showing half an amount. */
-export function watchSheetOverlay(frame: HTMLElement, pane: HTMLElement, rowKey: string, firstFigure: string) {
+export function watchSheetOverlay(frame: HTMLElement, pane: HTMLElement, rowKey: string, firstFigure: string, scrollFocusedEditor = false) {
   const slot = frame.querySelector(`.cell-slot[data-row="${CSS.escape(rowKey)}"][data-column="${CSS.escape(firstFigure)}"]`);
   const holder = slot?.closest<HTMLElement>('.tabulator-tableholder');
   const page = holder?.closest<HTMLElement>('.app-content');
@@ -58,7 +58,6 @@ export function watchSheetOverlay(frame: HTMLElement, pane: HTMLElement, rowKey:
     if (!editor || !cell || !holder.contains(cell)) return;
 
     const focusRoom = 4;
-    if (scrollToCell) showFigure(cell, focusRoom);
     const focus = editor.getBoundingClientRect();
     const panel = pane.getBoundingClientRect();
     const chrome = Number.parseFloat(frame.style.getPropertyValue('--helper-chrome-bottom'))
@@ -67,6 +66,17 @@ export function watchSheetOverlay(frame: HTMLElement, pane: HTMLElement, rowKey:
     if (focus.right + focusRoom <= panel.left || focus.left >= panel.right || focus.bottom <= chrome || focus.top >= foot) {
       clearEditorRoom();
       return;
+    }
+
+    // Ordinary scrolling should leave an already clear editor and its helper where they are.
+    if (focus.bottom <= panel.top || focus.top >= panel.bottom) return;
+
+    if (scrollToCell && scrollFocusedEditor) {
+      showFigure(cell, focusRoom);
+      if (editor.getBoundingClientRect().right + focusRoom <= panel.left) {
+        clearEditorRoom();
+        return;
+      }
     }
 
     // A frozen column can leave too little horizontal room. Use the larger area on either side of the editor.

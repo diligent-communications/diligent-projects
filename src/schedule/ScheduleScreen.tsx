@@ -204,7 +204,7 @@ function ConfirmToggle({ task, onConfirm }: { task: ScheduleTask; onConfirm: (so
       onKeyDown={(event) => {
         if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
       }}
-      onClick={(event) => { if (event.detail <= 1) onConfirm(event.currentTarget); }}
+      onClick={(event) => onConfirm(event.currentTarget)}
     >
       <span className="confirm-track" aria-hidden="true"><span className="confirm-thumb" /></span>
       <span className="confirm-text">{undated ? 'No date' : task.confirmed ? 'Confirmed' : 'Tentative'}</span>

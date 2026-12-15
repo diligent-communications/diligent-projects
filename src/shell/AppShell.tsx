@@ -357,7 +357,7 @@ function HeadLine({ title, facts, meta, actions }: { title: ReactNode; facts: Re
   const trigger = useRef<HTMLButtonElement>(null);
   const tail = useRef<HTMLDivElement>(null);
   const pendingFocus = useRef<HTMLElement>(null);
-  const returnFocusFrom = useRef<HTMLElement | null>(null);
+  const returnFocusFrom = useRef<{ element: HTMLElement; onEscape: boolean } | null>(null);
   const tailId = useId();
 
   useLayoutEffect(() => {
@@ -421,9 +421,9 @@ function HeadLine({ title, facts, meta, actions }: { title: ReactNode; facts: Re
     pendingFocus.current = null;
   }, [more]);
 
-  const closeMore = useCallback(() => {
+  const closeMore = useCallback((onEscape = false) => {
     const focused = tail.current?.ownerDocument.activeElement;
-    returnFocusFrom.current = focused instanceof HTMLElement && tail.current?.contains(focused) ? focused : null;
+    returnFocusFrom.current = focused instanceof HTMLElement && tail.current?.contains(focused) ? { element: focused, onEscape } : null;
     setMore(false);
   }, []);
 
@@ -432,9 +432,9 @@ function HeadLine({ title, facts, meta, actions }: { title: ReactNode; facts: Re
     const previous = returnFocusFrom.current;
     returnFocusFrom.current = null;
     const button = trigger.current;
-    if (!previous || !button?.getClientRects().length || previous.getClientRects().length) return;
+    if (!previous || !button?.getClientRects().length || (!previous.onEscape && previous.element.getClientRects().length)) return;
     const doc = button.ownerDocument;
-    if ((doc.activeElement === previous || doc.activeElement === doc.body) && !doc.querySelector('dialog[open]')) {
+    if ((doc.activeElement === previous.element || doc.activeElement === doc.body) && !doc.querySelector('dialog[open]')) {
       button.focus({ preventScroll: true });
     }
   }, [more]);
@@ -451,7 +451,7 @@ function HeadLine({ title, facts, meta, actions }: { title: ReactNode; facts: Re
       event.stopPropagation();
     }
     if (compactJobTab) trigger.current?.focus({ preventScroll: true });
-    closeMore();
+    closeMore(inMore);
   }, [more, closeMore]);
 
   useEffect(() => {

@@ -16,7 +16,7 @@ export type HelperSlot = { node: HTMLElement | null; setOpen: (open: boolean) =>
 
 export const HelperSlotContext = createContext<HelperSlot | null>(null);
 
-export function HelperPane({ open, title, onClose, children, rowKey, firstFigure }: {
+export function HelperPane({ open, title, onClose, children, rowKey, firstFigure, scrollFocusedEditor = false }: {
   open: boolean;
   /** The pane's header line: what it is showing, such as the line's name. */
   title: ReactNode;
@@ -24,6 +24,7 @@ export function HelperPane({ open, title, onClose, children, rowKey, firstFigure
   children: ReactNode;
   rowKey?: string;
   firstFigure?: string;
+  scrollFocusedEditor?: boolean;
 }) {
   const slot = useContext(HelperSlotContext);
   const setOpen = slot?.setOpen;
@@ -36,8 +37,8 @@ export function HelperPane({ open, title, onClose, children, rowKey, firstFigure
   useEffect(() => {
     const frame = node?.closest<HTMLElement>('.app-shell');
     if (!frame || !node || !open || !visible || !rowKey || !firstFigure) return;
-    if (typeof ResizeObserver !== 'undefined') return watchSheetOverlay(frame, node, rowKey, firstFigure);
-  }, [node, open, visible, rowKey, firstFigure]);
+    if (typeof ResizeObserver !== 'undefined') return watchSheetOverlay(frame, node, rowKey, firstFigure, scrollFocusedEditor);
+  }, [node, open, visible, rowKey, firstFigure, scrollFocusedEditor]);
   if (!open || !node) return null;
   return createPortal(<HelperContents title={title} onClose={onClose} visible={visible}>{children}</HelperContents>, node);
 }

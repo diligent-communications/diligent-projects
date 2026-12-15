@@ -352,6 +352,52 @@ test('review blocker: a same-valued return edit cannot claim another confirmatio
   assert.equal(Boolean(screen.container.querySelector('.schedule-save-check')), false);
 });
 
+test('a second click on the rendered Schedule switch reverses the intent without replaying the first', async (t) => {
+  const { fx, jobId, revision, screen, control } = await openReviewSchedule(t);
+  const toggle = control('.confirm-toggle[aria-label="Site layout and stakes: tentative"]');
+  const firstCount = Number(control('[data-nav="schedule"] .count').textContent);
+  const live = () => screen.container.querySelector('[data-schedule-count-live]')?.textContent;
+  const count = () => {
+    const badge = control<InstanceType<typeof window.HTMLElement>>('[data-nav="schedule"] .count');
+    return Number(badge.querySelector('.visually-hidden')?.textContent ?? badge.textContent);
+  };
+  const click = (detail: number) => toggle.dispatchEvent(new window.MouseEvent('click', { bubbles: true, detail }));
+  const release = fx.holdSave();
+  try {
+    await act(async () => {
+      toggle.focus();
+      click(1);
+      assert.equal(toggle.getAttribute('aria-checked'), 'false');
+      click(2);
+    });
+    assert.equal(toggle.getAttribute('aria-checked'), 'true');
+    assert.equal(count(), firstCount - 1);
+    assert.equal(live(), `${firstCount - 1} tasks need confirmation`);
+    assert.equal(fx.saveRequests.length, 1);
+    assert.equal(control<InstanceType<typeof window.HTMLElement>>('[data-status-item="schedule"]').dataset.saveState, 'sending');
+
+    await act(async () => { click(2); });
+    assert.equal(toggle.getAttribute('aria-checked'), 'false');
+    assert.equal(document.activeElement, toggle);
+    assert.equal(count(), firstCount);
+    assert.equal(live(), `${firstCount} tasks need confirmation`);
+    assert.equal(fx.saveRequests.length, 1, 'the reversal waits behind the in-flight write');
+
+  } finally {
+    await act(async () => release());
+  }
+  await settle();
+  const saved = fx.readSchedule(jobId)!;
+  assert.equal(saved.revision, revision + 2);
+  assert.equal(taskById(saved.document, 'site-layout').confirmed, false);
+  assert.equal(fx.saveRequests.length, 2);
+  assert.equal(new Set(fx.saveRequests).size, 2);
+  assert.equal((fx.storage.peek(jobId) as LocalSchedule).pending, null);
+  assert.equal(control<InstanceType<typeof window.HTMLElement>>('[data-status-item="schedule"]').dataset.saveState, 'synced');
+  assert.equal(count(), firstCount);
+  assert.equal(live(), `${firstCount} tasks need confirmation`);
+});
+
 for (const prompt of [false, true]) {
   test(`review blocker: an unapplied Follows ${prompt ? 'prompt' : 'selection'} suppresses save feedback`, async (t) => {
     const { fx, jobId, revision, screen, control, click, pickFollows } = await openReviewSchedule(t, true);

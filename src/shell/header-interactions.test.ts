@@ -92,7 +92,27 @@ test('More dismisses from a Job tab after its last action and respects an alread
   assert.equal(document.activeElement, more);
 });
 
-test('phone More returns focus only when its focused action disappears', async (t) => {
+test('compact More returns Escape focus even when the action stays visible in the header', async (t) => {
+  const { window, document } = await mountShell(t, false);
+  const more = document.querySelector<InstanceType<typeof window.HTMLButtonElement>>('button.view-more')!;
+  const tail = document.getElementById(more.getAttribute('aria-controls')!)!;
+  const action = tail.querySelector<InstanceType<typeof window.HTMLButtonElement>>('[data-head-primary]')!;
+  let activations = 0;
+  action.addEventListener('click', () => { activations++; });
+  await act(async () => {
+    more.closest('.view-head')!.setAttribute('data-compact', '');
+    more.focus();
+    more.click();
+    action.focus();
+  });
+  await act(async () => action.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })));
+  assert.equal(more.getAttribute('aria-expanded'), 'false');
+  assert.equal(action.getClientRects().length, 1);
+  assert.equal(document.activeElement?.getAttribute('aria-label'), 'More');
+  assert.equal(activations, 0);
+});
+
+test('phone More action dismissal and external or nested Escape preserve deliberate focus', async (t) => {
   const { window, document } = await mountShell(t, false, 390);
   const more = document.querySelector<InstanceType<typeof window.HTMLButtonElement>>('button.view-more')!;
   const tail = document.getElementById(more.getAttribute('aria-controls')!)!;
