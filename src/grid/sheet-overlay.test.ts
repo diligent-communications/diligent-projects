@@ -3,7 +3,7 @@ import test, { type TestContext } from 'node:test';
 import { Window } from 'happy-dom';
 import { watchSheetOverlay } from './sheet-overlay.ts';
 
-async function checkIntermediateOverlay(t: TestContext, scrollFocusedEditor: boolean) {
+function intermediateOverlay(t: TestContext, initialEditorTop: number) {
   const window = new Window({ settings: { enableJavaScriptEvaluation: false } });
   window.happyDOM.setViewport({ width: 1000, height: 900 });
   const { document } = window;
@@ -23,6 +23,7 @@ async function checkIntermediateOverlay(t: TestContext, scrollFocusedEditor: boo
   const frame = document.querySelector('div.app-shell')!;
   const pane = document.querySelector<InstanceType<typeof window.HTMLElement>>('aside.helper-pane')!;
   const page = document.querySelector('div.app-content')!;
+  const holder = document.querySelector('.tabulator-tableholder')!;
   const editor = document.querySelector('input')!;
   t.mock.method(frame, 'getBoundingClientRect', () => new window.DOMRect(0, 0, 1000, 876));
   t.mock.method(pane, 'getBoundingClientRect', () => {
@@ -30,32 +31,60 @@ async function checkIntermediateOverlay(t: TestContext, scrollFocusedEditor: boo
     const bottom = 900 - (Number.parseFloat(pane.style.getPropertyValue('--helper-editor-bottom')) || 24);
     return new window.DOMRect(580, top, 420, bottom - top);
   });
-  t.mock.method(editor, 'getBoundingClientRect', () => new window.DOMRect(700, 622 - page.scrollTop, 65, 28));
+  t.mock.method(editor, 'getBoundingClientRect', () => new window.DOMRect(700, initialEditorTop - page.scrollTop, 65, 28));
+  return { window, document, frame, pane, page, holder, editor };
+}
+
+test('Estimate protects an overlapping focused editor during scrolling', (t) => {
+  const { window, frame, pane, page, editor } = intermediateOverlay(t, 622);
   page.scrollTop = 72;
   editor.focus();
-  const stop = watchSheetOverlay(frame as unknown as HTMLElement, pane as unknown as HTMLElement, 'line', 'name', scrollFocusedEditor);
+  const stop = watchSheetOverlay(frame as unknown as HTMLElement, pane as unknown as HTMLElement, 'line', 'name', true);
   try {
     assert.equal(pane.style.getPropertyValue('--helper-editor-bottom'), '354px');
-    const scrollPage = (top: number) => {
-      page.scrollTop = top;
-      page.dispatchEvent(new window.Event('scroll', { bubbles: false }));
-      assert.equal(document.activeElement, editor);
-      assert.equal(page.scrollTop, top);
-      assert.equal(document.querySelector('.tabulator-tableholder')!.scrollLeft, 0);
-    };
-    // Moving farther away from the panel should not make it follow the editor.
-    scrollPage(42);
-    assert.equal(pane.style.getPropertyValue('--helper-editor-bottom'), '354px');
-    assert.equal(pane.style.getPropertyValue('--helper-editor-top'), '');
 
-    // A real intersection still needs clearance on either sheet.
-    scrollPage(144);
+    // As the editor moves farther away from the panel, the panel can stay put.
+    page.scrollTop = 42;
+    page.dispatchEvent(new window.Event('scroll'));
+    assert.equal(pane.style.getPropertyValue('--helper-editor-bottom'), '354px');
+
+    page.scrollTop = 144;
+    page.dispatchEvent(new window.Event('scroll'));
     assert.equal(pane.style.getPropertyValue('--helper-editor-bottom'), '426px');
     assert.ok(editor.getBoundingClientRect().top > pane.getBoundingClientRect().bottom);
   } finally {
     stop?.();
   }
   assert.equal(pane.style.getPropertyValue('--helper-editor-bottom'), '');
-}
-test('Estimate protects an overlapping focused editor during scrolling', async (t) => checkIntermediateOverlay(t, true));
-test('Draws scrolling leaves the intermediate helper in place', async (t) => checkIntermediateOverlay(t, false));
+  assert.equal(pane.style.getPropertyValue('--helper-editor-top'), '');
+});
+
+test('Draws keeps its Helper bounds when a focused amount crosses either edge', (t) => {
+  const { window, document, frame, pane, page, holder, editor } = intermediateOverlay(t, 910);
+  editor.value = '12.34';
+  editor.focus();
+  const stop = watchSheetOverlay(frame as unknown as HTMLElement, pane as unknown as HTMLElement, 'line', 'name');
+  const paneEdges = () => {
+    const { top, bottom } = pane.getBoundingClientRect();
+    return [top, bottom];
+  };
+  const intersectsPane = () => {
+    const { top, bottom } = editor.getBoundingClientRect();
+    return top < 876 && bottom > 68;
+  };
+  try {
+    assert.deepEqual(paneEdges(), [68, 876]);
+    for (const [scrollTop, intersects] of [[15, false], [75, true], [875, false], [75, true], [0, false]] as const) {
+      page.scrollTop = scrollTop;
+      page.dispatchEvent(new window.Event('scroll'));
+      assert.equal(intersectsPane(), intersects);
+      assert.deepEqual(paneEdges(), [68, 876], 'the Draws Helper stays below the header and above the footer');
+      assert.ok(document.activeElement === editor);
+      assert.equal(editor.value, '12.34');
+      assert.equal(page.scrollTop, scrollTop);
+      assert.equal(holder.scrollLeft, 0);
+    }
+  } finally {
+    stop?.();
+  }
+});

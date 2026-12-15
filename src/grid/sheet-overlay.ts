@@ -1,5 +1,5 @@
 /** Keep the active row exposed and keep a panel edge from showing half an amount. */
-export function watchSheetOverlay(frame: HTMLElement, pane: HTMLElement, rowKey: string, firstFigure: string, scrollFocusedEditor = false) {
+export function watchSheetOverlay(frame: HTMLElement, pane: HTMLElement, rowKey: string, firstFigure: string, keepFocusedEditorVisible = false) {
   const slot = frame.querySelector(`.cell-slot[data-row="${CSS.escape(rowKey)}"][data-column="${CSS.escape(firstFigure)}"]`);
   const holder = slot?.closest<HTMLElement>('.tabulator-tableholder');
   const page = holder?.closest<HTMLElement>('.app-content');
@@ -48,6 +48,7 @@ export function watchSheetOverlay(frame: HTMLElement, pane: HTMLElement, rowKey:
     pane.style.removeProperty('--helper-editor-bottom');
   };
   const keepEditorVisible = (scrollToCell = false) => {
+    if (!keepFocusedEditorVisible) return;
     if (!intermediate()) {
       clearEditorRoom();
       return;
@@ -71,7 +72,7 @@ export function watchSheetOverlay(frame: HTMLElement, pane: HTMLElement, rowKey:
     // Ordinary scrolling should leave an already clear editor and its helper where they are.
     if (focus.bottom <= panel.top || focus.top >= panel.bottom) return;
 
-    if (scrollToCell && scrollFocusedEditor) {
+    if (scrollToCell) {
       showFigure(cell, focusRoom);
       if (editor.getBoundingClientRect().right + focusRoom <= panel.left) {
         clearEditorRoom();
@@ -127,8 +128,10 @@ export function watchSheetOverlay(frame: HTMLElement, pane: HTMLElement, rowKey:
   size.observe(pane);
   size.observe(holder);
   holder.addEventListener('scroll', keepOverlayVisible);
-  page.addEventListener('scroll', keepOverlayVisible, { passive: true });
-  frame.addEventListener('scroll', keepOverlayVisible, { passive: true });
+  if (keepFocusedEditorVisible) {
+    page.addEventListener('scroll', keepOverlayVisible, { passive: true });
+    frame.addEventListener('scroll', keepOverlayVisible, { passive: true });
+  }
   holder.addEventListener('focusin', followFocus);
   reveal();
   return () => {
@@ -136,11 +139,13 @@ export function watchSheetOverlay(frame: HTMLElement, pane: HTMLElement, rowKey:
     rows.disconnect();
     size.disconnect();
     holder.removeEventListener('scroll', keepOverlayVisible);
-    page.removeEventListener('scroll', keepOverlayVisible);
-    frame.removeEventListener('scroll', keepOverlayVisible);
+    if (keepFocusedEditorVisible) {
+      page.removeEventListener('scroll', keepOverlayVisible);
+      frame.removeEventListener('scroll', keepOverlayVisible);
+      clearEditorRoom();
+    }
     holder.removeEventListener('focusin', followFocus);
     clear();
-    clearEditorRoom();
   };
 }
 /** A partially exposed money column is blank until scrolled fully into view. */
