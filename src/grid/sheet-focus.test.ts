@@ -12,7 +12,7 @@ class KeyEvent extends Event {
   declare readonly shiftKey: boolean;
 }
 
-function redrawFixture(value = '123', selection: readonly [number, number] = [1, 3]) {
+function redrawFixture(value = '123', selection: readonly [number, number] = [1, 3], onRemoved?: (box: HTMLElement) => void) {
   const body = { classList: { contains: () => false } };
   const doc = Object.assign(new EventTarget(), {
     body, activeElement: body, dialogOpen: false,
@@ -44,7 +44,7 @@ function redrawFixture(value = '123', selection: readonly [number, number] = [1,
     contains: (element: unknown) => element === box,
   });
   box.focus();
-  const focus = holdSheetFocus(root as unknown as HTMLElement, box as unknown as HTMLElement);
+  const focus = holdSheetFocus(root as unknown as HTMLElement, box as unknown as HTMLElement, onRemoved);
   const pressOnBody = (key: string, shiftKey = false, options: KeyboardEventInit = {}) => {
     const event = new KeyEvent('keydown', { key, shiftKey, ...options, cancelable: true });
     // The document capture listener sees the body target while the grid has detached the editor.
@@ -54,6 +54,20 @@ function redrawFixture(value = '123', selection: readonly [number, number] = [1,
   };
   return { box, body, doc, focus, pressOnBody };
 }
+
+test('a removed control hands focus to its fallback only when the user left no other target', () => {
+  for (const canceledBy of [null, 'pointerdown', 'focusin']) {
+    const removed: HTMLElement[] = [];
+    const { box, body, doc, focus } = redrawFixture('1', [0, 1], (control) => removed.push(control));
+    box.isConnected = false;
+    doc.activeElement = body;
+    if (canceledBy === 'focusin') doc.activeElement = { classList: { contains: () => false } };
+    if (canceledBy) doc.dispatchEvent(new Event(canceledBy));
+    focus.restore();
+    focus.restore();
+    assert.deepEqual(removed, canceledBy ? [] : [box]);
+  }
+});
 
 test('typing 25 across a pending render commits the whole amount on one Enter', async () => {
   const { box, body, doc, focus, pressOnBody } = redrawFixture('2', [1, 1]);

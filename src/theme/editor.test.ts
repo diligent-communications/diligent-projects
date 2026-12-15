@@ -77,6 +77,8 @@ test('rendered editor uses shared rows, closed value groups, accessible warnings
   const draft = changeColour(noisy, 'light', { value: 'header' }, '#fffffe').theme;
   const html = renderToStaticMarkup(createElement(ThemeEditorRows, { draft, form: 'light', rowVersion: 0, change: () => undefined }));
   assert.equal((html.match(/data-setting="seed-/g) ?? []).length, basicColours.length);
+  assert.match(html, /type="color"[^>]*aria-label="Window colour picker"/);
+  assert.match(html, /id="theme-seed-window-hex"[^>]*aria-label="Window colour hex value"/);
   assert.equal((html.match(/data-setting="value-/g) ?? []).length, 60);
   assert.equal((html.match(/<details class="settings-block theme-value-group"/g) ?? []).length, valueGroups.size);
   assert.doesNotMatch(html, /<details[^>]*\bopen=|\sstyle=|<script\b/);

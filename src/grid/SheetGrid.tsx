@@ -248,7 +248,7 @@ export function phoneRowAction(target: Element, sheet: HTMLElement): HTMLElement
   return row.querySelector<HTMLElement>('.cell-main > :is(a.row-title, button.row-open)');
 }
 
-export function SheetGrid({ table, view, label, columns, narrow, rows, rowNoun, empty, toolbarActions, onFocusRow, onEscape, onPressHeading }: {
+export function SheetGrid({ table, view, label, columns, narrow, rows, rowNoun, empty, toolbarActions, onFocusRow, onRowsRendered, onEscape, onPressHeading }: {
   table: string;
   /** The view's name, independent of the pinned grid's table. */
   view?: string;
@@ -264,6 +264,8 @@ export function SheetGrid({ table, view, label, columns, narrow, rows, rowNoun, 
   toolbarActions?: ReactNode;
   /** The row that has focus, or null once focus or a pointer goes outside both the sheet and the helper pane. */
   onFocusRow?: (row: string | null) => void;
+  /** A replacement row set is mounted and ready to receive focus. */
+  onRowsRendered?: () => void;
   /** Escape in a cell with nothing to put back. */
   onEscape?: (row: string) => void;
 }) {
@@ -289,8 +291,8 @@ export function SheetGrid({ table, view, label, columns, narrow, rows, rowNoun, 
   const heldFocus = useRef<ReturnType<typeof holdSheetFocus> | null>(null);
   const renderCount = useRef(0);
   useEffect(() => () => heldFocus.current?.cancel(), []);
-  const hooks = useRef({ onFocusRow, onEscape });
-  hooks.current = { onFocusRow, onEscape };
+  const hooks = useRef({ onFocusRow, onRowsRendered, onEscape });
+  hooks.current = { onFocusRow, onRowsRendered, onEscape };
 
   // One container per row and column, kept across redraws; those of rows that are gone are dropped.
   const container = (rowKey: string, columnKey: string) => {
@@ -584,6 +586,7 @@ export function SheetGrid({ table, view, label, columns, narrow, rows, rowNoun, 
           remeasure.current?.();
         }
         redrawing.current = false;
+        if (drawn === true) hooks.current.onRowsRendered?.();
         if (drawn !== true) {
           gridRef.current = null;
           try {

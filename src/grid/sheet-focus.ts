@@ -1,7 +1,7 @@
 import { heldEditorKey, isEditorMove, replayEditorKey, type EditorKey } from './editor-key.ts';
 
 /** Keep the focused editor and its keys while the grid moves its DOM nodes. */
-export function holdSheetFocus(root: HTMLElement, box: HTMLElement) {
+export function holdSheetFocus(root: HTMLElement, box: HTMLElement, onRemoved?: (box: HTMLElement) => void) {
   const doc = root.ownerDocument;
   const view = doc.defaultView;
   const input = view && box instanceof view.HTMLInputElement ? box : null;
@@ -46,7 +46,11 @@ export function holdSheetFocus(root: HTMLElement, box: HTMLElement) {
       if (!held) return;
       const replay = keys.splice(0);
       cancel();
-      if (!box.isConnected || !root.contains(box) || doc.querySelector('dialog[open]')) return;
+      if (doc.querySelector('dialog[open]')) return;
+      if (!box.isConnected || !root.contains(box)) {
+        if (isFocusGap(doc.activeElement)) onRemoved?.(box);
+        return;
+      }
       if (doc.activeElement !== box && isFocusGap(doc.activeElement)) {
         box.focus({ preventScroll: true });
         if (input && start != null && end != null) input.setSelectionRange(start, end, direction ?? undefined);

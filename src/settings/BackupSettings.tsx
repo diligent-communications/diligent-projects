@@ -1,23 +1,34 @@
 import { useState } from 'react';
 import { SettingsRow } from '../shell/SettingsRow.tsx';
+
+const connectionRetry = 'Check your connection to Projects, then select Download backup again.';
+
 function countText(count: string, name: string) {
   return count + ' ' + name + (count === '1' ? '' : 's');
 }
 
 export function BackupSettings() {
-  const [status, setStatus] = useState<{ detail: string; state: 'making' | 'saved' | 'failed' } | null>(null);
+  const [status, setStatus] = useState<{ detail: string; state: 'making' | 'started' | 'failed' } | null>(null);
 
   async function download() {
     setStatus({ detail: 'Making the backup…', state: 'making' });
     try {
-      const response = await fetch('/api/backup', { cache: 'no-store' });
+      const response = await fetch('/api/backup', { cache: 'no-store' }).catch((error: unknown) => {
+        if (!(error instanceof TypeError)) throw error;
+        throw new Error(connectionRetry);
+      });
       if (!response.ok) {
+        // Vite's local preview returns an empty plain-text 502 when its API listener is down.
+        if (response.status === 502 && response.headers.get('Content-Type') === 'text/plain'
+          && await response.clone().text().catch(() => null) === '') {
+          throw new Error(connectionRetry);
+        }
         const error = await response.json().catch(() => null) as { reason?: string } | null;
         throw new Error(error?.reason ?? 'The local API returned HTTP ' + response.status + '.');
       }
       const name = /filename="(projects-backup-\d{8}-\d{6}\.zip)"/.exec(response.headers.get('Content-Disposition') ?? '')?.[1];
       if (!name) throw new Error('The local API did not return a backup ZIP.');
-      const blob = await response.blob();
+      const blob = await response.blob().catch(() => { throw new Error(connectionRetry); });
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
@@ -27,7 +38,7 @@ export function BackupSettings() {
       const jobs = countText(response.headers.get('x-projects-backup-jobs') ?? '0', 'job');
       const files = countText(response.headers.get('x-projects-backup-files') ?? '0', 'file');
       const size = (blob.size / 1_000_000).toFixed(1) + ' MB';
-      setStatus({ detail: 'Backup saved: ' + jobs + ', ' + files + ', ' + size, state: 'saved' });
+      setStatus({ detail: `Backup download started (${jobs}, ${files}, ${size}).`, state: 'started' });
     } catch (error) {
       const detail = error instanceof Error ? error.message : 'The local API did not answer.';
       setStatus({ detail: 'Backup failed: ' + detail, state: 'failed' });

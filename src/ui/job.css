@@ -737,7 +737,17 @@
 
 .estimate-percent-fact .button { min-height: 0; padding-block: 0; }
 .estimate-percent-fact input { width: 7ch; padding-inline: var(--base-size-4); }
-.estimate-percent-fact .cell-message { white-space: normal; }
+.estimate-percent-error {
+  max-width: 24ch;
+  white-space: normal;
+}
+
+.estimate-percent-error .cell-message {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0 var(--base-size-4);
+}
 
 .estimate-tax-cell { justify-content: center; }
 .estimate-head-figures {
@@ -753,8 +763,6 @@
 }
 
 @media (min-width: 601px) and (max-width: 1599px) {
-  .app-shell[data-helper="open"] .estimate-item-count { display: none; }
-
   .app-shell[data-helper="open"] .estimate-head-figures > span {
     line-height: 1.1;
   }
@@ -764,11 +772,6 @@
   }
 }
 
-@media (min-width: 601px) and (max-width: 1359px) {
-  .app-shell[data-helper="open"] .view-meta:has(.estimate-head-figures) > span:first-child {
-    display: none;
-  }
-}
 .estimate-tax-tick { margin: 0; }
 .estimate-tax-item {
   display: grid;
@@ -1001,43 +1004,10 @@
   border: var(--borderWidth-thin) solid var(--theme-border);
 }
 
-/* With the Draw Helper open, the job reference yields room to the picker and pricing. */
-@media (min-width: 601px) {
-  .view-meta:has(> [data-draws-pricing]) > span:first-child,
-  .view-meta:has(> [data-draws-pricing]) > .view-select {
-    flex: 0 1 auto;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .view-meta:has(> [data-draws-pricing]) > span:first-child {
-    flex-shrink: 3;
-  }
-}
-
 .dialog-actions {
   display: flex;
   justify-content: flex-end;
   gap: var(--base-size-8);
-}
-
-@media (min-width: 601px) {
-  .view-head:has(.estimate-head-figures) .view-job-heading {
-    flex: 0 1 auto;
-  }
-
-  .view-head:has(.estimate-head-figures) .view-job-identity > :first-child {
-    flex: 0 1 auto;
-    min-width: 0;
-    overflow: hidden;
-    white-space: nowrap;
-    text-overflow: ellipsis;
-  }
-
-  .view-head:has(.estimate-head-figures) .view-meta {
-    flex: 0 0 auto;
-  }
 }
 
 .helper-head h2:has(.estimate-helper-title) {

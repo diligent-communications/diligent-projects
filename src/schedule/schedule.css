@@ -156,6 +156,52 @@
   transform: translateX(var(--base-size-12));
 }
 
+.job-tab .schedule-confirmation-count,
+.filter-toggle .count {
+  min-width: calc(2ch + 2 * var(--base-size-6));
+}
+
+.schedule-count-digit {
+  display: inline-block;
+}
+
+.status-dot:has(.schedule-save-check) {
+  position: relative;
+  background: transparent;
+}
+
+.schedule-save-check {
+  position: absolute;
+  inset: -3px;
+  width: var(--base-size-12);
+  height: var(--base-size-12);
+  color: var(--theme-success-text);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .schedule-count-digit {
+    animation: schedule-count-change 140ms ease-out;
+  }
+
+  .schedule-save-check {
+    animation: schedule-save-confirmed 180ms ease-out;
+  }
+
+  @keyframes schedule-count-change {
+    from { opacity: 0.65; transform: translateY(2px); }
+  }
+
+  @keyframes schedule-save-confirmed {
+    from { opacity: 0.35; transform: scale(0.8); }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .confirm-thumb {
+    transition: none;
+  }
+}
+
 /* Add task, under the sheet. */
 .sheet-footer {
   padding: var(--base-size-8) 0;

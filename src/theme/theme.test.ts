@@ -226,9 +226,20 @@ test('all retained colours resolve to the before values, even with the opposite 
     assert.equal(after[key], undefined, key);
     delete before[key];
   }
+  // The Schedule receipt check briefly takes the place of the synced status dot.
+  before['schedule/schedule.css | .status-dot:has(.schedule-save-check) | background'] = [['transparent', 'transparent']];
+  before['schedule/schedule.css | .schedule-save-check | color'] = [['#1a7f37', '#3fb950']];
   const jobScreen = 'design/ui.css | @media (min-width: 601px) | .view-job-screen | ';
   before[jobScreen + 'border-inline-start'] = [['0.0625rem solid #d1d9e0', '0.0625rem solid #3d444d']];
   before[jobScreen + 'color'] = [['#59636e', '#9198a1']];
+  // The same disclosure can open in a constrained desktop header as well as on a phone.
+  for (const property of ['border-top', 'background', 'box-shadow']) {
+    const phone = `design/ui.css | @media (max-width: 600px) | .view-tail[data-open] | ${property}`;
+    const disclosure = `design/ui.css | .view-head:not([data-measuring]) .view-tail[data-open] | ${property}`;
+    assert.ok(before[phone], phone);
+    before[disclosure] = before[phone]!;
+    delete before[phone];
+  }
   const inactiveAmount = 'billing/billing.css | .draft-lines .draft-amount:has(.draft-amount-text):not(:focus-within) .cell-edit input | color';
   before[inactiveAmount] = [['transparent', 'transparent']];
   // The pricing columns put Unit price in the right-hand cell that carries the same narrow-layout divider.

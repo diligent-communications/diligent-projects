@@ -895,7 +895,8 @@ function JobWorkspace({ jobId, route, jobCount, jobStage, jobContractStage, init
   } : null) : workingDraft;
   const estimateActions = onEstimate ? (
     <>
-      <button type="button" className="button" onClick={() => { window.location.hash = jobHref(jobId, 'preview'); }} disabled={!amountLocked && !canPinPreview(record, unsavedEdit)}>Preview</button>
+      <button type="button" className="button" data-head-primary={estimateLock && !amountLocked ? undefined : 'phone'}
+        onClick={() => { window.location.hash = jobHref(jobId, 'preview'); }} disabled={!amountLocked && !canPinPreview(record, unsavedEdit)}>Preview</button>
       {estimateLock && !amountLocked ? (
         <AcceptEstimateAction
           jobId={jobId}

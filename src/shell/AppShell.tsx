@@ -5,7 +5,7 @@
  * A screen that names itself (Billing) fills the header line through `ViewHead`; inside a job the header line is a
  * way back to Jobs and the job's name, with the screen's actions at the right.
  */
-import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { settingsHref, type SettingsAvailability } from '../settings/sections.ts';
 import { HelperContents, HelperSlotContext } from './HelperPane.tsx';
@@ -13,7 +13,7 @@ import { Icon } from './icons.tsx';
 import { navModel, type JobStage, type NavEntry } from './nav.ts';
 import { HELPER_MIN, SIDEBAR_MAX, SIDEBAR_RAIL, dragPanel, helperMax, helperWidth, loadShellLayout, movePanel, resetPanel, resizeArrow, saveShellLayout, sidebarWidth, writePanelWidths, type ShellLayout } from './resize.ts';
 import type { Route } from './routes.ts';
-import { hostedSessionStatus, phoneFooterItems, removeStatusItem, setStatusItem, useStatusItems, useTabCounts, type StatusItem } from './status.ts';
+import { clearTabCountMotion, hostedSessionStatus, phoneFooterItems, removeStatusItem, setStatusItem, tabCountMotion, useStatusItems, useTabCounts, type StatusItem } from './status.ts';
 import { useHostedRuntimeStatus, useHostedSessionActions } from '../ui/HostedAuthGate.tsx';
 
 const HeadSlot = createContext<HTMLElement | null>(null);
@@ -43,6 +43,25 @@ export function AppShell({ route, jobId, customer, stage, jobCount, title, meta,
   settings?: SettingsAvailability & { backHref?: string; sectionBack?: { label: string; href: string } };
 }) {
   const counts = useTabCounts();
+  const scheduleCountKey = `schedule:${jobId}`;
+  const countMotion = route.name === 'schedule' ? tabCountMotion(scheduleCountKey) : undefined;
+  useLayoutEffect(() => {
+    if (!countMotion) return;
+    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const retire = () => clearTabCountMotion(scheduleCountKey, countMotion);
+    if (reduced.matches) {
+      retire();
+      return;
+    }
+    const onPreference = (event: MediaQueryListEvent) => { if (event.matches) retire(); };
+    reduced.addEventListener('change', onPreference);
+    // Clear the presentation state even if CSS never dispatches an animation event.
+    const timeout = window.setTimeout(retire, 140);
+    return () => {
+      reduced.removeEventListener('change', onPreference);
+      window.clearTimeout(timeout);
+    };
+  }, [countMotion, scheduleCountKey]);
   const hostedRuntime = useHostedRuntimeStatus();
   const hostedActions = useHostedSessionActions();
   useEffect(() => {
@@ -86,6 +105,26 @@ export function AppShell({ route, jobId, customer, stage, jobCount, title, meta,
     observer.observe(body);
     return () => observer.disconnect();
   }, [layout, viewport]);
+  const helperBelowChrome = paneOpen && viewport > 600 && viewport < 1200;
+  const topNavigation = viewport < 1000;
+  useLayoutEffect(() => {
+    const shell = frame.current;
+    if (!shell || !helperBelowChrome) return;
+    const chrome = [...shell.querySelectorAll(`${topNavigation ? '.bar, ' : ''}.app-main > :is(.view-head, .job-tabs)`)];
+    const measure = () => {
+      const bottom = Math.max(0, ...chrome.map((part) => part.getBoundingClientRect().bottom));
+      shell.style.setProperty('--helper-chrome-bottom', `${Math.ceil(bottom)}px`);
+    };
+    measure();
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure);
+    for (const part of chrome) observer?.observe(part);
+    shell.addEventListener('scroll', measure, { passive: true });
+    return () => {
+      shell.removeEventListener('scroll', measure);
+      observer?.disconnect();
+      shell.style.removeProperty('--helper-chrome-bottom');
+    };
+  }, [helperBelowChrome, topNavigation, route, showJobTabs]);
   useEffect(() => {
     const resize = () => setViewport(window.innerWidth);
     window.addEventListener('resize', resize);
@@ -160,9 +199,11 @@ export function AppShell({ route, jobId, customer, stage, jobCount, title, meta,
     );
   }
   const jobTabs = showJobTabs ? nav.jobTabs : null;
+  const invoiceHead = route.name === 'billing' && route.view.name === 'invoice';
+  const fitHead = Boolean(jobTabs || invoiceHead);
   const back = jobTabs ? (
     <a className="back" href="#/"><Icon name="back" /><span>Jobs</span></a>
-  ) : route.name === 'billing' && route.view.name === 'invoice' ? (
+  ) : invoiceHead ? (
     <a className="back" href="#/billing"><Icon name="back" /><span>Invoices</span></a>
   ) : null;
   const jobFacts = jobTabs ? (
@@ -218,19 +259,23 @@ export function AppShell({ route, jobId, customer, stage, jobCount, title, meta,
                 {actions}
               </header>
             ) : title === null ? (
-              <header className="view-head">
+              <header className="view-head" data-fit-header={fitHead || undefined}>
                 {back}
                 <div className="view-head-slot" ref={setSlot} />
               </header>
             ) : (
-              <header className="view-head">
+              <header className="view-head" data-fit-header={fitHead || undefined}>
                 {back}
                 <HeadLine title={title} facts={jobFacts} meta={meta} actions={actions} />
               </header>
             )}
             {jobTabs ? (
               <nav className="job-tabs" aria-label="Job">
-                {jobTabs.map((entry) => <NavLink key={entry.key} entry={entry} className="job-tab" />)}
+                {jobTabs.map((entry) => {
+                  const scheduleCount = route.name === 'schedule' && entry.key === 'schedule';
+                  return <NavLink key={entry.key} entry={entry} className="job-tab" scheduleCount={scheduleCount}
+                    motionFrom={scheduleCount ? countMotion?.from : undefined} />;
+                })}
               </nav>
             ) : null}
             <div className="app-content" ref={content}>
@@ -267,12 +312,21 @@ export function AppShell({ route, jobId, customer, stage, jobCount, title, meta,
   );
 }
 
-function NavLink({ entry, className, rail = false }: { entry: NavEntry; className: string; rail?: boolean }) {
+function NavLink({ entry, className, rail = false, scheduleCount = false, motionFrom }: { entry: NavEntry; className: string; rail?: boolean; scheduleCount?: boolean; motionFrom?: number }) {
+  const count = entry.count?.toString();
+  const oldCount = motionFrom?.toString();
+  let unchanged = 0;
+  while (count && oldCount?.length === count.length && count[unchanged] !== undefined && count[unchanged] === oldCount[unchanged]) unchanged += 1;
   const inner = (
     <>
       <Icon name={entry.icon} />
       <span className="nav-name">{entry.label}</span>
-      {entry.count != null ? <span className="count">{entry.count}</span> : null}
+      {count !== undefined ? <span className={scheduleCount ? 'count schedule-confirmation-count' : 'count'}>{oldCount === undefined ? count : (
+        <>
+          <span className="visually-hidden">{count}</span>
+          <span aria-hidden="true">{count.slice(0, unchanged)}<span key={count} className="schedule-count-digit">{count.slice(unchanged)}</span></span>
+        </>
+      )}</span> : null}
       {className.startsWith('nav-link') ? <span className="sidebar-tooltip" aria-hidden="true">{entry.label}</span> : null}
     </>
   );
@@ -295,37 +349,134 @@ export function ViewHead({ title, meta, actions }: { title: ReactNode; meta?: Re
 }
 
 /**
- * The one header line every screen draws: the job's identity where present, followed by the screen name and facts,
- * then its actions at the right. On a phone it stays one line: the name and the screen's main action, with the facts
- * and the other actions under More, which opens them from the foot of the screen.
+ * Keep one instance of each fact and action so a resize can move a live editor or picker into More.
  */
 function HeadLine({ title, facts, meta, actions }: { title: ReactNode; facts: ReactNode; meta?: ReactNode; actions?: ReactNode }) {
   const [more, setMore] = useState(false);
-  useEffect(() => {
-    if (!more) return undefined;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setMore(false);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const tail = useRef<HTMLDivElement>(null);
+  const pendingFocus = useRef<HTMLElement>(null);
+  const returnFocusFrom = useRef<HTMLElement | null>(null);
+  const tailId = useId();
+
+  useLayoutEffect(() => {
+    const head = heading.current?.closest<HTMLElement>('.view-head');
+    if (!head || typeof ResizeObserver === 'undefined') return;
+    const phone = window.matchMedia('(max-width: 600px)');
+    let wasPhone = phone.matches;
+    const fit = () => {
+      if (!head.isConnected) return;
+      if (!head.hasAttribute('data-fit-header')) {
+        if (!phone.matches) setMore(false);
+        head.removeAttribute('data-compact');
+        return;
+      }
+      const active = head.ownerDocument.activeElement;
+      const hadFocus = active instanceof HTMLElement && tail.current?.contains(active);
+      const wasCompact = head.hasAttribute('data-compact');
+      const available = head.clientWidth;
+      // Moving focus out of the grid can close its helper and make the header wider during a More interaction.
+      const usingMore = wasCompact && (tail.current?.hasAttribute('data-open') || active === trigger.current);
+
+      // Read the width of the full row with the incumbent spacing and the current labels, then restore its layout.
+      head.setAttribute('data-measuring', '');
+      const compact = !phone.matches && (usingMore || head.scrollWidth > available);
+      head.removeAttribute('data-measuring');
+      if (compact) head.dataset.compact = available >= 650 ? 'roomy' : '';
+      else head.removeAttribute('data-compact');
+
+      const movedIntoMore = (phone.matches && !wasPhone) || (compact && !wasCompact);
+      const leftMoreLayout = !phone.matches && !compact && (wasPhone || wasCompact);
+      wasPhone = phone.matches;
+      if (movedIntoMore && hadFocus && !active.getClientRects().length) {
+        pendingFocus.current = active;
+        setMore(true);
+      } else if (leftMoreLayout) {
+        setMore(false);
+        if (active === trigger.current) heading.current?.focus({ preventScroll: true });
+      }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    fit();
+    const size = new ResizeObserver(fit);
+    size.observe(head);
+    const content = new MutationObserver(fit);
+    content.observe(head, { childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ['data-fit-header', 'data-open'] });
+    const leftMore = (event: FocusEvent) => {
+      if (event.target === trigger.current) queueMicrotask(fit);
+    };
+    head.addEventListener('focusout', leftMore);
+    phone.addEventListener('change', fit);
+    return () => {
+      size.disconnect();
+      content.disconnect();
+      head.removeEventListener('focusout', leftMore);
+      phone.removeEventListener('change', fit);
+      head.removeAttribute('data-compact');
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    if (more) pendingFocus.current?.focus({ preventScroll: true });
+    pendingFocus.current = null;
   }, [more]);
-  // Pressing an action in the opened sheet does it and closes the sheet; a picker stays open until it is left.
+
+  const closeMore = useCallback(() => {
+    const focused = tail.current?.ownerDocument.activeElement;
+    returnFocusFrom.current = focused instanceof HTMLElement && tail.current?.contains(focused) ? focused : null;
+    setMore(false);
+  }, []);
+
+  useLayoutEffect(() => {
+    if (more) return;
+    const previous = returnFocusFrom.current;
+    returnFocusFrom.current = null;
+    const button = trigger.current;
+    if (!previous || !button?.getClientRects().length || previous.getClientRects().length) return;
+    const doc = button.ownerDocument;
+    if ((doc.activeElement === previous || doc.activeElement === doc.body) && !doc.querySelector('dialog[open]')) {
+      button.focus({ preventScroll: true });
+    }
+  }, [more]);
+
+  const closeOnEscape = useCallback((event: KeyboardEvent | ReactKeyboardEvent<HTMLElement>) => {
+    if (!more || event.key !== 'Escape' || event.defaultPrevented || tail.current?.ownerDocument.querySelector('dialog[open]')) return;
+    const target = event.target;
+    const inMore = target instanceof Node && (target === trigger.current || tail.current?.contains(target));
+    // The compact desktop disclosure also owns Escape from the adjacent Job tabs.
+    const compactJobTab = target instanceof Element && target.matches('.job-tabs .job-tab')
+      && trigger.current?.closest('.view-head')?.hasAttribute('data-compact');
+    if (inMore || compactJobTab) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+    if (compactJobTab) trigger.current?.focus({ preventScroll: true });
+    closeMore();
+  }, [more, closeMore]);
+
+  useEffect(() => {
+    if (!more) return;
+    window.addEventListener('keydown', closeOnEscape);
+    return () => window.removeEventListener('keydown', closeOnEscape);
+  }, [more, closeOnEscape]);
+
   const closeAfterAction = (event: MouseEvent<HTMLDivElement>) => {
-    if (more && event.target instanceof Element && event.target.closest('button')) setMore(false);
+    if (!more || !(event.target instanceof Element) || event.target.closest('dialog') || !event.target.closest('button')) return;
+    closeMore();
   };
   const hasTail = Boolean(facts || meta || actions);
   return (
     <>
-      <h1 className={facts ? 'view-job-heading' : undefined}>
+      <h1 className={facts ? 'view-job-heading' : undefined} ref={heading} tabIndex={-1}>
         {facts ? <span className="view-job-identity">{facts}</span> : null}
         {facts ? <span className="view-job-screen">{title}</span> : title}
       </h1>
       {hasTail ? (
         <>
-          <button type="button" className="button button-plain view-more" aria-expanded={more} aria-label="More" onClick={() => setMore((open) => !open)}>
+          <button type="button" className="button button-plain view-more" ref={trigger} aria-controls={tailId} aria-expanded={more} aria-label="More" onKeyDown={closeOnEscape} onClick={() => more ? closeMore() : setMore(true)}>
             <Icon name="more" />
           </button>
-          <div className="view-tail" data-open={more || undefined} onClick={closeAfterAction}>
+          <div className="view-tail" id={tailId} ref={tail} data-open={more || undefined} onKeyDown={closeOnEscape} onClick={closeAfterAction}>
             {facts || meta ? <div className="view-meta">{facts ? <span className="view-job-mobile">{facts}</span> : null}{meta}</div> : null}
             {actions ? <div className="view-actions">{actions}</div> : null}
           </div>
@@ -426,7 +577,13 @@ export function StatusBar({ phone }: { phone: boolean }) {
 function StatusLabel({ item }: { item: StatusItem }) {
   return (
     <>
-      <span className="status-dot" aria-hidden="true" />
+      <span className="status-dot" aria-hidden="true">
+        {item.scheduleReceiptId && (
+          <svg key={item.scheduleReceiptId} className="schedule-save-check" viewBox="0 0 12 12">
+            <path d="m2 6 2.5 2.5L10 3" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+        )}
+      </span>
       <span className="status-name">{item.name}</span>
       <span className="status-short">{item.short}</span>
     </>

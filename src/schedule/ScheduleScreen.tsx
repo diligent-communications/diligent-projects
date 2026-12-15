@@ -12,13 +12,14 @@ import { displayDate } from '../ui/display-date.ts';
  *   foot of the screen with Start first, then every other field of the line.
  * - Rows are not tinted: nearly every row would be. The toggle and its word carry the tone.
  */
-import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode, type Ref } from 'react';
 import { dependencyText, needsConfirmation, predecessorOptionLabel, scheduleSummary, type ScheduleEdit } from './engine';
 import { ScheduleError, type IsoDate, type ScheduleDocument, type ScheduleTask } from './model';
 import { ScheduleCalendar } from './ScheduleCalendar';
 import { cellCommit, reselectAfterEdit, savedCellText, scheduleColumns, scheduleNarrow, schedulePhoneDetails, scheduleSheetRows, taskIdOfKey, taskKey, typedColumns, typedOver, type TypedCell, type TypedColumn } from './schedule-sheet';
 import { CellInput, CellMessage, useCellSelection } from '../grid/cells';
 import { SheetGrid, useNarrowScreen, type SheetRow } from '../grid/SheetGrid';
+import { holdSheetFocus } from '../grid/sheet-focus';
 import { ViewHead } from '../shell/AppShell';
 import { HelperPane } from '../shell/HelperPane';
 import { usePendingSheetEdit } from '../shell/status';
@@ -50,6 +51,15 @@ type View = 'sheet' | 'calendar';
 /** Apply one edit. Returns the refusal message, or null when it was applied. */
 type TryEdit = (edit: ScheduleEdit) => string | null;
 const FieldRefusal = createContext<((id: string, error: string) => void) | undefined>(undefined);
+const TaskPanePending = createContext<(() => () => void) | undefined>(undefined);
+
+function useHelperPending(pending: boolean) {
+  usePendingSheetEdit('schedule', pending);
+  const track = useContext(TaskPanePending);
+  useLayoutEffect(() => {
+    if (pending) return track?.();
+  }, [pending, track]);
+}
 
 /**
  * A field that keeps typed text until Enter or leaving the field, so a half-typed value never edits the schedule.
@@ -86,7 +96,7 @@ function CommitField<T>({
 }) {
   const [text, setText] = useState(value);
   const [error, setError] = useState('');
-  usePendingSheetEdit('schedule', text !== value || error !== '');
+  useHelperPending(text !== value || error !== '');
   const errorId = useId();
   const reportRefusal = useContext(FieldRefusal);
   useEffect(() => {
@@ -179,7 +189,7 @@ function CommitField<T>({
 const dateLabel = (value: string) => (value ? displayDate(value) : 'no date');
 
 /** The row's primary control: a large switch whose colour and word carry the tone (green confirmed, yellow tentative). */
-function ConfirmToggle({ task, onEdit }: { task: ScheduleTask; onEdit: (edit: ScheduleEdit) => void }) {
+function ConfirmToggle({ task, onConfirm }: { task: ScheduleTask; onConfirm: (source: HTMLButtonElement) => void }) {
   const undated = task.start === null;
   const tone = undated ? 'tone-gray' : task.confirmed ? 'tone-green' : 'tone-yellow';
   return (
@@ -191,7 +201,10 @@ function ConfirmToggle({ task, onEdit }: { task: ScheduleTask; onEdit: (edit: Sc
       title={undated ? 'Give the task a date before confirming it' : task.confirmed ? 'Mark tentative' : `Mark confirmed for ${displayDate(task.start)}`}
       disabled={undated}
       className={`confirm-toggle ${tone}${task.confirmed ? ' is-on' : ''}`}
-      onClick={() => onEdit({ kind: 'setConfirmed', taskId: task.taskId, confirmed: !task.confirmed })}
+      onKeyDown={(event) => {
+        if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
+      }}
+      onClick={(event) => { if (event.detail <= 1) onConfirm(event.currentTarget); }}
     >
       <span className="confirm-track" aria-hidden="true"><span className="confirm-thumb" /></span>
       <span className="confirm-text">{undated ? 'No date' : task.confirmed ? 'Confirmed' : 'Tentative'}</span>
@@ -202,6 +215,7 @@ function ConfirmToggle({ task, onEdit }: { task: ScheduleTask; onEdit: (edit: Sc
 /** Pin keeps the current start as a firm date. Unpin says what will move before it does anything. */
 function PinControl({ schedule, task, onEdit }: { schedule: ScheduleDocument; task: ScheduleTask; onEdit: (edit: ScheduleEdit) => void }) {
   const [asking, setAsking] = useState<string | null>(null);
+  useHelperPending(asking !== null);
   if (task.scheduleMode === 'pinned') {
     const release = () => onEdit({ kind: 'setScheduleMode', taskId: task.taskId, scheduleMode: 'dependency' });
     return (
@@ -209,7 +223,7 @@ function PinControl({ schedule, task, onEdit }: { schedule: ScheduleDocument; ta
         <span className="pin-state">Pinned to {displayDate(task.pinnedStart)}</span>
         {asking ? (
           <span className="inline-confirm" role="group" aria-label={`Unpin ${task.name}?`}>
-            <span>{asking}</span>
+            <span>{unpinEffect(schedule, task.taskId)?.text ?? asking}</span>
             <button type="button" className="button" onClick={() => { setAsking(null); release(); }}>Unpin</button>
             <button type="button" className="button button-plain" onClick={() => setAsking(null)}>Keep pin</button>
           </span>
@@ -249,6 +263,7 @@ function PinControl({ schedule, task, onEdit }: { schedule: ScheduleDocument; ta
 
 function RemoveControl({ task, onEdit }: { task: ScheduleTask; onEdit: (edit: ScheduleEdit) => void }) {
   const [asking, setAsking] = useState(false);
+  useHelperPending(asking);
   if (!asking) {
     return (
       <button type="button" className="button" aria-label={`Remove ${task.name}`} onClick={() => setAsking(true)}>
@@ -281,6 +296,7 @@ function LinkControl({ schedule, task, options, rowEdit }: { schedule: ScheduleD
   const lag = draftLag(draft, task.lagDays);
   const pending = linkPending(draft, saved, task.lagDays);
   const [error, setError] = useState('');
+  useHelperPending(pending || prompt !== null || error !== '');
   const wrap = useRef<HTMLSpanElement>(null);
   const errorId = useId();
   useEffect(() => {
@@ -315,6 +331,15 @@ function LinkControl({ schedule, task, options, rowEdit }: { schedule: ScheduleD
     setError('');
   };
   const chosen = options.find((option) => option.taskId === choice);
+  let promptText = prompt?.text;
+  if (prompt) {
+    // A confirmation may change what applying the waiting link will do.
+    try {
+      promptText = linkEffect(schedule, task.taskId, lagPredecessor(draft), lag).prompt ?? promptText;
+    } catch (failure) {
+      if (!(failure instanceof ScheduleError)) throw failure;
+    }
+  }
   return (
     <span className="after-fields" ref={wrap}>
       <span className="helper-field"><span>Follows</span><select
@@ -367,7 +392,7 @@ function LinkControl({ schedule, task, options, rowEdit }: { schedule: ScheduleD
       )}
       {prompt && (
         <span className="inline-confirm link-confirm" role="group" aria-label={`Change what ${task.name} follows?`}>
-          <span>{prompt.text}</span>
+          <span>{promptText}</span>
           <button
             type="button"
             className="button button-main"
@@ -393,7 +418,7 @@ function LinkControl({ schedule, task, options, rowEdit }: { schedule: ScheduleD
  * other field of the line; at every width, what the task follows and its lag, Pin and Unpin, and Remove, each with
  * its "this will move" prompt. A refusal shows here, beside the control that caused it.
  */
-function TaskPane({ schedule, task, tryEdit, phone }: { schedule: ScheduleDocument; task: ScheduleTask; tryEdit: TryEdit; phone: boolean }) {
+function TaskPane({ schedule, task, tryEdit, phone, paneRef }: { schedule: ScheduleDocument; task: ScheduleTask; tryEdit: TryEdit; phone: boolean; paneRef: Ref<HTMLDivElement> }) {
   const options = schedule.tasks.filter((candidate) => candidate.taskId !== task.taskId);
   const [paneError, setPaneError] = useState('');
   const paneEdit: TryEdit = (change) => {
@@ -403,7 +428,7 @@ function TaskPane({ schedule, task, tryEdit, phone }: { schedule: ScheduleDocume
   };
   const onEdit = (change: ScheduleEdit) => void paneEdit(change);
   return (
-    <div className="schedule-pane" data-task-pane={task.taskId}>
+    <div ref={paneRef} className="schedule-pane" data-task-pane={task.taskId}>
       {phone ? (
         <div className="pane-fields">
           <span className="helper-field pane-start">
@@ -555,6 +580,7 @@ function AddTask({ schedule, tryEdit }: { schedule: ScheduleDocument; tryEdit: T
 /** Job start: commits a full date on Enter or leaving the field. Clearing is a separate, explicit action. */
 function JobStart({ schedule, tryEdit }: { schedule: ScheduleDocument; tryEdit: TryEdit }) {
   const [asking, setAsking] = useState(false);
+  usePendingSheetEdit('schedule', asking);
   // Only tasks that actually lose their date: pinned tasks and the tasks behind them keep theirs.
   const effect = asking ? clearAnchorEffect(schedule) : null;
   const affected = effect?.undated ?? 0;
@@ -652,6 +678,30 @@ export function ScheduleScreen({
   // The task whose row has focus (a wide screen's pane follows it), and on a phone the task opened by a tap.
   const [focusedId, setFocusedId] = useState<string | null>(null);
   const [openedId, setOpenedId] = useState<string | null>(null);
+  const [retainedPaneId, setRetainedPaneId] = useState<string | null>(null);
+  const [pendingHelperEdits, setPendingHelperEdits] = useState(0);
+  const taskPaneRef = useRef<HTMLDivElement>(null);
+  const automaticFocus = useRef<HTMLElement | null>(null);
+  const trackTaskPanePending = useCallback(() => {
+    setPendingHelperEdits((pending) => pending + 1);
+    return () => setPendingHelperEdits((pending) => pending - 1);
+  }, []);
+  useLayoutEffect(() => {
+    if (pendingHelperEdits || !retainedPaneId) return;
+    const pane = taskPaneRef.current;
+    const helper = pane?.closest('.helper-pane') ?? pane;
+    if (!helper || !helper.contains(helper.ownerDocument.activeElement)) {
+      setRetainedPaneId(null);
+      return;
+    }
+    // A picker can clear the last pending change while it still has focus.
+    const doc = helper.ownerDocument;
+    const release = (event: FocusEvent) => {
+      if (event.target instanceof Node && !helper.contains(event.target)) setRetainedPaneId(null);
+    };
+    doc.addEventListener('focusin', release);
+    return () => doc.removeEventListener('focusin', release);
+  }, [pendingHelperEdits, retainedPaneId]);
   // Escape or Close shut the pane on this task; it opens again when another task takes focus.
   const [dismissedId, setDismissedId] = useState<string | null>(null);
   // The job start, opened in the pane from the header line.
@@ -659,6 +709,9 @@ export function ScheduleScreen({
   const [typed, setTyped] = useState<Typed>({});
   // Refusals of the row's own buttons (Confirmed, Done), shown on that row.
   const [rowErrors, setRowErrors] = useState<Record<string, string>>({});
+  const filterRef = useRef<HTMLButtonElement>(null);
+  const disappearingSwitch = useRef<{ source: HTMLButtonElement; focus: ReturnType<typeof holdSheetFocus>; retainsPane: boolean } | null>(null);
+  useLayoutEffect(() => () => disappearingSwitch.current?.focus.cancel(), [view, onlyToConfirm, jobId]);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const reportFieldRefusal = useCallback((id: string, error: string) => {
     setFieldErrors((current) => {
@@ -728,6 +781,59 @@ export function ScheduleScreen({
       else delete next[taskId];
       return next;
     });
+    return refusal;
+  };
+  const confirmTask = (task: ScheduleTask, source: HTMLButtonElement) => {
+    if (source.disabled) return;
+    const removesRow = onlyToConfirm && pendingIds.has(task.taskId);
+    if (removesRow) {
+      const doc = source.ownerDocument;
+      if (doc.activeElement === doc.body) source.focus({ preventScroll: true });
+      const grid = source.closest('.sheet-grid');
+      if (grid instanceof HTMLElement && doc.activeElement === source) {
+        const switches = [...grid.querySelectorAll<HTMLButtonElement>('.confirm-toggle:not(:disabled)')];
+        const index = switches.indexOf(source);
+        const neighbors = [...switches.slice(index + 1), ...switches.slice(0, index).reverse()];
+        const retainsPane = pendingHelperEdits > 0 && paneTask?.taskId === task.taskId;
+        if (retainsPane) setRetainedPaneId(task.taskId);
+        disappearingSwitch.current?.focus.cancel();
+        disappearingSwitch.current = {
+          source,
+          focus: holdSheetFocus(grid, source, () => restoreConfirmationFocus(neighbors)),
+          retainsPane,
+        };
+      }
+    }
+    if (rowEdit(task.taskId, { kind: 'setConfirmed', taskId: task.taskId, confirmed: !task.confirmed })) {
+      if (disappearingSwitch.current?.retainsPane) setRetainedPaneId(null);
+      disappearingSwitch.current?.focus.cancel();
+      disappearingSwitch.current = null;
+    }
+  };
+  const focusAfterConfirmation = (target: HTMLElement) => {
+    automaticFocus.current = target;
+    target.focus({ preventScroll: true });
+  };
+  const restoreConfirmationFocus = (neighbors: HTMLButtonElement[]) => {
+    const neighbor = neighbors.find((button) => button.isConnected && !button.disabled && !button.matches('.is-on'));
+    if (neighbor) {
+      focusAfterConfirmation(neighbor);
+      return;
+    }
+    const filter = filterRef.current;
+    if (!filter) return;
+    if (filter.getClientRects().length) {
+      focusAfterConfirmation(filter);
+      return;
+    }
+    // On phone the filter lives in the header's existing More menu.
+    const more = filter.closest('.view-head')?.querySelector<HTMLButtonElement>('.view-more');
+    if (!more) return;
+    focusAfterConfirmation(more);
+    more.click();
+    requestAnimationFrame(() => {
+      if (filter.isConnected && filter.ownerDocument.activeElement === more) focusAfterConfirmation(filter);
+    });
   };
   const commitCell = (taskId: string, column: TypedColumn, text: string) => {
     const id = typedId(taskId, column);
@@ -742,6 +848,7 @@ export function ScheduleScreen({
     return !refusal;
   };
   const openTask = (taskId: string) => {
+    setRetainedPaneId(null);
     setJobPane(false);
     setFocusedId(taskId);
     setOpenedId(taskId);
@@ -790,7 +897,7 @@ export function ScheduleScreen({
       values: {},
       editable: narrow ? [] : typedColumns,
       cells: {
-        confirm: <div className="cell cell-side cell-confirm"><ConfirmToggle task={task} onEdit={(change) => rowEdit(task.taskId, change)} /></div>,
+        confirm: <div className="cell cell-side cell-confirm"><ConfirmToggle task={task} onConfirm={(source) => confirmTask(task, source)} /></div>,
         task: (
           <div className="cell cell-main" data-task-id={task.taskId}>
             {narrow ? (
@@ -840,10 +947,11 @@ export function ScheduleScreen({
   });
 
   // The pane follows the focused task on a wide screen; on a phone it opens when a task is tapped.
-  const paneId = narrow ? openedId : focusedId;
+  const paneId = retainedPaneId ?? (narrow ? openedId : focusedId);
   const paneTask = view === 'sheet' && paneId && paneId !== dismissedId ? schedule.tasks.find((task) => task.taskId === paneId) ?? null : null;
   const closePane = () => {
     if (jobPane) return setJobPane(false);
+    setRetainedPaneId(null);
     setDismissedId(paneTask?.taskId ?? null);
     setOpenedId(null);
     // Back to the task's row, so the keyboard carries on in the sheet.
@@ -855,17 +963,18 @@ export function ScheduleScreen({
     <div className="schedule-app">
       {head(
         <>
-          <button type="button" className="button button-plain head-start" aria-label={`Job start: ${schedule.anchorDate ? displayDate(schedule.anchorDate, 'header') : 'no date'}. Change`} onClick={() => setJobPane(true)}>
+          <button type="button" className="button button-plain head-start" aria-label={`Job start: ${schedule.anchorDate ? displayDate(schedule.anchorDate, 'header') : 'no date'}. Change`} onClick={() => { setRetainedPaneId(null); setJobPane(true); }}>
             {schedule.anchorDate ? `Start ${displayDate(schedule.anchorDate, 'header')}` : 'No start date'}
           </button>
           {summary.projectedFinish ? <span>Finish {displayDate(summary.projectedFinish, 'header')}</span> : null}
         </>,
         <>
-          <span className="segmented" role="group" aria-label="View">
+          <span className="segmented" data-head-primary="" role="group" aria-label="View">
             <button type="button" className="button" aria-pressed={view === 'sheet'} onClick={() => setView('sheet')}>Sheet</button>
             <button type="button" className="button" aria-pressed={view === 'calendar'} onClick={() => setView('calendar')}>Calendar</button>
           </span>
           <button
+            ref={filterRef}
             type="button"
             className="button filter-toggle"
             aria-pressed={onlyToConfirm}
@@ -889,9 +998,25 @@ export function ScheduleScreen({
             rows={sheetRows}
             rowNoun="tasks"
             empty={onlyToConfirm ? 'Every dated open task is confirmed.' : 'This schedule has no tasks.'}
+            onRowsRendered={() => {
+              const action = disappearingSwitch.current;
+              if (!action || action.source.isConnected) return;
+              disappearingSwitch.current = null;
+              if (action.retainsPane && !action.focus.box) setRetainedPaneId(null);
+              action.focus.restore();
+            }}
             onFocusRow={(key) => {
               const taskId = key ? taskIdOfKey(key) : null;
               if (key && !taskId) return;
+              const active = document.activeElement;
+              const filter = filterRef.current;
+              // Dismissing the menu can move its focused filter back to the trigger automatically.
+              const more = filter?.closest('.view-head')?.querySelector<HTMLButtonElement>('.view-more');
+              if (more && active === more && automaticFocus.current === filter) automaticFocus.current = more;
+              if (active !== automaticFocus.current && !(active === document.body && disappearingSwitch.current?.focus.box)) {
+                automaticFocus.current = null;
+                setRetainedPaneId(null);
+              }
               if (taskId) setJobPane(false);
               if (taskId !== focusedId) setDismissedId(null);
               setFocusedId(taskId);
@@ -910,7 +1035,9 @@ export function ScheduleScreen({
           {jobPane ? (
             <div className="schedule-pane"><JobStart schedule={schedule} tryEdit={tryEdit} /></div>
           ) : paneTask ? (
-            <TaskPane key={paneTask.taskId} schedule={schedule} task={paneTask} tryEdit={tryEdit} phone={narrow} />
+            <TaskPanePending.Provider value={trackTaskPanePending}>
+              <TaskPane key={paneTask.taskId} schedule={schedule} task={paneTask} tryEdit={tryEdit} phone={narrow} paneRef={taskPaneRef} />
+            </TaskPanePending.Provider>
           ) : null}
         </FieldRefusal.Provider>
       </HelperPane>

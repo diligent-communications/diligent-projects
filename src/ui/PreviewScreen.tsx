@@ -1324,7 +1324,7 @@ export function PreviewScreen({
       )} actions={(
         <>
           <AcceptanceSelect jobId={jobId} lock={lock ?? null} selected={null} />
-          <span className="segmented" role="group" aria-label="Preview">
+          <span className="segmented" data-head-primary="" role="group" aria-label="Preview">
             <button type="button" className="button" aria-pressed={view === 'proposal'} onClick={() => onViewChange('proposal')}>Proposal</button>
             <button type="button" className="button" aria-pressed={view === 'contract'} onClick={() => onViewChange('contract')}>Contract</button>
           </span>

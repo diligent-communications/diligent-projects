@@ -102,6 +102,111 @@ function uncertainRecord() {
   return { ...markSending(edited, 0), saveState: 'uncertain' as const, retryScheduled: false };
 }
 
+test('confirmation feedback follows a single settled receipt, including a lost reply found by Check now', async () => {
+  for (const loseReply of [false, true]) {
+    const clock = manualTimers();
+    const server = fakeServer({ revision: 1, document: base });
+    const edited = editLocal(localFromServer(base.jobId, server.state), { kind: 'setConfirmed', taskId: 'slab', confirmed: true }, ids());
+    const { box, access } = holder(edited);
+    const firstSends: Array<{ jobId: string; requestId: string; document: ScheduleDocument }> = [];
+    const receipts: Array<{ jobId: string; requestId: string; revision: number }> = [];
+    const sync = createScheduleSyncController(access, {
+      ...server.transport,
+      async save(request) {
+        const answer = await server.transport.save(request);
+        if (loseReply) throw new Error('The reply was lost after the save');
+        return answer;
+      },
+    }, {
+      timers: clock.timers,
+      onFirstSend: (attempt) => firstSends.push(attempt),
+      onSaved: (receipt) => receipts.push(receipt),
+    });
+
+    sync.kick();
+    await flush();
+    if (loseReply) {
+      assert.equal(box.record?.saveState, 'uncertain');
+      assert.deepEqual(receipts, []);
+      await sync.checkNow();
+    }
+    assert.equal(box.record?.saveState, 'synced');
+    assert.equal(firstSends.length, 1);
+    assert.equal(firstSends[0]!.document, edited.document);
+    assert.equal(firstSends[0]!.requestId, edited.pending!.requestId);
+    assert.deepEqual(receipts, [{ jobId: base.jobId, requestId: edited.pending!.requestId, revision: 2 }]);
+    assert.equal(server.calls.saves, 1);
+    assert.equal(server.calls.reads, loseReply ? 1 : 0);
+    assert.equal(server.state.history.length, 1);
+    await sync.checkNow();
+    assert.equal(receipts.length, 1, 'a refresh must not replay the receipt');
+    sync.dispose();
+  }
+});
+
+test('a receipt for a different job cannot produce confirmation feedback', async () => {
+  for (const loseReply of [false, true]) {
+    const server = fakeServer({ revision: 1, document: base });
+    const edited = editLocal(localFromServer(base.jobId, server.state), { kind: 'setConfirmed', taskId: 'slab', confirmed: true }, ids());
+    const { access } = holder(edited);
+    const sync = createScheduleSyncController(access, {
+      ...server.transport,
+      async save(request) {
+        const answer = await server.transport.save(request);
+        server.state.document = { ...server.state.document, jobId: 'SYN-WRONG-JOB' };
+        if (loseReply) throw new Error('The reply was lost');
+        assert.equal(answer.kind, 'accepted');
+        return { ...answer, schedule: server.state.document };
+      },
+    }, { timers: manualTimers().timers, onSaved: () => assert.fail('a different job cannot own this receipt') });
+    sync.kick();
+    await flush();
+    if (loseReply) await sync.checkNow();
+    assert.equal(server.calls.saves, 1);
+    assert.equal(server.calls.reads, loseReply ? 1 : 0);
+    sync.dispose();
+  }
+});
+
+test('confirmation receipts are suppressed when a newer server revision wins or the owning screen closes', async () => {
+  for (const ends of ['newer revision', 'closed screen']) {
+    const server = fakeServer({ revision: 1, document: base });
+    const edited = editLocal(localFromServer(base.jobId, server.state), { kind: 'setConfirmed', taskId: 'slab', confirmed: true }, ids());
+    const { box, access } = holder(edited);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const sync = createScheduleSyncController(access, {
+      ...server.transport,
+      async save(request) {
+        const result = await server.transport.save(request);
+        await gate;
+        if (ends === 'newer revision') throw new Error('The reply was lost');
+        return result;
+      },
+    }, { timers: manualTimers().timers, onSaved: () => assert.fail('stale save feedback') });
+
+    sync.kick();
+    await flush();
+    assert.equal(box.record?.saveState, 'sending');
+    if (ends === 'closed screen') sync.dispose();
+    else {
+      server.state.revision = 3;
+      server.state.document = base;
+    }
+    release();
+    await flush();
+    if (ends === 'newer revision') {
+      await sync.checkNow();
+      assert.equal(box.record?.baseRevision, 3);
+      assert.equal(taskById(box.record!.document, 'slab').confirmed, false);
+    } else {
+      assert.equal(box.record?.saveState, 'sending', 'a disposed controller leaves reconciliation to its successor');
+    }
+    assert.equal(server.calls.saves, 1);
+    sync.dispose();
+  }
+});
+
 test('regression: a failed read does not spin; it backs off 2s, 4s, 8s, then every 15s', async () => {
   const clock = manualTimers();
   const server = fakeServer({ revision: 1, document: base });

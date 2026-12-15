@@ -9,7 +9,7 @@
  * - When the host could not read the server (`serverState="unknown"`) and the device has nothing, the screen says so
  *   and offers Check again instead of Start schedule; reconnect and focus read the server too.
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ScheduleEdit } from './engine';
 import type { IsoDate, ScheduleDocument } from './model';
 import {
@@ -21,7 +21,7 @@ import {
   type LocalSchedule,
 } from './offline-draft';
 import { ScheduleScreen } from './ScheduleScreen';
-import { removeStatusItem, scheduleStatus, setStatusItem, setTabCount } from '../shell/status';
+import { clearTabCountMotion, hasPendingSheetEdit, removeStatusItem, scheduleStatus, setStatusItem, setTabCount } from '../shell/status';
 import { needsConfirmation } from './engine';
 import { browserScheduleDraftStorage, type ScheduleDraftStorage } from './storage';
 import {
@@ -134,6 +134,9 @@ export function ScheduleWorkspace({
   const [notice, setNotice] = useState<Notice>(initial.notice);
   const [record, setRecordState] = useState<LocalSchedule | null>(initial.record);
   const recordRef = useRef(record);
+  const confirmation = useRef<{ document: ScheduleDocument; taskId: string; requestId?: string } | null>(null);
+  const [countChange, setCountChange] = useState<{ from: number; to: number } | null>(null);
+  const [saved, setSaved] = useState<{ requestId: string; revision: number } | null>(null);
   const [persistFailed, setPersistFailed] = useState(!initial.persisted);
   const persistFailedRef = useRef(persistFailed);
   // Whether the job is known to have no schedule. Until then Start schedule is not offered.
@@ -147,6 +150,7 @@ export function ScheduleWorkspace({
 
   const setRecord = useCallback(
     (next: LocalSchedule, alreadyPersisted = false) => {
+      if (next.saveState === 'conflict' || next.saveState === 'refused') confirmation.current = null;
       recordRef.current = next;
       setRecordState(next);
       persistFailedRef.current = !alreadyPersisted && !storage.save(next);
@@ -173,6 +177,9 @@ export function ScheduleWorkspace({
       storage.subscribe(jobId, (loaded) => {
         const current = storage.peek(jobId);
         if (current === 'unknown') return;
+        confirmation.current = null;
+        setCountChange(null);
+        setSaved(null);
         recordRef.current = current;
         setRecordState(current);
         if (loaded.status === 'none' && !current) setKnownEmpty(true);
@@ -190,7 +197,24 @@ export function ScheduleWorkspace({
     const sync = createScheduleSyncController(
       { get: () => recordRef.current, set: setRecord },
       transport,
-      { draftWorkspace: () => storage.workspaceOf?.(jobId) ?? null },
+      {
+        draftWorkspace: () => storage.workspaceOf?.(jobId) ?? null,
+        onFirstSend: ({ jobId: sentJob, requestId, document }) => {
+          const action = confirmation.current;
+          if (sentJob === jobId && action?.document === document) action.requestId = requestId;
+        },
+        onSaved: ({ jobId: savedJob, requestId, revision }) => {
+          const action = confirmation.current;
+          if (savedJob !== jobId || action?.requestId !== requestId) return;
+          confirmation.current = null;
+          const expected = action.document.tasks.find((task) => task.taskId === action.taskId);
+          const actual = recordRef.current?.document.tasks.find((task) => task.taskId === action.taskId);
+          if (!window.matchMedia('(prefers-reduced-motion: reduce)').matches
+            && !hasPendingSheetEdit('schedule') && expected && actual?.confirmed === expected.confirmed
+            && actual?.confirmedForStart === expected.confirmedForStart
+            && actual?.confirmedForContact === expected.confirmedForContact) setSaved({ requestId, revision });
+        },
+      },
     );
     controller.current = sync;
     let live = true;
@@ -258,9 +282,27 @@ export function ScheduleWorkspace({
   }, [record]);
 
   const onEdit = (edit: ScheduleEdit) => {
-    if (!recordRef.current) return;
+    const current = recordRef.current;
+    if (!current) return;
+    if (edit.kind === 'setConfirmed') {
+      const task = current.document.tasks.find((task) => task.taskId === edit.taskId);
+      // A second activation can arrive before the switch renders the first one.
+      if (!task || task.confirmed === edit.confirmed) return;
+    }
+    confirmation.current = null;
+    setSaved(null);
     // Throws ScheduleError for a refused edit; the screen shows it and nothing changes.
-    setRecord(editLocal(recordRef.current, edit));
+    const next = editLocal(current, edit);
+    if (edit.kind === 'setConfirmed') {
+      const from = needsConfirmation(current.document).length;
+      const to = needsConfirmation(next.document).length;
+      if (from !== to) setCountChange({ from, to });
+      else setCountChange(null);
+      confirmation.current = { document: next.document, taskId: edit.taskId };
+    } else {
+      setCountChange(null);
+    }
+    setRecord(next);
   };
 
   const openStart = (button: HTMLButtonElement) => {
@@ -342,6 +384,11 @@ export function ScheduleWorkspace({
     };
   }, [choices]);
   const choose = (action: Parameters<typeof choices.choose>[1]) => {
+    if (action !== 'check_now') {
+      confirmation.current = null;
+      setSaved(null);
+      setCountChange(null);
+    }
     void withDeviceSubjectLock(choices.adapter.subject, () => choices.choose(record, action, () => active.current));
   };
 
@@ -372,10 +419,34 @@ export function ScheduleWorkspace({
     choose('check_now');
   } : undefined;
   const [cellRefusal, setCellRefusal] = useState('');
+  const tabKey = `schedule:${jobId}`;
+  const count = record ? needsConfirmation(record.document).length : null;
+  const directCount = countChange?.to === count ? countChange : null;
+  useLayoutEffect(() => {
+    setTabCount(tabKey, count, directCount?.from);
+    if (countChange && !directCount) setCountChange(null);
+  }, [tabKey, count, countChange, directCount]);
+  useLayoutEffect(() => () => clearTabCountMotion(tabKey), [tabKey]);
+  useLayoutEffect(() => {
+    if (!saved) return;
+    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const retire = () => setSaved((current) => current === saved ? null : current);
+    if (reduced.matches) {
+      retire();
+      return;
+    }
+    const onPreference = (event: MediaQueryListEvent) => { if (event.matches) retire(); };
+    reduced.addEventListener('change', onPreference);
+    const timeout = window.setTimeout(retire, 220);
+    return () => {
+      reduced.removeEventListener('change', onPreference);
+      window.clearTimeout(timeout);
+    };
+  }, [saved]);
   useEffect(() => {
-    if (record && saveText) setStatusItem(scheduleStatus(record, saveText, checkNow, cellRefusal, hostedAuthAction));
+    const receiptId = saved?.revision === record?.baseRevision ? saved?.requestId : undefined;
+    if (record && saveText) setStatusItem(scheduleStatus(record, saveText, checkNow, cellRefusal, hostedAuthAction, receiptId));
     else removeStatusItem('schedule');
-    setTabCount(`schedule:${jobId}`, record ? needsConfirmation(record.document).length : null);
   });
   // Leaving Schedule takes its item away: the footer shows only the records on the screen.
   useEffect(() => () => removeStatusItem('schedule'), []);
@@ -404,6 +475,9 @@ export function ScheduleWorkspace({
   );
 
   return (<>
+    <div className="visually-hidden" aria-live="polite" aria-atomic="true" data-schedule-count-live="">
+      {directCount && <span key={directCount.to}>{directCount.to} {directCount.to === 1 ? 'task needs' : 'tasks need'} confirmation</span>}
+    </div>
     <ScheduleScreen
       jobId={jobId}
       schedule={record?.document ?? null}

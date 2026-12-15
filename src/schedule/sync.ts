@@ -132,6 +132,28 @@ export type ScheduleTransport = {
 
 type Access = SyncAccess<LocalSchedule>;
 
+type ScheduleSaveIdentity = { jobId: string; requestId: string };
+type ScheduleSaveObservers = {
+  onFirstSend?: (attempt: ScheduleSaveIdentity & { document: ScheduleDocument }) => void;
+  onSaved?: (receipt: ScheduleSaveIdentity & { revision: number }) => void;
+};
+
+function settleSave(
+  access: Access,
+  before: LocalSchedule,
+  after: LocalSchedule,
+  jobId: string,
+  receipt: { requestId: string; revision: number } | undefined,
+  onSaved: ScheduleSaveObservers['onSaved'],
+) {
+  access.set(after);
+  if (onSaved && receipt && before !== after && before.pending?.requestId === receipt.requestId
+    && receipt.revision === before.pending.baseRevision + 1 && after.baseRevision === receipt.revision
+    && after.saveState === 'synced' && before.jobId === jobId && after.document.jobId === jobId && access.get() === after) {
+    onSaved({ jobId, requestId: receipt.requestId, revision: receipt.revision });
+  }
+}
+
 async function syncQueuedStart(
   access: Access,
   current: ScheduleDraft,
@@ -195,7 +217,7 @@ async function syncQueuedStart(
 export async function syncScheduleOnce(
   access: Access,
   transport: ScheduleTransport,
-  options: { retryScheduled: boolean; newId?: () => string; now?: () => number; start?: typeof sendScheduleStart; draftWorkspace?: () => HostedWorkspaceIdentity | null },
+  options: ScheduleSaveObservers & { retryScheduled: boolean; newId?: () => string; now?: () => number; start?: typeof sendScheduleStart; draftWorkspace?: () => HostedWorkspaceIdentity | null },
 ): Promise<SyncStep> {
   if (!verifyHostedDraftWorkspace(options.draftWorkspace?.())) return 'paused';
   const current: ScheduleDraft = access.get();
@@ -218,12 +240,16 @@ export async function syncScheduleOnce(
       if (latest.retryScheduled !== options.retryScheduled) access.set({ ...latest, retryScheduled: options.retryScheduled });
       return 'unreachable';
     }
-    access.set(reconcileAfterUnknown(access.get(), server, options.newId));
+    const latest = access.get();
+    const receipt = options.onSaved && server.history.find((entry) => entry.requestId === current.pending?.requestId);
+    settleSave(access, latest, reconcileAfterUnknown(latest, server, options.newId), current.jobId, receipt, options.onSaved);
     return 'checked';
   }
   const request = nextSave(current);
   if (!request) return 'idle';
   access.set(markSending(current, options.now?.()));
+  // A replay uses the original operation, even if later edits produce the same document values.
+  if (!current.pending?.sentOnce) options.onFirstSend?.({ jobId: current.jobId, requestId: request.requestId, document: current.document });
   let answer: ScheduleSaveAnswer;
   try {
     answer = await transport.save({ jobId: current.jobId, ...request });
@@ -236,7 +262,7 @@ export async function syncScheduleOnce(
     return 'unknown';
   }
   const latest = access.get();
-  if (answer.kind === 'accepted') access.set(applySaveAccepted(latest, answer, options.newId));
+  if (answer.kind === 'accepted') settleSave(access, latest, applySaveAccepted(latest, answer, options.newId), current.jobId, answer, options.onSaved);
   else if (answer.kind === 'conflict') access.set(applySaveConflict(latest, request.requestId, answer));
   else access.set(applySaveRefused(latest, request.requestId, { code: answer.code, message: answer.message }));
   return 'sent';
@@ -343,7 +369,7 @@ export type ScheduleSyncController = SyncController;
 export function createScheduleSyncController(
   access: { get: () => LocalSchedule | null; set: (next: LocalSchedule) => void },
   transport: ScheduleTransport,
-  options: SyncControllerOptions & { newId?: () => string; draftWorkspace?: () => HostedWorkspaceIdentity | null } = {},
+  options: SyncControllerOptions & ScheduleSaveObservers & { newId?: () => string; draftWorkspace?: () => HostedWorkspaceIdentity | null } = {},
 ): ScheduleSyncController {
   return createSyncController(access, {
     needsWork: (record) => record.saveState === 'local' || record.saveState === 'uncertain',
@@ -351,6 +377,8 @@ export function createScheduleSyncController(
       ...stepOptions,
       newId: options.newId,
       draftWorkspace: options.draftWorkspace,
+      onFirstSend: options.onFirstSend,
+      onSaved: options.onSaved,
     }),
     isSending: (record) => record.saveState === 'sending',
     sendingAt: (record) => record.sendingAt,
