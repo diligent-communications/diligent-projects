@@ -242,6 +242,8 @@ export function adoptOwnCreate(
       conflict: null,
       createOrigin: null,
       saveState: 'synced',
+      syncError: undefined,
+      syncRefusal: undefined,
     };
   }
   return {
@@ -255,6 +257,8 @@ export function adoptOwnCreate(
     conflict: null,
     createOrigin: null,
     saveState: 'local',
+    syncError: undefined,
+    syncRefusal: undefined,
   };
 }
 
@@ -463,8 +467,8 @@ export function useOtherTab(live: LocalRecord, stored: LocalRecord | null): Loca
   return useOtherCopy(live);
 }
 
-export function mergeSyncWrite(stored: LocalRecord, attempted: LocalRecord): LocalRecord {
-  const merged = mergeSyncWriteFields(stored, attempted);
+export function mergeSyncWrite(stored: LocalRecord, attempted: LocalRecord, acknowledgedOpId?: string): LocalRecord {
+  const merged = mergeSyncWriteFields(stored, attempted, acknowledgedOpId);
   const withOrigin = merged.createOrigin != null
     ? merged
     : (attempted.createOrigin ?? stored.createOrigin)
@@ -476,7 +480,7 @@ export function mergeSyncWrite(stored: LocalRecord, attempted: LocalRecord): Loc
   };
 }
 
-function mergeSyncWriteFields(stored: LocalRecord, attempted: LocalRecord): LocalRecord {
+function mergeSyncWriteFields(stored: LocalRecord, attempted: LocalRecord, acknowledgedOpId?: string): LocalRecord {
   // A sync write made before the refusal of a Keep never puts the kept copy back.
   if (missedKeepRefusal(attempted, stored)) {
     return { ...stored, documentSync: { ...stored.documentSync, ...attempted.documentSync }, documentLocal: { ...stored.documentLocal, ...attempted.documentLocal } };
@@ -504,13 +508,20 @@ function mergeSyncWriteFields(stored: LocalRecord, attempted: LocalRecord): Loca
     if (choseServer || newerChoice) return { ...stored, documentSync, documentLocal, localRevision };
     return { ...stored, conflict: attempted.conflict, saveState: 'conflict', documentSync, documentLocal, localRevision };
   }
-  if (attempted.saveState === 'synced' && attempted.pending == null) {
-    if (!userMoved) {
+  const hasAcknowledgement = acknowledgedOpId !== undefined;
+  const baseAdvanced = (attempted.baseRevision ?? -1) > (stored.baseRevision ?? -1);
+  if (hasAcknowledgement && !baseAdvanced) {
+    // Another tab already advanced the base. Its next operation can have an outcome of its own.
+    return { ...stored, documentSync, documentLocal, localRevision };
+  }
+  if (hasAcknowledgement || (attempted.saveState === 'synced' && attempted.pending == null)) {
+    const acknowledgedReplay = hasAcknowledgement && stored.pending?.submitted === true && stored.pending.opId === acknowledgedOpId;
+    const preserveOffline = stored.saveState === 'offline' && !acknowledgedReplay;
+    if (!userMoved && (!hasAcknowledgement || !preserveOffline)) {
       return {
         ...stored,
         ...attempted,
         snapshot: stored.snapshot,
-        pending: null,
         conflict: null,
         tabNotice: null,
         documentSync,
@@ -518,17 +529,23 @@ function mergeSyncWriteFields(stored: LocalRecord, attempted: LocalRecord): Loca
         localRevision,
       };
     }
+    // A local edit inherits old failure fields. An offline record's error belongs to the request it was sending.
+    const confirmedConnection = baseAdvanced && stored.syncError === 'unreachable' && attempted.syncError === undefined;
+    const clearError = acknowledgedReplay || (stored.saveState === 'local' && (hasAcknowledgement || confirmedConnection));
+    const queuedOpId = stored.pending && !stored.pending.submitted ? stored.pending.opId : attempted.pending?.opId;
     return {
       ...stored,
       baseRevision: attempted.baseRevision ?? stored.baseRevision,
       pending: {
-        opId: stored.pending && !stored.pending.submitted ? stored.pending.opId : `op-${crypto.randomUUID()}`,
+        opId: queuedOpId ?? `op-${crypto.randomUUID()}`,
         snapshot: structuredClone(stored.snapshot),
         submitted: false,
       },
       conflict: null,
       tabNotice: null,
-      saveState: 'local',
+      saveState: preserveOffline ? 'offline' : 'local',
+      syncError: clearError ? undefined : stored.syncError,
+      syncRefusal: clearError ? undefined : stored.syncRefusal,
       documentSync,
       documentLocal,
       localRevision: localRevision + 1,
@@ -873,6 +890,8 @@ export function applyAck(record: LocalRecord, ack: AcceptedAck, sentSnapshot?: J
       pending: null,
       conflict: null,
       saveState: 'synced',
+      syncError: undefined,
+      syncRefusal: undefined,
     };
   }
   const queued = record.pending && record.pending.opId !== ack.opId && !record.pending.submitted
@@ -884,6 +903,8 @@ export function applyAck(record: LocalRecord, ack: AcceptedAck, sentSnapshot?: J
     pending: { opId: queued, snapshot: structuredClone(record.snapshot), submitted: false },
     conflict: null,
     saveState: 'local',
+    syncError: undefined,
+    syncRefusal: undefined,
   };
 }
 

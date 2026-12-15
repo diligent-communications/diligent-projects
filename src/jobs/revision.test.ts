@@ -228,6 +228,8 @@ test('a submitted operation keeps its content and a newer edit becomes the next 
     conflict: null,
     tabNotice: null,
     saveState: 'local',
+    syncError: 'rejected',
+    syncRefusal: { code: 'invalid_snapshot', message: 'The local API refused the earlier save.' },
     documentSync: {},
     documentLocal: {},
     pinnedPreview: null,
@@ -252,6 +254,7 @@ test('a submitted operation keeps its content and a newer edit becomes the next 
     stable: true,
   });
   assert.equal(acked.baseRevision, 5);
+  assert.deepEqual([acked.saveState, acked.syncError, acked.syncRefusal], ['local', undefined, undefined]);
   assert.notEqual(acked.pending?.opId, 'op-sent');
   assert.equal(acked.pending?.submitted, false);
   assert.equal(acked.pending?.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantityThousandths, 12000);
