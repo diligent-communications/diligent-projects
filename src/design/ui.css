@@ -167,6 +167,33 @@ html:has(.app-shell) body {
   }
 }
 
+/* At compact desktop widths, scroll Estimate below the navigation, work header, and tabs. */
+@media screen and (min-width: 601px) and (width < 1000px) and (pointer: fine) {
+  .app-shell[data-route="estimate"] {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+
+  .app-shell[data-route="estimate"] > .app-main {
+    display: flex;
+    flex-direction: column;
+    padding-bottom: 0;
+  }
+
+  .app-shell[data-route="estimate"] > .app-main > :is(.view-head, .job-tabs) {
+    flex: none;
+  }
+
+  .app-shell[data-route="estimate"] > .app-main > .app-content {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    padding-bottom: var(--base-size-32);
+    scrollbar-gutter: stable;
+  }
+}
+
 @media screen and (max-width: 600px) {
   /* Draws measures its two-column grid before the populated sheet makes the shell scroll. */
   .app-shell:has(.draws-screen) { scrollbar-gutter: stable; }

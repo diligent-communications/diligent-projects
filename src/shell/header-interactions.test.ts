@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { Window } from 'happy-dom';
 import { act, createElement } from 'react';
@@ -63,6 +64,24 @@ test('a wide saved sidebar and overlay helper leave the full Job tab strip above
   assert.equal(document.querySelector('.helper-pane')!.hasAttribute('hidden'), false);
   assert.equal(document.querySelectorAll('.job-tabs .job-tab').length, 5);
   assert.equal(shell.style.getPropertyValue('--helper-chrome-bottom'), '68px');
+});
+
+test('the compact Estimate scrolls its work area below the navigation, header and tabs', async (t) => {
+  const { window, document } = await mountShell(t, true, 768);
+  const style = document.createElement('style');
+  style.textContent = readFileSync(new URL('../design/ui.css', import.meta.url), 'utf8');
+  document.head.append(style);
+
+  const shell = document.querySelector('.app-shell[data-route="estimate"]')!;
+  const main = shell.querySelector(':scope > .app-main')!;
+  const work = main.querySelector(':scope > .app-content')!;
+  assert.ok(shell.querySelector(':scope > .bar'));
+  assert.ok(main.querySelector(':scope > .view-head'));
+  assert.ok(main.querySelector(':scope > .job-tabs'));
+  assert.equal(window.getComputedStyle(work).overflow, 'auto', 'the worksheet owns scrolling');
+  assert.equal(Number.parseFloat(window.getComputedStyle(work).minHeight), 0, 'the worksheet can shrink into the available room');
+  assert.equal(window.getComputedStyle(main).flexDirection, 'column');
+  assert.equal(window.getComputedStyle(shell).gridTemplateRows, 'auto minmax(0, 1fr)');
 });
 
 test('More dismisses from a Job tab after its last action and respects an already consumed Escape', async (t) => {
