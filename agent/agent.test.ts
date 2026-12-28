@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1191,6 +1191,200 @@ test('a job with documents finishes its first sync and its restore on the real A
     resetSyncForTests();
     await api.close();
   }
+});
+
+test('document.read --out exports the verified Original without changing the saved Job', async (t) => {
+  const api = await startApi();
+  const client = new Client({ name: 'synthetic-document-output', version: '1' });
+  t.after(async () => {
+    await client.close();
+    await api.close();
+  });
+  const scratch = mkdtempSync(join(tmpdir(), 'projects-document-output-'));
+  t.after(() => rmSync(scratch, { recursive: true, force: true }));
+
+  const jobId = 'SYN-DOCUMENT-OUTPUT';
+  const bytes = Buffer.from([0x78]);
+  const bytesBase64 = bytes.toString('base64');
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  const document = { id: 'doc-original', name: 'original.bin', mediaType: 'application/octet-stream', byteLength: 1, sha256 };
+  const actor = { kind: 'agent' as const, label: 'Synthetic document export' };
+  ok(await callOperation(api.api, 'job.create', { jobId, customerName: 'Synthetic Customer', siteLabel: 'Synthetic Site' }, actor));
+  ok(await callOperation(api.api, 'document.attach', {
+    jobId, documentId: document.id, baseRevision: 1, requestId: 'attach-original',
+    name: document.name, mediaType: document.mediaType, bytesBase64,
+  }, actor));
+  const storedOriginal = join(api.store.directory, 'documents', jobId, document.id);
+  const savedPaths = [join(api.store.directory, 'jobs.json'), storedOriginal, `${storedOriginal}.json`];
+  const before = savedPaths.map((path) => readFileSync(path));
+
+  const read = (documentId: string, ...flags: string[]) => runProjects([
+    'document.read', '--jobId', jobId, '--documentId', documentId, ...flags,
+  ], { PROJECTS_API: api.api, PROJECTS_ACTOR_LABEL: actor.label });
+  const metadata = { jobId, document, onLatestRevision: true, sha256Verified: true };
+  const plain = await read(document.id);
+  assert.equal(plain.code, 0, plain.stderr);
+  const answer = JSON.parse(plain.stdout);
+  assert.deepEqual(answer, { ok: true, operation: 'document.read', result: { ...metadata, bytesBase64 } });
+
+  await client.connect(new StdioClientTransport({
+    command: process.execPath,
+    args: ['--experimental-strip-types', '--no-warnings', 'agent/mcp-server.ts', '--api', api.api],
+    cwd: root,
+  }));
+  const mcp = await client.callTool({ name: 'document_read', arguments: { jobId, documentId: document.id } });
+  assert.equal(mcp.isError, false);
+  assert.deepEqual(mcp.structuredContent, answer);
+
+  const destination = join(scratch, document.name);
+  const exported = await read(document.id, '--out', destination);
+  assert.equal(exported.code, 0, `${exported.stderr.trim()} (output directory: ${JSON.stringify(readdirSync(scratch))})`);
+  assert.deepEqual(JSON.parse(exported.stdout), {
+    ok: true, operation: 'document.read', result: { ...metadata, path: destination, byteLength: 1, sha256 },
+  });
+  assert.deepEqual(readFileSync(destination), bytes);
+
+  const previous = Buffer.from('previous export');
+  writeFileSync(destination, previous);
+  const exists = await read(document.id, '--out', destination);
+  assert.equal(exists.code, 1);
+  refusedWith(JSON.parse(exists.stdout), 'file_exists');
+  assert.deepEqual(readFileSync(destination), previous);
+
+  for (const flags of [['--out', join(scratch, 'missing.bin')], ['--out', destination, '--overwrite', 'true']]) {
+    const refused = await read('doc-missing', ...flags);
+    assert.equal(refused.code, 1);
+    refusedWith(JSON.parse(refused.stdout), 'unknown_document');
+  }
+  assert.deepEqual(readFileSync(destination), previous);
+
+  const replaced = await read(document.id, '--out', destination, '--overwrite', 'true');
+  assert.equal(replaced.code, 0, replaced.stderr);
+  assert.equal(replaced.stdout, exported.stdout);
+  assert.deepEqual(readFileSync(destination), bytes);
+  assert.deepEqual(readdirSync(scratch), [document.name]);
+  assert.deepEqual(savedPaths.map((path) => readFileSync(path)), before);
+
+  const removed = ok(await callOperation(api.api, 'document.remove', {
+    jobId, documentId: document.id, baseRevision: 2, requestId: 'remove-original',
+  }, actor));
+  assert.equal(removed.revision, 3);
+  assert.deepEqual((removed.snapshot as JobSnapshot).documents, []);
+  const afterRemoval = savedPaths.map((path) => readFileSync(path));
+  assert.deepEqual(afterRemoval.slice(1), before.slice(1));
+
+  const historicalPath = join(scratch, 'historical.bin');
+  const historical = await read(document.id, '--out', historicalPath);
+  assert.equal(historical.code, 0, historical.stderr);
+  assert.deepEqual(JSON.parse(historical.stdout), {
+    ok: true, operation: 'document.read',
+    result: { ...metadata, onLatestRevision: false, path: historicalPath, byteLength: 1, sha256 },
+  });
+  assert.deepEqual(readFileSync(historicalPath), bytes);
+  assert.deepEqual(readdirSync(scratch).sort(), ['historical.bin', document.name]);
+  assert.deepEqual(savedPaths.map((path) => readFileSync(path)), afterRemoval);
+});
+
+test('document.read --out refuses unverified responses and stays local', async (t) => {
+  const jobId = 'SYN-DOCUMENT-OUTPUT';
+  const documentId = 'doc-original';
+  const bytes = Buffer.from([0x78]);
+  const bytesBase64 = bytes.toString('base64');
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  const document = { id: documentId, name: 'original.bin', mediaType: 'application/octet-stream', byteLength: 1, sha256 };
+  const metadata = { jobId, document, onLatestRevision: true, sha256Verified: true };
+  const result = { ...metadata, bytesBase64 };
+  const valid = { ok: true, operation: 'document.read', result };
+
+  // Inject the local API response to exercise the CLI's own identity and byte checks.
+  let reply: unknown = valid;
+  const server = createServer((_request, response) => {
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end(JSON.stringify(reply));
+  });
+  await once(server.listen(0, '127.0.0.1'), 'listening');
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const env = { PROJECTS_API: `http://127.0.0.1:${address.port}` };
+  const args = ['document.read', '--jobId', jobId, '--documentId', documentId];
+
+  const scratch = mkdtempSync(join(tmpdir(), 'projects-document-output-'));
+  t.after(() => rmSync(scratch, { recursive: true, force: true }));
+  const newFile = join(scratch, 'new.bin');
+  const existing = join(scratch, 'existing.bin');
+  const control = await runProjects([...args, '--out', existing], env);
+  assert.equal(control.code, 0, control.stderr);
+  assert.deepEqual(JSON.parse(control.stdout), {
+    ...valid, result: { ...metadata, path: existing, byteLength: 1, sha256 },
+  });
+  assert.deepEqual(readFileSync(existing), bytes);
+
+  const previous = Buffer.from('previous export');
+  writeFileSync(existing, previous);
+  const assertRefused = async (name: string, response: unknown, run: typeof runProjects = runCli) => {
+    reply = response;
+    for (const flags of [['--out', existing, '--overwrite', 'true'], ['--out', newFile]]) {
+      const cli = await run([...args, ...flags], env);
+      const remaining = readFileSync(existing);
+      assert.equal(cli.code, 1, `${name} (existing bytes ${remaining.toString('hex')}): ${cli.stdout || cli.stderr}`);
+      const answer = JSON.parse(cli.stdout) as OperationAnswer;
+      assert.equal(!answer.ok && answer.error.code, 'file_unverified', name);
+      assert.deepEqual(readdirSync(scratch), ['existing.bin'], name);
+      assert.deepEqual(remaining, previous, name);
+    }
+  };
+
+  const otherBytes = Buffer.from([0x79]);
+  await assertRefused('mismatched Job ID', {
+    ...valid,
+    result: {
+      ...result,
+      jobId: 'SYN-OTHER-JOB',
+      bytesBase64: otherBytes.toString('base64'),
+      document: { ...document, sha256: createHash('sha256').update(otherBytes).digest('hex') },
+    },
+  }, runProjects);
+  await assertRefused('missing operation', { ...valid, operation: undefined });
+  await assertRefused('wrong operation', { ...valid, operation: 'document.attach' });
+
+  const otherDigest = '0'.repeat(64);
+  const cases = [
+    ['missing Job ID', { jobId: undefined }],
+    ['Job ID differs in case', { jobId: jobId.toLowerCase() }],
+    ['missing document ID', { document: { ...document, id: undefined } }],
+    ['mismatched document ID', { document: { ...document, id: 'doc-other' } }],
+    ['document ID differs in case', { document: { ...document, id: documentId.toUpperCase() } }],
+    ['missing verification', { sha256Verified: undefined }],
+    ['false verification', { sha256Verified: false }],
+    ['non-boolean verification', { sha256Verified: 'true' }],
+    ['missing descriptor despite valid top-level proof', { document: undefined, byteLength: 1, sha256 }],
+    ['missing length', { document: { ...document, byteLength: undefined } }],
+    ['missing digest', { document: { ...document, sha256: undefined } }],
+    ['malformed length', { document: { ...document, byteLength: '1' } }],
+    ['malformed digest', { document: { ...document, sha256: 'invalid' } }],
+    ['length differs from bytes', { document: { ...document, byteLength: 2 } }],
+    ['digest differs from bytes', { document: { ...document, sha256: otherDigest } }],
+    ['top-level length conflicts', { byteLength: 2 }],
+    ['top-level digest conflicts', { sha256: otherDigest }],
+    ['corrupted base64', { bytesBase64: `${bytesBase64}!` }],
+  ] as const;
+  for (const [name, changes] of cases) {
+    await assertRefused(name, { ...valid, result: { ...result, ...changes } });
+  }
+
+  const directoryBeforeHosted = readdirSync(scratch);
+  const existingBeforeHosted = readFileSync(existing);
+  let hostedRequests = 0;
+  server.on('request', () => { hostedRequests += 1; });
+  const hosted = await runCli(['--hosted', ...args, '--out', newFile], env);
+  assert.equal(hosted.code, 2, hosted.stderr);
+  assert.equal(hosted.stderr, 'There is no operation named --hosted. Run "projects help" to list them.\n');
+  assert.equal(hostedRequests, 0);
+  assert.throws(() => readFileSync(newFile), { code: 'ENOENT' });
+  assert.deepEqual(readFileSync(existing), existingBeforeHosted);
+  assert.deepEqual(readdirSync(scratch), directoryBeforeHosted);
+  assert.deepEqual(readdirSync(scratch), ['existing.bin']);
 });
 
 test('an 8 MB document attaches and reads back over real MCP stdio, and oversize requests are refused without ending the session', async () => {
