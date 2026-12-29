@@ -304,6 +304,25 @@ export async function runCli(argv: string[], env: Record<string, string | undefi
           const bytes = Buffer.from(themeFileText((fileAnswer.result as { theme: SavedTheme }).theme));
           return { bytesBase64: bytes.toString('base64'), byteLength: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') };
         }
+        if (definition.name === 'document.read') {
+          const result = fileAnswer.result as {
+            jobId?: unknown;
+            document?: { id?: unknown; byteLength?: unknown; sha256?: unknown };
+            sha256Verified?: unknown;
+            byteLength?: unknown;
+            sha256?: unknown;
+          } | null | undefined;
+          if (fileAnswer.operation !== definition.name || result?.sha256Verified !== true
+            || result.jobId !== input.jobId || result.document?.id !== input.documentId) {
+            throw new OperationFailure('file_unverified', 'The local API did not return a verified record for the requested job and document.');
+          }
+          const { byteLength, sha256 } = result.document ?? {};
+          if ((result.byteLength !== undefined && result.byteLength !== byteLength)
+            || (result.sha256 !== undefined && result.sha256 !== sha256)) {
+            throw new OperationFailure('file_unverified', 'The returned file proof does not match the document record.');
+          }
+          return { ...result, byteLength, sha256 };
+        }
         return fileAnswer.result;
       }, definition.name === 'backup.export' ? async () => {
         try {
