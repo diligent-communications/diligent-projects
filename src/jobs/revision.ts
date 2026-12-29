@@ -242,6 +242,8 @@ export function adoptOwnCreate(
       conflict: null,
       createOrigin: null,
       saveState: 'synced',
+      syncError: undefined,
+      syncRefusal: undefined,
     };
   }
   return {
@@ -255,6 +257,8 @@ export function adoptOwnCreate(
     conflict: null,
     createOrigin: null,
     saveState: 'local',
+    syncError: undefined,
+    syncRefusal: undefined,
   };
 }
 
@@ -873,6 +877,8 @@ export function applyAck(record: LocalRecord, ack: AcceptedAck, sentSnapshot?: J
       pending: null,
       conflict: null,
       saveState: 'synced',
+      syncError: undefined,
+      syncRefusal: undefined,
     };
   }
   const queued = record.pending && record.pending.opId !== ack.opId && !record.pending.submitted
@@ -884,6 +890,8 @@ export function applyAck(record: LocalRecord, ack: AcceptedAck, sentSnapshot?: J
     pending: { opId: queued, snapshot: structuredClone(record.snapshot), submitted: false },
     conflict: null,
     saveState: 'local',
+    syncError: undefined,
+    syncRefusal: undefined,
   };
 }
 
