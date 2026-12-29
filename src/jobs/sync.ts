@@ -156,7 +156,7 @@ function withHostedWorkspace(record: LocalRecord): LocalRecord {
   return hostedWorkspace ? { ...record, hostedWorkspace } : record;
 }
 
-async function remember(record: LocalRecord, purpose: SavePurpose): Promise<LocalRecord> {
+async function remember(record: LocalRecord, purpose: SavePurpose, acknowledgedOpId?: string): Promise<LocalRecord> {
   const stamped = withHostedWorkspace(record);
   const outcome = await storage.saveRecord(stamped, purpose);
   if (outcome.status === 'stored') {
@@ -182,7 +182,7 @@ async function remember(record: LocalRecord, purpose: SavePurpose): Promise<Loca
       tabNotice: tabNoticeFor(outcome.stored),
     };
   }
-  const merged = mergeSyncWrite(outcome.stored, record);
+  const merged = mergeSyncWrite(outcome.stored, record, acknowledgedOpId);
   const unchanged = canonicalJson(merged) === canonicalJson(outcome.stored)
     && merged.localRevision === outcome.stored.localRevision
     && merged.baseRevision === outcome.stored.baseRevision
@@ -193,8 +193,8 @@ async function remember(record: LocalRecord, purpose: SavePurpose): Promise<Loca
   return retry.status === 'stored' ? retry.record : outcome.stored;
 }
 
-function rememberSync(record: LocalRecord) {
-  return remember(record, 'sync');
+function rememberSync(record: LocalRecord, acknowledgedOpId?: string) {
+  return remember(record, 'sync', acknowledgedOpId);
 }
 
 export function saveSyncRecord(record: LocalRecord) {
@@ -713,7 +713,7 @@ async function submitPending(current: LocalRecord): Promise<LocalRecord> {
   const result = await readApi(response);
   const latest = await loadRecord(jobId) ?? current;
   if (result.status === 'accepted' && typeof result.opId === 'string' && typeof result.revision === 'number') {
-    return rememberSync(applyAck(latest, result as unknown as AcceptedAck, sentSnapshot));
+    return rememberSync(applyAck(latest, result as unknown as AcceptedAck, sentSnapshot), result.opId);
   }
   if (result.status === 'conflict' && typeof result.serverRevision === 'number' && result.prior) {
     return rememberConflict(latest, result as unknown as ConflictResult);

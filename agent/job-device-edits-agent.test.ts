@@ -372,6 +372,37 @@ async function fixture(t: TestContext) {
 
 const details = { customerName: 'Sample Customer', customerPhone: '555-0100', siteLabel: '100 Synthetic Street' };
 
+test('fresh CLI and MCP reads hide a stored unreachable marker on a legacy synced Job before any save', async (t) => {
+  const fx = await fixture(t);
+  const jobId = 'synthetic-legacy-synced';
+  fx.seed('job.create', { jobId, ...details });
+  const tab = fx.tab('legacy');
+  const legacy: LocalRecord = {
+    snapshot: { jobId, ...details, templateId: 'rough-bid-starter', draft: null, documents: [] },
+    baseRevision: 1, pending: null, conflict: null, tabNotice: null, saveState: 'synced', syncError: 'unreachable',
+    documentSync: {}, documentLocal: {}, pinnedPreview: null, localRevision: 1, stored: true, browserSaveError: false,
+    writerId: tab.writerId,
+  };
+  fx.memory.records.set(jobId, legacy);
+  const saveRecord = t.mock.method(fx.memory.store, 'saveRecord');
+  tab.shelve(jobId);
+  await tab.settle();
+
+  const cli = await fx.read(fx.cli, `job/${jobId}`);
+  const mcp = await fx.read(fx.mcp, `job/${jobId}`);
+  for (const read of [cli, mcp]) {
+    assert.equal(read.availability, 'fresh');
+    assert.deepEqual([read.value.source, read.value.saveState, read.value.baseRevision], ['stored', 'synced', 1]);
+    assert.equal(read.value.status, 'Synced to the local API, revision 1.');
+    assert.equal(read.value.syncError, null);
+    assert.equal(read.value.refusal, null);
+    assert.deepEqual(read.actions, []);
+  }
+  assert.equal(saveRecord.mock.callCount(), 0);
+  assert.deepEqual(await fx.memory.store.loadRecord(jobId), legacy);
+  assert.equal(fx.revision(jobId), 1);
+});
+
 test('a job only this browser has, with a file waiting to upload, survives a lost create answer and Retry sends it with its original hash', async (t) => {
   const fx = await fixture(t);
   const jobId = 'synthetic-local-job';
@@ -402,12 +433,14 @@ test('a job only this browser has, with a file waiting to upload, survives a los
   assert.equal(local.value.source, 'live');
   assert.equal(local.value.baseRevision, null);
   assert.equal(local.value.status, 'Saved in this browser. The local API is unreachable.');
+  assert.equal(local.value.syncError, 'unreachable');
   assert.deepEqual(local.value.documents.map(({ id, upload, bytesHere, sha256 }) => ({ id, upload, bytesHere, sha256 })),
     [{ id: document.id, upload: 'waiting', bytesHere: true, sha256: document.sha256 }]);
   assert.deepEqual(local.actions.map(({ action, label }) => [action, label]), [['retry', 'Try the local API again']]);
   assert.equal(JSON.stringify(local).includes(Buffer.from(bytes).toString('base64')), false, 'file bytes are never published');
   const stored = await fx.read(fx.cli, `job/${jobId}`);
   assert.deepEqual([stored.value.source, stored.value.baseRevision, stored.actions], ['stored', null, []]);
+  assert.equal(stored.value.syncError, 'unreachable');
   const saved = ok<{ jobs: Array<{ jobId: string }> }>(await fx.cli('job.list'));
   assert.equal(saved.jobs.some((job) => job.jobId === jobId), false, 'the API has not seen this job');
 
@@ -420,16 +453,25 @@ test('a job only this browser has, with a file waiting to upload, survives a los
   const unknown = await fx.read(fx.mcp, a.subject(jobId));
   assert.deepEqual([unknown.value.baseRevision, unknown.value.createAttempts], [null, 1]);
 
+  const firstSave: { record?: LocalRecord | null } = {};
+  fx.beforeDraft(async () => { firstSave.record = await fx.memory.store.loadRecord(jobId); });
   const retried = await fx.act(fx.cli, unknown, 'retry', a.settle);
   assert.deepEqual([retried.status, retried.revision], ['saved', 2]);
   assert.equal(fx.revision(jobId), 2, 'the lost create was recognized, not made again');
   const job = ok<{ revision: number; snapshot: JobSnapshot }>(await fx.mcp('job.read', { jobId }));
+  assert.equal(job.revision, retried.revision);
   assert.deepEqual(job.snapshot.documents, [document]);
   const read = ok<{ document: { sha256: string }; sha256Verified: boolean; bytesBase64: string }>(await fx.cli('document.read', { jobId, documentId: document.id }));
   assert.deepEqual([read.document.sha256, read.sha256Verified], [document.sha256, true]);
   assert.equal(read.bytesBase64, Buffer.from(bytes).toString('base64'));
   const after = await fx.read(fx.mcp, a.subject(jobId));
   assert.deepEqual([after.value.saveState, after.value.baseRevision, after.value.documents[0]?.upload, after.actions], ['synced', 2, 'uploaded', []]);
+  assert.deepEqual([after.value.syncError, (await fx.read(fx.cli, a.subject(jobId))).value.syncError], [null, null]);
+  const settled = await fx.memory.store.loadRecord(jobId);
+  assert.ok(settled);
+  assert.deepEqual([settled.syncError, settled.syncRefusal], [undefined, undefined]);
+  assert.ok(firstSave.record?.pending?.submitted);
+  assert.deepEqual([firstSave.record.baseRevision, firstSave.record.syncError, firstSave.record.syncRefusal], [1, undefined, undefined]);
 });
 
 test('two tabs: only the tab showing the comparison offers it, Keep this tab saves once through the CLI, and Use the other tab works through MCP', async (t) => {
@@ -656,11 +698,13 @@ test('a Keep whose save answer is lost is unknown, never refused, and Retry sett
 
   const waiting = await fx.read(fx.mcp, a.subject(jobId));
   assert.deepEqual(waiting.actions.map(({ action }) => action), ['retry']);
+  assert.equal(waiting.value.syncError, 'unreachable');
   const retried = await fx.act(fx.cli, waiting, 'retry', a.settle);
   assert.deepEqual([retried.status, retried.revision], ['saved', 4]);
   assert.deepEqual([fx.revision(jobId), fx.appSaves(jobId)], [4, [4]], 'the replay writes nothing more');
   const settled = (await fx.memory.store.loadRecord(jobId))!;
   assert.deepEqual([settled.pending, settled.baseRevision, settled.keep], [null, 4, undefined]);
+  assert.deepEqual([settled.syncError, settled.syncRefusal], [undefined, undefined]);
   assert.ok(sent.submitted);
 });
 
@@ -704,6 +748,8 @@ test('a locked estimate refuses the sync by name, Retry keeps that refusal, and 
 
   const shown = await fx.read(fx.mcp, a.subject(jobId));
   assert.equal(shown.value.refusal?.code, 'estimate_locked');
+  const cli = await fx.read(fx.cli, a.subject(jobId));
+  assert.deepEqual([cli.value.saveState, cli.value.syncError, cli.value.refusal], ['offline', 'rejected', shown.value.refusal]);
   assert.deepEqual(shown.actions.map(({ action }) => action), ['retry']);
   const retried = await fx.act(fx.cli, shown, 'retry', a.settle);
   assert.deepEqual([retried.status, retried.cause?.code], ['refused', 'estimate_locked']);
