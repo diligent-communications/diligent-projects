@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src file:; style-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Bid request rehearsal</title>
+  <script defer src="model.js"></script>
+  <script defer src="ui.js"></script>
+  <style>
+    :root {
+      color-scheme: light;
+      --paper: #fff;
+      --canvas: #f2f4ee;
+      --ink: #192f2b;
+      --muted: #4c6158;
+      --line: #ccd9ce;
+      --accent: #135c42;
+      --tint: #e8f3ea;
+      --warning: #783a12;
+      font: 16px/1.5 "Segoe UI", system-ui, sans-serif;
+      background: var(--canvas);
+      color: var(--ink);
+    }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { margin: 0; }
+    main { max-width: 1040px; margin: auto; padding: 24px clamp(12px, 4vw, 40px) 56px; }
+    header, .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    header { justify-content: space-between; padding-bottom: 16px; border-bottom: 1px solid var(--line); }
+    .offline { color: var(--accent); background: var(--tint); padding: 4px 10px; border-radius: 18px; font-weight: 700; }
+    h1 { font: 600 clamp(32px, 6vw, 48px)/1.1 Georgia, serif; margin: 24px 0 8px; }
+    h2, h3, p { margin: 0 0 10px; }
+    h2 { font-size: 21px; }
+    h3 { font-size: 17px; }
+    p, li, dd { overflow-wrap: anywhere; }
+    .secondary { color: var(--muted); }
+    .panel { background: var(--paper); border: 1px solid var(--line); border-radius: 12px; padding: clamp(14px, 3vw, 24px); margin-top: 16px; }
+    .result { background: var(--tint); }
+    .warning { color: var(--warning); }
+    button, select, textarea, input { font: inherit; }
+    button { min-height: 42px; border: 1px solid var(--line); border-radius: 7px; background: var(--paper); color: var(--ink); padding: 7px 12px; cursor: pointer; }
+    button:hover { border-color: var(--accent); }
+    button.primary { background: var(--accent); color: white; border-color: var(--accent); }
+    button:disabled { cursor: default; opacity: .65; }
+    :focus-visible { outline: 3px solid #8c460f; outline-offset: 3px; }
+    label { display: block; font-weight: 600; }
+    label.check { display: flex; align-items: baseline; gap: 8px; padding: 4px 0; font-weight: 400; }
+    input[type="checkbox"] { flex-shrink: 0; accent-color: var(--accent); }
+    input[type="text"], select, textarea { display: block; width: 100%; min-width: 0; padding: 8px; color: var(--ink); background: var(--paper); border: 1px solid #839589; border-radius: 5px; margin: 4px 0 14px; }
+    textarea { min-height: 138px; resize: vertical; }
+    .columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
+    fieldset { min-width: 0; margin: 0 0 14px; padding: 0; border: 0; }
+    legend { font-weight: 700; padding: 0 0 5px; }
+    details { border-top: 1px solid var(--line); padding: 8px 0; }
+    summary { cursor: pointer; font-weight: 650; }
+    details > p, details > button { margin-top: 8px; }
+    ul { margin: 4px 0 12px; padding-left: 22px; }
+    dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 7px 14px; }
+    dt { font-weight: 650; }
+    dd { margin: 0; }
+    #preview-note { white-space: pre-wrap; }
+    pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .82rem; }
+    #notice { margin: 14px 0 0; }
+    #notice p { margin-bottom: 5px; }
+    @media (max-width: 640px) {
+      .columns { grid-template-columns: minmax(0, 1fr); gap: 0; }
+      h1 { margin-top: 18px; }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <strong>Projects · Bid requests</strong>
+    <span class="offline">Offline rehearsal</span>
+  </header>
+  <h1>Request bids</h1>
+  <p class="secondary">Synthetic Job, plans and contacts. A receipt records activity in the fake adapter only.</p>
+  <p id="loading" role="status">Opening the local rehearsal…</p>
+
+  <div id="rehearsal" hidden>
+    <section class="panel" aria-labelledby="job-heading">
+      <h2 id="job-heading">Synthetic Job</h2>
+      <p id="job-facts"></p>
+      <p id="client-facts" class="secondary"></p>
+      <div class="actions">
+        <button id="finish" type="button">Complete rough bid</button>
+        <button id="open-review" class="primary" type="button">Request bids</button>
+        <button id="reopen" type="button">Reopen Job</button>
+        <button id="save" type="button">Save</button>
+        <button id="switch-client" type="button"></button>
+      </div>
+    </section>
+
+    <section id="prompt" class="panel" aria-labelledby="prompt-heading" hidden>
+      <h2 id="prompt-heading" tabindex="-1"></h2>
+      <div class="actions">
+        <button id="prompt-review" class="primary" type="button">Review request</button>
+        <button id="decline" type="button">Not now</button>
+      </div>
+    </section>
+
+    <section class="panel result" aria-labelledby="result-heading">
+      <h2 id="result-heading">Fake adapter activity</h2>
+      <p id="result" role="status" aria-atomic="true"></p>
+      <div class="actions">
+        <button id="check-receipt" type="button" hidden>Check receipt</button>
+        <button id="review-resend" type="button" hidden>Review resend</button>
+      </div>
+      <details id="recorded-details" hidden>
+        <summary>Recorded synthetic envelopes</summary>
+        <pre id="recorded"></pre>
+      </details>
+    </section>
+
+    <section id="editor" class="panel" aria-labelledby="editor-heading" hidden>
+      <h2 id="editor-heading" tabindex="-1">Edit bid request</h2>
+      <p id="intent" class="secondary"></p>
+      <form id="draft">
+        <div class="columns">
+          <div>
+            <label for="sender">Contractor sender</label>
+            <select id="sender" name="senderId"></select>
+            <label for="subject">Subject</label>
+            <input id="subject" type="text" name="subject">
+            <label for="note">Note</label>
+            <textarea id="note" name="note"></textarea>
+            <fieldset>
+              <legend>Synthetic plan picker</legend>
+              <div id="plans"></div>
+            </fieldset>
+          </div>
+          <fieldset>
+            <legend>Trade contacts</legend>
+            <div id="trades"></div>
+          </fieldset>
+        </div>
+        <div class="actions">
+          <button id="prepare" class="primary" type="button">Preview request</button>
+          <button id="close-review" type="button">Close review</button>
+        </div>
+      </form>
+
+      <div id="notice" role="status" aria-atomic="true" tabindex="-1" hidden></div>
+      <section id="preview" class="panel" aria-labelledby="preview-heading" hidden>
+        <h3 id="preview-heading" tabindex="-1">Review one fake envelope</h3>
+        <dl id="preview-evidence"></dl>
+        <p id="memberships"></p>
+        <label class="check"><input id="drop-reply" type="checkbox"> Simulate a lost confirmation response</label>
+        <button id="confirm" class="primary" type="button">Confirm fake submission</button>
+      </section>
+    </section>
+
+    <details class="panel">
+      <summary>Start over</summary>
+      <p>Reset clears this synthetic Job, its draft and its fake receipts for both clients.</p>
+      <button id="reset" type="button">Reset rehearsal</button>
+    </details>
+  </div>
+</main>
+</body>
+</html>
